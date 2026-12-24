@@ -8,7 +8,6 @@ import calendar
 from collections import deque
 from collections.abc import Iterable
 import contextlib
-import copy
 import json
 import logging
 import math
@@ -4408,7 +4407,7 @@ class AtrinikClient:
     async def _handle_mapstats(self, cur: Cursor, raw: bytes) -> None:
         # Publish metadata and time together only after the complete payload
         # validates, so a truncated record cannot expose partial observations.
-        m = copy.deepcopy(self.state.map)
+        m = self.state.map.staged_copy()
         game_seconds = self.state.game_seconds
         game_millis_per_minute = self.state.game_millis_per_minute
         while cur.remaining:
@@ -4438,8 +4437,12 @@ class AtrinikClient:
 
     @staticmethod
     def _map_tile_copy(tiles: dict[tuple[int, int], object], x: int, y: int):
+        """The staged map's own tile at x, y, to change: the one there may
+        be shared with the published map (MapState.staged_copy)."""
         from .model import Tile
-        return tiles.setdefault((x, y), Tile())
+        known = tiles.get((x, y))
+        tile = tiles[(x, y)] = Tile() if known is None else known.copy()
+        return tile
 
     def _map_level(self, cur: Cursor, size: int, m, depth: int) -> None:
         from .model import MapObject, Tile
@@ -4608,7 +4611,7 @@ class AtrinikClient:
             if pending is None: raise ProtocolError("unsolicited MAP2 continuation")
             m, total, sequence, px, py, sublayer, declared, old_path = pending
         else:
-            m=copy.deepcopy(self.state.map); old_path=m.path
+            m=self.state.map.staged_copy(); old_path=m.path
             # A new generation's animations are its own.
             m.animations=[]
             physical_width = physical_height = None

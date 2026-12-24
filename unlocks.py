@@ -52,22 +52,17 @@ class CarriedObject:
     container: str = ""
 
 
-def carried_objects(state) -> tuple[CarriedObject, ...]:
-    """Every object her client shows her carrying, containers walked.
-
-    The contents of a container the client lists are walked, as
-    ``check_inv()`` does. Containers themselves are left out: the server
-    never matches one with a key's slaying, and a closed one's contents are
-    unknown. A state without container bookkeeping gives its top level.
-    """
+def _carried_rows(state) -> tuple[tuple[str, str, str], ...]:
+    """carried_objects as plain (name, where, container) tuples: cheap to
+    build, hash and compare, so unlock_state can key its cache on them."""
     inventories = getattr(state, "inventories", None)
     player_tag = getattr(state, "player_tag", None)
     if not isinstance(inventories, dict) or player_tag not in inventories:
-        return tuple(CarriedObject(item.name)
+        return tuple((item.name, INVENTORY, "")
                      for item in getattr(state, "inventory", ())
                      if getattr(item, "item_type", 0) != c.TYPE_CONTAINER)
     items = getattr(state, "items", {})
-    carried: list[CarriedObject] = []
+    rows: list[tuple[str, str, str]] = []
     pending = [(tag, INVENTORY, "") for tag in reversed(inventories[player_tag])]
     seen: set[int] = set()
     while pending:
@@ -76,14 +71,25 @@ def carried_objects(state) -> tuple[CarriedObject, ...]:
             continue
         seen.add(tag)
         item = items[tag]
-        contents = [child for child in inventories.get(tag, ())
-                    if child in items]
+        listed = inventories.get(tag)
+        contents = [child for child in listed if child in items] if listed else ()
         if contents:
             pending.extend((child, CONTAINER, item.name)
                            for child in reversed(contents))
         elif item.item_type != c.TYPE_CONTAINER:
-            carried.append(CarriedObject(item.name, where, parent))
-    return tuple(carried)
+            rows.append((item.name, where, parent))
+    return tuple(rows)
+
+
+def carried_objects(state) -> tuple[CarriedObject, ...]:
+    """Every object her client shows her carrying, containers walked.
+
+    The contents of a container the client lists are walked, as
+    ``check_inv()`` does. Containers themselves are left out: the server
+    never matches one with a key's slaying, and a closed one's contents are
+    unknown. A state without container bookkeeping gives its top level.
+    """
+    return tuple(CarriedObject(*row) for row in _carried_rows(state))
 
 
 def ambiguous_aliases(aliases: Mapping[str, Iterable[str]]
@@ -297,14 +303,18 @@ _STATE_LIMIT = 32
 def unlock_state(client, graph) -> UnlockState:
     """Her current unlock state, cached until one of its inputs changes."""
     state = client.state
-    carried = carried_objects(state)
-    key = (id(graph), carried, _journal(state),
+    # Read afresh on every call, never from a revision a change could miss.
+    # Plain tuples: plans ask many times a tick, and building and hashing a
+    # CarriedObject per item held the event loop.
+    rows = _carried_rows(state)
+    key = (id(graph), rows, _journal(state),
            bool(getattr(state, "quests_loaded", False)),
            bool(getattr(state, "inventory_replay_complete", True)))
     entry = _STATES.get(key)
     if entry is None or entry[0] is not graph:
         entry = (graph, _snapshot(
-            carried, getattr(graph, "access_item_names", {}) or {}, *key[2:]))
+            tuple(CarriedObject(*row) for row in rows),
+            getattr(graph, "access_item_names", {}) or {}, *key[2:]))
         _STATES[key] = entry
         while len(_STATES) > _STATE_LIMIT:
             _STATES.popitem(last=False)

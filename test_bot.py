@@ -1,6 +1,7 @@
 import asyncio
 import collections
 import contextlib
+import copy
 import dataclasses
 import gc
 import itertools
@@ -58,7 +59,7 @@ from .tasks import (BankBalanceTask, BankTask, BindSavebedTask, BotTask,
                     TempleFoodTask, TempleServiceTask,
                     corpse_looter, equipment_face_catalog, senses)
 from .model import (STARTER_APARTMENT, STARTER_APARTMENT_BED, GameState, Item, MapObject,
-                    MapState)
+                    MapState, Tile)
 from .model import QuestPartProgress, QuestProgress
 from .model import InterfaceState
 from .quest_tasks import DialogTask, EscapingDesertedIslandTask
@@ -1740,6 +1741,145 @@ class ProtocolTests(unittest.TestCase):
                               client.state.game_millis_per_minute), (123456, 250))
 
         asyncio.run(scenario())
+
+    def _staging_client(self):
+        """A client on a filled map, and what that map held (a deep copy)."""
+        client = AtrinikClient(ClientConfig())
+        m = client.state.map
+        m.path, m.width, m.height, m.world_x, m.world_y = "/old", 11, 9, 4, 5
+        for depth in (-1, 0, 1):
+            for x in range(11):
+                for y in range(9):
+                    tile = m.tile(x, y, depth)
+                    tile.support_height, tile.darkness[0] = 3, 700
+                    for layer in (0, 2, 4, 5):
+                        tile.objects[layer] = MapObject(layer, 10 + layer, 0, 0)
+        m.ignored_targets[9] = 50.0
+        m.animations.append((1, 1, 0, 0, c.ANIM_KILL, 1))
+        return client, m, copy.deepcopy(m)
+
+    @staticmethod
+    def _tile_record(x, y, mask, body=b""):
+        return ((x << 11) | (y << 6) | mask).to_bytes(2, "big") + body
+
+    def _every_tile_change(self):
+        """A level payload that changes a tile in every way MAP2 can."""
+        record = self._tile_record
+        return b"".join((
+            # Height, fog, light, a cleared layer, a new object and a
+            # damage number.
+            record(1, 1, c.MAP2_MASK_SUPPORT_HEIGHT | c.MAP2_MASK_FOW |
+                   c.MAP2_MASK_LIGHT_LEVEL | c.MAP2_MASK_LIGHT_LEVEL_MORE,
+                   (8).to_bytes(2, "big") + b"\x01" + (5).to_bytes(2, "big") * 7 +
+                   bytes((2, c.MAP_LAYER_CLEAR, 4, 0)) + (99).to_bytes(2, "big") +
+                   bytes((0, 0, c.MAP_EXT_ANIM, 1, 0, c.ANIM_DAMAGE, 0, 7))),
+            record(2, 2, c.MAP2_MASK_CLEAR),
+            record(3, 3, c.MAP2_MASK_CLEAR | c.MAP2_MASK_HARD_CLEAR),
+            self._map2_actor_tile(5, 4, 5, 100),
+            # The same tile twice in one payload.
+            self._map2_actor_tile(5, 4, 2, 0),
+        ))
+
+    def test_a_map_packet_never_changes_the_map_it_replaces(self):
+        async def scenario():
+            levels = [(0, self._every_tile_change()), (1, self._every_tile_change())]
+            for update, connected in ((c.MAP_SAME, None), (c.MAP_CONNECTED, (1, 1, 0, 0)),
+                                      (c.MAP_CONNECTED, (9, 0, 0, 1)), (c.MAP_NEW, None)):
+                with self.subTest(update=update, connected=connected):
+                    client, old, held = self._staging_client()
+                    packet = self._map2_packet(update, levels, world_x=5, connected=connected)
+                    await client._handle_map(Cursor(packet), packet)
+                    new = client.state.map
+                    self.assertIsNot(new, old)
+                    self.assertEqual(old, held)
+                    self.assertIs(old.tiles, old.level_tiles[0])
+                    self.assertIs(new.tiles, new.level_tiles[0])
+                    self.assertEqual(new.tiles[(5, 4)].objects[5].target_id, 100)
+                    self.assertTrue(new.tiles[(1, 1)].fogged)
+                    self.assertEqual(new.tiles[(1, 1)].support_height, 8)
+                    self.assertEqual(new.tiles[(1, 1)].darkness, [5] * 7)
+                    # And the next packet leaves this one alone too.
+                    held = copy.deepcopy(new)
+                    packet = self._map2_packet(c.MAP_SAME, levels, world_x=5)
+                    await client._handle_map(Cursor(packet), packet)
+                    self.assertEqual(new, held)
+
+        asyncio.run(scenario())
+
+    def test_a_rejected_map_packet_leaves_every_tile_as_it_was(self):
+        async def scenario():
+            levels = [(0, self._every_tile_change())]
+            client, old, held = self._staging_client()
+            # Valid tile records first, then a malformed one.
+            bad = self._map2_packet(c.MAP_SAME, [
+                (0, self._every_tile_change() + self._tile_record(4, 4, 0, b"\xff"))])
+            whole = self._map2_packet(c.MAP_SAME, levels)
+            for packet in (bad, *(whole[:end] for end in range(1, len(whole)))):
+                with self.assertRaises(ProtocolError):
+                    await client._handle_map(Cursor(packet), packet)
+                self.assertIs(client.state.map, old)
+                self.assertEqual(old, held)
+            # A generation in parts: neither its valid header nor its
+            # rejected continuation shows.
+            header = self._map2_packet(c.MAP_SAME, levels, marker=1)
+            await client._handle_map(Cursor(header), header)
+            self.assertIs(client.state.map, old)
+            self.assertEqual(old, held)
+            part = self._map2_packet(c.MAP_PARTIAL, [
+                (0, self._every_tile_change() + self._tile_record(4, 4, 0, b"\xff"))], marker=1)
+            with self.assertRaises(ProtocolError):
+                await client._handle_map(Cursor(part), part)
+            self.assertIs(client.state.map, old)
+            self.assertEqual(old, held)
+
+        asyncio.run(scenario())
+
+    def test_a_map_packet_copies_only_the_tiles_it_changes(self):
+        """Copying every tile for each packet held the event loop for
+        seconds in all; the untouched ones are shared."""
+        async def scenario():
+            client, old, _ = self._staging_client()
+            copies, real = [], Tile.copy
+            packet = self._map2_packet(
+                c.MAP_SAME, [(0, self._map2_actor_tile(5, 4, 5, 100)), (-1, b""), (1, b"")])
+            stats = b"\x01new\0"
+            with patch.object(Tile, "copy", lambda tile: copies.append(1) or real(tile)), \
+                    patch("copy.deepcopy", side_effect=AssertionError("deep copy")):
+                await client._handle_map(Cursor(packet), packet)
+                published = client.state.map
+                await client._handle_mapstats(Cursor(stats), stats)
+            self.assertEqual(len(copies), 1)
+            self.assertIsNot(client.state.map, published)
+            for depth, tiles in old.level_tiles.items():
+                for point, tile in tiles.items():
+                    changed = (depth, point) == (0, (5, 4))
+                    self.assertEqual(client.state.map.level_tiles[depth][point] is tile,
+                                     not changed)
+
+        asyncio.run(scenario())
+
+    def test_a_staged_map_shares_no_container_with_the_published_one(self):
+        def containers(m):
+            values = [getattr(m, field.name) for field in dataclasses.fields(m)]
+            return {id(value) for value in (*values, *m.level_tiles.values())
+                    if isinstance(value, (dict, list, set))}
+
+        _, old, held = self._staging_client()
+        staged = old.staged_copy()
+        self.assertEqual(staged, old)
+        self.assertFalse(containers(staged) & containers(old))
+        staged.ignored_targets[1] = 2.0
+        staged.animations.clear()
+        staged.tile(20, 20)
+        staged.clear(1, 1)
+        staged.scroll(1, 0)
+        staged.scroll_depths(1)
+        self.assertEqual(old, held)
+        # A tile's own containers too, so a copied tile can be changed.
+        tile = old.tiles[(1, 1)]
+        self.assertEqual(tile.copy(), tile)
+        self.assertFalse({id(tile.darkness), id(tile.objects)} &
+                         {id(tile.copy().darkness), id(tile.copy().objects)})
 
     def test_map2_continuations_publish_only_after_ordered_final_packet(self):
         async def scenario():
@@ -16115,6 +16255,186 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
             [action for action, _ in client.decisions].count(
                 "navigation-cornered-fight"), 1)
 
+    def _danger_box(self, **stats):
+        """_outpost_box with every creature far above her, missing her."""
+        client, node, task = self._outpost_box(golem_level=45, giant_level=44)
+        client.state.stats.update(stats)
+        self._corner(task, client)
+        client.state.messages = [(
+            time.time(), 2, "cc66ff", "lava golem misses you!")]
+        return client, node, task
+
+    def test_boxed_in_by_dangerous_monsters_she_fights(self):
+        """Live on 2026-12-24: six creatures above her level round her in a
+        corner, and for ten minutes only clear and combat off."""
+        client, _, task = self._danger_box()
+        for _ in range(4):
+            task._last_defense_action = 0.0
+            self.assertTrue(asyncio.run(task._defend_while_navigating(client)))
+        self.assertEqual(client.direct_moves, [])
+        self.assertNotIn(False, client.combat)
+        self.assertEqual(client.combat[-1], True)
+        self.assertIn("navigation-cornered-fight",
+                      [action for action, _ in client.decisions])
+
+    def test_boxed_in_by_one_dangerous_monster_she_fights_it(self):
+        client, node, task = self._danger_box()
+        client.state.map.tile(7, 8).objects.clear()
+        client.state.map.tile(7, 9).objects.clear()
+        node.blocked.update({(15, 6), (15, 7)})
+        self.assertTrue(asyncio.run(task._defend_while_navigating(client)))
+        self.assertEqual(client.targets[-1][2], 803)
+        self.assertEqual(client.combat, [True])
+
+    def test_boxed_in_at_low_health_she_fights_between_heals(self):
+        # No heal she can use: the low-health hold has nowhere to hold.
+        client, _, task = self._danger_box(hp=150)
+        self.assertTrue(asyncio.run(task._defend_while_navigating(client)))
+        self.assertEqual(client.combat[-1], True)
+        # A heal waiting for her action timer keeps the hold: no fight.
+        client, _, task = self._danger_box(hp=150, sp=40, maxsp=47, action_time=2.0)
+        client.state.stat_observed_at["action_time"] = time.monotonic()
+        client.state.inventory = [Item(
+            43, item_type=c.TYPE_SPELL, name="minor healing", extra={"cost": 4})]
+        self.assertTrue(asyncio.run(task._defend_while_navigating(client)))
+        self.assertNotIn(True, client.combat)
+        self.assertEqual(client.targets, [])
+
+    def test_boxed_in_a_heal_just_sent_is_not_cleared(self):
+        client, _, task = self._danger_box(hp=150)
+        client.state.inventory = [
+            Item(50, item_type=c.TYPE_POTION, quality=100, condition=100,
+                 name="potion of healing")]
+        order = []
+
+        async def apply(tag):
+            order.append(("apply", client.clears))
+
+        client.apply = apply
+        self.assertTrue(asyncio.run(task._defend_while_navigating(client)))
+        self.assertEqual(len(order), 1)
+        self.assertEqual(client.clears, order[0][1])
+        self.assertEqual(client.targets, [])
+        self.assertNotIn(True, client.combat)
+
+    def _place(self, client, *creatures, hits):
+        """Only ``creatures`` (id, world square, name) in view; ``hits`` hit her."""
+        m = client.state.map
+        m.tiles.clear()
+        for target_id, (x, y), name in creatures:
+            m.tile(8 + x - m.world_x, 8 + y - m.world_y).objects[3] = MapObject(
+                3, 1, 0, 0, name=name, target_id=target_id, target_hp=100)
+        self._hit(client, hits)
+
+    def test_boxed_in_she_leaves_a_dangerous_monster_that_leaves_her_alone(self):
+        golem, brute = (803, (16, 7), "lava golem"), (801, (15, 6), "ash brute")
+        for creatures in ((golem, brute), (brute, golem)):
+            for committed in (0, 801):
+                with self.subTest(first=creatures[0][2], committed=committed):
+                    client, node, task = self._danger_box()
+                    task.navigation.graph.monster_levels["ash brute"] = 36
+                    node.blocked.add((15, 7))
+                    self._place(client, *creatures, hits="ash brute")
+                    task._last_pull_target = committed
+                    self.assertTrue(asyncio.run(task._defend_while_navigating(client)))
+                    self.assertEqual([target for _, _, target in client.targets], [801])
+                    self.assertEqual(client.combat, [True])
+
+    def test_boxed_in_she_closes_in_once_and_fights_there(self):
+        """A dangerous attacker that stands two squares off in a dead end:
+        the square she closed in from is no way out while it hits her."""
+        client, node, task = self._danger_box()
+        node.blocked.clear()
+        node.terrain = {(x, 6): 1 for x in range(5, 17)}
+        m = client.state.map
+        for _ in range(5):
+            self._place(client, (803, (14, 6), "lava golem"), hits="lava golem")
+            task._last_defense_action = 0.0
+            sent = len(client.direct_moves)
+            self.assertTrue(asyncio.run(task._defend_while_navigating(client)))
+            for direction, _ in client.direct_moves[sent:]:
+                dx, dy = c.DIRECTION_DELTAS[direction]
+                m.world_x, m.world_y = m.world_x + dx, m.world_y + dy
+        self.assertEqual((m.world_x, m.world_y), (15, 6))
+        self.assertEqual(len(client.direct_moves), 1)
+        self.assertNotIn(False, client.combat)
+        # It no longer hits her: she takes the way out.
+        client.state.messages = []
+        task._last_defense_action = 0.0
+        asyncio.run(task._defend_while_navigating(client))
+        self.assertEqual(client.combat[-1], False)
+        self.assertEqual(len(client.direct_moves), 2)
+
+    def test_boxed_in_a_way_out_wins_again_once_her_health_is_low(self):
+        """On a farm's or a key hunt's walk too, whose own low-health
+        retreat does not run there: she does not fight on to her death."""
+        pack = ((801, (15, 6), "lava golem"), (802, (15, 7), "lava golem"),
+                (803, (16, 7), "lava golem"))
+        for fighter in (None, FarmTask(zone="/pool", target="nobody")):
+            for hp, leaves in ((330, False), (40, True)):
+                with self.subTest(farm=fighter is not None, hp=hp):
+                    client, node, task = self._danger_box(hp=hp)
+                    if fighter is not None:
+                        task.task = fighter
+                    self._place(client, *pack, hits="lava golem")
+                    asyncio.run(task._defend_while_navigating(client, own_walk=True))
+                    self.assertEqual(client.direct_moves, [])
+                    self.assertEqual(client.combat[-1], True)
+                    node.blocked.clear()
+                    task._last_defense_action = 0.0
+                    asyncio.run(task._defend_while_navigating(client, own_walk=True))
+                    self.assertEqual(bool(client.direct_moves), leaves)
+
+    def test_boxed_in_and_hit_by_a_spell_she_fights(self):
+        # The hit text names the spell, no creature in view: any of them.
+        client, _, task = self._danger_box()
+        self._place(client, (801, (15, 6), "lava golem"),
+                    (802, (15, 7), "lava golem"), (803, (16, 7), "lava golem"),
+                    hits="firestorm")
+        self.assertTrue(asyncio.run(task._defend_while_navigating(client)))
+        self.assertEqual(client.combat, [True])
+        # An outclassed creature nibbling at her does not hide the spell.
+        client, node, task = self._danger_box()
+        task.navigation.graph.monster_levels["small rat"] = 5
+        node.blocked.discard((17, 7))
+        self._place(client, (804, (17, 7), "small rat"),
+                    (801, (15, 6), "lava golem"), (802, (15, 7), "lava golem"),
+                    (803, (16, 7), "lava golem"), hits="firestorm")
+        client.state.messages.append(
+            (time.time(), 2, "cc66ff", "small rat hit you for 1 damage."))
+        self.assertTrue(asyncio.run(task._defend_while_navigating(client)))
+        self.assertEqual(client.combat, [True])
+        self.assertNotEqual(client.targets[-1][2], 804)
+
+    def test_a_square_she_stepped_back_from_is_not_learned_as_blocked(self):
+        client, node, task = self._danger_box()
+        node.blocked.clear()
+        self.assertTrue(asyncio.run(task._combat_step_toward(client, 5, 8)))
+        square = task._combat_attempt[1:3]
+        # It lands; then she steps back, and later closes in again.
+        client.state.map.world_x, client.state.map.world_y = square
+        threat = (1, 7, 8, MapObject(3, 1, 0, 0, name="lava golem", target_id=803))
+        self.assertTrue(asyncio.run(task._retreat_step(client, [threat])))
+        client.state.map.world_x, client.state.map.world_y = 16, 6
+        with patch("atrinik_bot.navigation.time.monotonic",
+                   return_value=time.monotonic() + 5):
+            asyncio.run(task._combat_step_toward(client, 5, 8))
+        self.assertEqual(task._combat_blocked, set())
+        self.assertEqual(task._combat_attempt[1:3], square)
+
+    def test_a_way_out_from_dangerous_monsters_is_still_taken(self):
+        client, node, task = self._danger_box()
+        node.blocked.discard((17, 5))
+        self.assertTrue(asyncio.run(task._defend_while_navigating(client)))
+        self.assertEqual(len(client.direct_moves), 1)
+        self.assertNotIn(True, client.combat)
+        self.assertEqual(client.targets, [])
+        # Boxed in, but nothing hits or misses her: she stays out of it.
+        client, _, task = self._danger_box()
+        client.state.messages = []
+        self.assertTrue(asyncio.run(task._defend_while_navigating(client)))
+        self.assertNotIn(True, client.combat)
+
     def test_cornered_fight_holds_its_target_when_a_square_opens(self):
         """Once fighting cornered, a square opening beside her does not
         flip her back to a combat-off retreat while that attacker stays."""
@@ -17131,6 +17451,37 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertGreaterEqual(graph.monster_level("treant_evil"), 68)
         self.assertLessEqual(graph.monster_level(
             "treant_evil", map_path="/shattered_islands/world_3_67"), 6)
+
+    def test_monsters_are_rated_on_her_floor_only(self):
+        # Live, on 2026-12-24: boxed in by a pack ten levels below her, she
+        # would not fight it: its kin one floor down are far stronger.
+        graph = WorldGraph()
+        here = graph.nodes["/hall"] = MapNode(path="/hall", difficulty=50)
+        for number, name in ((1, "north"), (9, "up"), (10, "down")):
+            path = f"/{name}"
+            graph.nodes[path] = MapNode(path=path, difficulty=90)
+            here.edges.append(MapEdge("/hall", path, 0, 0, kind="tile",
+                                      label=f"tile_path_{number}"))
+        here.edges.append(MapEdge("/hall", "/east", 0, 0, kind="tile",
+                                  label="coordinate 1,0,0"))
+        graph.map_monster_levels.update({
+            "/hall": {"moss ghost": 55}, "/north": {"moss ghost": 57},
+            "/east": {"moss ghost": 59, "ash imp": 40},
+            "/up": {"moss ghost": 80, "cave eel": 81},
+            "/down": {"moss ghost": 72}})
+        graph.monster_levels.update({"moss ghost": 80, "cave eel": 81})
+        rate = lambda name: graph.monster_level(name, map_path="/hall")
+        # Her map and the maps beside it count, whatever links them.
+        self.assertEqual(rate("moss ghost"), 59)
+        self.assertEqual(rate("ash imp"), 40)
+        # A kind her floor does not author keeps the highest level anywhere.
+        self.assertEqual(rate("cave eel"), 81)
+        # A reroll on another floor changes nothing here; one beside does.
+        graph.map_rerolled_monsters["/down"].add("moss ghost")
+        self.assertFalse(graph.level_rerolled("moss ghost", map_path="/hall"))
+        self.assertEqual(graph.highest_level("moss ghost", map_path="/hall"), 59)
+        graph.map_rerolled_monsters["/north"].add("moss ghost")
+        self.assertEqual(graph.highest_level("moss ghost", map_path="/hall"), 116)
 
     def test_combat_retreat_prioritizes_wider_gap_over_trail(self):
         client = self._combat_client()
@@ -24945,6 +25296,60 @@ class NavigationTests(unittest.TestCase):
         self.assertFalse(learned.tile_allowed("/m", (2, 2), req.NONE))
         self.assertTrue(learned.tile_allowed("/m", (3, 3), None))
 
+    def test_unlock_state_follows_every_inventory_change(self):
+        """Changes made in place, past any packet handler, count as well."""
+        graph = WorldGraph()
+        graph.access_item_names["ship"] = {"ship key"}
+        client = type("Client", (), {})()
+        state = client.state = GameState(phase="playing", player_tag=7)
+        state.place_item(Item(1, name="ship key", item_type=c.TYPE_KEY), 7)
+        state.place_item(Item(2, name="key ring", item_type=c.TYPE_CONTAINER), 7)
+
+        def opens(expected):
+            unlock = unlocks.unlock_state(client, graph)
+            self.assertEqual(unlock, unlocks.compute_unlock_state(
+                state, graph.access_item_names))
+            self.assertEqual(unlock.access, frozenset({"ship"} if expected else ()))
+            return unlock
+
+        opens(True)
+        state.items[1].name = "bread"
+        opens(False)
+        state.items[1].name = "ship key"
+        opens(True)
+        state.items[1].item_type = c.TYPE_CONTAINER
+        opens(False)
+        state.items[1].item_type = c.TYPE_KEY
+        state.place_item(state.items[1], 2)
+        (_, (key,)), = opens(True).keys
+        self.assertEqual((key.where, key.container), (unlocks.CONTAINER, "key ring"))
+        state.items[2].name = "pouch"
+        (_, (key,)), = opens(True).keys
+        self.assertEqual(key.container, "pouch")
+        ring = state.inventories.pop(2)
+        opens(False)
+        state.inventories[2] = ring
+        opens(True)
+        del state.items[1]
+        opens(False)
+        state.quests["voyage"] = QuestProgress("voyage", parts=[QuestPartProgress("board")])
+        opens(False)
+        state.quests["voyage"].parts[0].status = "done"
+        self.assertIn(("voyage", "board", "done"), opens(False).quests)
+
+    def test_an_unchanged_unlock_state_builds_no_carried_objects(self):
+        """Plans ask many times a tick: a repeat builds no object per item."""
+        graph = WorldGraph()
+        client = type("Client", (), {})()
+        client.state = GameState(phase="playing", player_tag=7)
+        for tag in range(1, 150):
+            client.state.place_item(Item(tag, name=f"thing {tag}"), 7)
+        first = unlocks.unlock_state(client, graph)
+        with patch.object(unlocks, "CarriedObject",
+                          side_effect=AssertionError("built again")):
+            for _ in range(5):
+                self.assertIs(unlocks.unlock_state(client, graph), first)
+
     def test_unlock_state_is_cached_until_an_input_changes(self):
         graph = WorldGraph()
         graph.access_item_names["ship"] = {"ship key"}
@@ -27315,6 +27720,54 @@ class FarmAnalyzerTests(unittest.TestCase):
         self.assertTrue(base.materially_differs(combat_profile(self.client(speed=0.9))))
         self.assertTrue(base.materially_differs(None))
 
+    @staticmethod
+    def deplete(client, points=10):
+        client.state.depletion_points, client.state.depletion_points_known = points, True
+        client.state.place_item(
+            Item(901, name="depletion", item_type=c.TYPE_FORCE), client.state.player_tag)
+        return client
+
+    def test_a_ranking_made_while_weakened_is_replaced_right_after_the_cure(self):
+        # Live, on 2026-12-24: she followed a ranking for ten lost stat
+        # points for ten minutes after the cure.
+        async def scenario():
+            now = [1000.0]
+            analyzer = self.analyzer(clock=lambda: now[0])
+            with patch.object(analyzer, "_poll_encounters", return_value=False), \
+                    patch.object(analyzer, "_cancel_encounters") as cancel:
+                self.assertTrue(analyzer.poll(self.deplete(self.client(dam=30))))
+                await analyzer._task
+                now[0] += 60
+                # Still weakened, the interval holds.
+                self.assertFalse(analyzer.poll(self.deplete(self.client(dam=20))))
+                cancel.reset_mock()
+                self.assertTrue(analyzer.poll(self.client()))
+                cancel.assert_called()
+                await analyzer._task
+                self.assertEqual(analyzer.profile.damage, 44)
+                # Once: from then on the interval holds again.
+                cancel.reset_mock()
+                self.assertFalse(analyzer.poll(self.client(level=23)))
+                cancel.assert_not_called()
+                self.assertEqual(analyzer.runs, 2)
+
+        asyncio.run(scenario())
+
+    def test_a_weakened_ranking_still_running_at_the_cure_is_replaced_too(self):
+        async def scenario():
+            now = [1000.0]
+            analyzer = self.analyzer(clock=lambda: now[0])
+            with patch.object(analyzer, "_poll_encounters", return_value=False):
+                self.assertTrue(analyzer.poll(self.deplete(self.client(dam=30))))
+                now[0] += 60
+                self.assertFalse(analyzer.poll(self.client()))
+                await analyzer._task
+                self.assertTrue(analyzer.poll(self.client()))
+                await analyzer._task
+                self.assertEqual(analyzer.profile.damage, 44)
+
+        asyncio.run(scenario())
+
     def test_background_run_ranks_every_objective_without_blocking(self):
         async def scenario():
             now = [1000.0]
@@ -29349,6 +29802,26 @@ class AnalyzerFarmSelectionTests(RouteDeathReachIsolation, unittest.TestCase):
         client.apply, client.fire = apply, fire
         client.clear_actions = client.set_combat = idle
         return client, trees, wand
+
+    def test_low_health_on_a_key_hunt_s_walk_fires_word_of_recall(self):
+        from .navigation import KeyHuntTask
+
+        for hp, applied in ((16, [77]), (240, [])):
+            with self.subTest(hp=hp):
+                client, trees, _ = self.recall_client()
+                client.state.stats["hp"] = hp
+                circuit = self.circuit(client, trees)
+                hunt = circuit._key_hunt = KeyHuntTask(
+                    circuit.graph,
+                    KeyCarrier(self.UC + "0_0", 2, 2, "Warden", 1, "vault key"),
+                    "vault_key", FarmTask(zone=self.UC + "0_0", target="Warden"))
+                hunt.tick = AsyncMock()
+                # Afresh: the first circuit builds the graph, for seconds.
+                client.state.add_message(2, "ff0000", "cave pudding hit you for 40 damage.")
+                self.assertTrue(asyncio.run(circuit._tick_running_service(client)))
+                self.assertEqual(client.applied, applied)
+                # Healthy, the hunt goes on.
+                self.assertEqual(hunt.tick.await_count, 0 if applied else 1)
 
     def test_low_health_on_the_way_to_a_farm_fires_word_of_recall(self):
         client, trees, wand = self.recall_client()
@@ -32227,6 +32700,35 @@ class KeyHuntTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertIsNone(key_hunt_verdict(
             self.hunter("/vault", level=40 + KEY_HUNT_LEVEL_GAP - 1), graph))
 
+    def test_no_hunt_for_a_carrier_her_defence_rates_too_strong(self):
+        """Live on 2026-12-24: hunted by its authored level, the carrier was
+        rated above her by its looks, which a tiled map's stronger one shares."""
+        from .navigation import key_hunt_verdict
+
+        graph = self.key_graph()
+        graph.key_carriers["vault_key"] = [KeyCarrier(
+            "/den", 2, 0, "Warden", 40, "vault key", ("ash_warden", "ash_warden.101"))]
+        graph.map_monster_levels["/den"] = {"warden": 40, "ash warden": 40}
+        self.assertIsNotNone(key_hunt_verdict(self.hunter("/vault"), graph))
+        graph.nodes["/under"] = MapNode("/under", width=4, height=1)
+        graph.nodes["/den"].edges.append(MapEdge("/den", "/under", 0, 0, 0, 0, "tile"))
+        graph.map_monster_levels["/under"] = {"ash warden": 55}
+        carrier = graph.key_carriers["vault_key"][0]
+        self.assertEqual(graph.carrier_level(carrier), 55)
+        self.assertIsNone(key_hunt_verdict(self.hunter("/vault"), graph))
+        self.assertIsNotNone(key_hunt_verdict(self.hunter("/vault", level=65), graph))
+
+    def test_no_hunt_among_residents_she_steps_away_from(self):
+        from .navigation import key_hunt_verdict
+
+        graph = self.key_graph()
+        graph.map_monster_levels["/den"] = {"warden": 40, "ash brute": 64}
+        self.assertIsNone(key_hunt_verdict(self.hunter("/vault"), graph))
+        self.assertIsNotNone(key_hunt_verdict(self.hunter("/vault", level=61), graph))
+        # A peaceful one is no danger.
+        graph.nodes["/den"].peaceful_identities.add("ash brute")
+        self.assertIsNotNone(key_hunt_verdict(self.hunter("/vault"), graph))
+
     def test_no_hunt_when_the_spot_is_reachable_already(self):
         from .navigation import key_hunt_verdict
 
@@ -34453,6 +34955,29 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
         fighting[0] = False
         asyncio.run(hunt.tick(client))
         self.assertEqual(hunt.status, TaskStatus.FAILED)
+
+    def test_a_recall_under_way_goes_with_her_into_a_key_hunt_and_out(self):
+        from . import navigation
+
+        for end in ("settled", "dropped"):
+            with self.subTest(end=end):
+                client, circuit, _, verdict = self.hunt_circuit()
+                with patch.object(navigation, "key_hunt_verdict", lambda *args: None):
+                    asyncio.run(circuit.tick(client))
+                fired = time.monotonic()
+                circuit.child.task._emergency_recall_cast_at = fired
+                circuit._key_hunt_check_at = 0.0
+                with patch.object(navigation, "key_hunt_verdict", verdict):
+                    asyncio.run(circuit.tick(client))
+                hunt = circuit._key_hunt
+                self.assertEqual(hunt.task._emergency_recall_cast_at, fired)
+                hunt.task._emergency_recall_cast_at = fired + 1
+                if end == "settled":
+                    hunt.fail("she died on the hunt")
+                    circuit._settle_key_hunt(client, hunt)
+                else:
+                    circuit.drop_discretionary_trips(client)
+                self.assertEqual(circuit.child.task._emergency_recall_cast_at, fired + 1)
 
     def test_a_key_hunt_is_dropped_at_handover_and_not_hunted_again_at_once(self):
         from . import navigation
@@ -37261,6 +37786,34 @@ class SelfImprovementTests(unittest.TestCase):
             record, _ = si.learn(record, recall, now=1000.0, kit=kit, maps=[self.SPOT])
         self.assertFalse(si.kit_hazard({self.SPOT: record}, self.SPOT, [self.SPOT],
                                        kit.__eq__, now=1000.0))
+
+    def test_kit_hazard_builds_no_set_per_record(self):
+        """It runs for every ranked spot over every record she keeps."""
+        from . import self_improvement as si
+
+        kit = {"skill": "wizardry spells", "skill_level": 13}
+        adaptations = {f"circuit[{i}]": self.pack_record([f"/m/{i}"], kit) for i in range(20)}
+        with patch.object(si, "record_maps", wraps=si.record_maps) as maps:
+            self.assertTrue(si.kit_hazard(adaptations, "candidate", ["/m/7"], kit.__eq__,
+                                          now=1000.0))
+            self.assertFalse(si.kit_hazard(adaptations, "candidate", ["/m/70"], kit.__eq__,
+                                           now=1000.0))
+        maps.assert_not_called()
+
+    def test_kit_hazard_matches_maps_and_areas_as_the_record_sets_do(self):
+        from . import self_improvement as si
+
+        for key, record in itertools.product(
+                ("maps/a", "circuit[a + b]", "a"),
+                ({}, {"maps": None}, {"maps": []}, {"maps": ["/a", "/b"]}, {"maps": ("/b",)},
+                 {"maps": [5]}, {"areas": ["r|A", "", None]}, {"areas": "r|A"},
+                 {"areas": [5]})):
+            for wanted in (set(), {"/a"}, {"/b", "/c"}, {"5"}, {"r|A"}, {""}, {"None"}):
+                with self.subTest(key=key, record=record, wanted=wanted):
+                    self.assertEqual(si._shares_map(key, record, wanted),
+                                     bool(si.record_maps(key, record) & wanted))
+                    self.assertEqual(si._shares_area(record, wanted),
+                                     bool(si.record_areas(record) & wanted))
 
     def test_kit_hazard_reads_records_persisted_before_maps_were_kept(self):
         from . import self_improvement as si

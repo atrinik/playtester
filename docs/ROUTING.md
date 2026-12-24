@@ -2279,11 +2279,16 @@ Autoplay's chooser starts the same hunt for a quest behind a locked door
   qualifies: she lacks the lock; no hunt for it failed in the last 6
   hours, or started or was dropped in the last hour (`key-hunt-failed`,
   `key-hunt-start`, `key-hunt-dropped`, from her persisted decision ledger,
-  or the client's in-memory note); its level is known and at least
+  or the client's in-memory note); its level is known and, as her
+  defence rates it when they meet (`WorldGraph.carrier_level`: by name and
+  looks, on this map and the maps tiled to it on its floor), at least
   `KEY_HUNT_LEVEL_GAP` (10, `NavigateThenTask.OUTCLASSED_LEVEL_GAP`) under
   hers; its key name opens that lock alone (an ambiguous name never shows
   in her access); and its map is reachable now, not quarantined, not
-  behind a route death and not all out of her league. Spots go in rank
+  behind a route death, not all out of her league (kinds that out-healed
+  her) and without a hostile resident her defence steps away from
+  (`dangerous_residents`, `DANGEROUS_LEVEL_GAP` above her by the same
+  rating: live, on 2026-12-24, they boxed her in on such a hunt). Spots go in rank
   order, each lock's carriers by level. Every reach search goes through
   `_reachable_from` (1.12): cached, rate limited, one at a time on the
   planner worker. It needs one search for her access and one per

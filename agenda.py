@@ -360,7 +360,11 @@ class Agenda:
                       if hunted > now else "") or
                      (f"stays off {carrier.map_path} until {clock_text(closed)}"
                       if closed > now else "") or
-                     self._map_refusal(client, carrier.map_path))
+                     self._map_refusal(client, carrier.map_path) or
+                     (f"{carrier.map_path} holds creatures she steps away from"
+                      if navigation.dangerous_residents(
+                          self.graph, carrier.map_path,
+                          int(client.state.stats.get("level", 0) or 0)) else ""))
             if waits:
                 self.why = f"{carrier.key_name}: {waits}"
                 continue

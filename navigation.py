@@ -166,13 +166,16 @@ class KeyCarrier:
     a key to a lock that gates a tile (WorldGraph.key_carriers,
     _monster_key_carriers): killing it puts the key into her inventory.
     ``level`` is 0 when unknown (not authored, or rerolled from the map's
-    difficulty). ``x``, ``y`` are its spawn point's square (or its own)."""
+    difficulty). ``x``, ``y`` are its spawn point's square (or its own).
+    ``visuals``: its animation and face, by which she sees it too
+    (WorldGraph.carrier_level)."""
     map_path: str
     x: int
     y: int
     monster_name: str
     level: int
     key_name: str
+    visuals: tuple[str, ...] = field(default=(), compare=False)
 
 
 @dataclass(slots=True, frozen=True)
@@ -613,7 +616,10 @@ def _monster_key_carriers(source: str, roots: list[dict],
                         found.append((key[0], KeyCarrier(
                             source, _coord(obj, parent, "x"),
                             _coord(obj, parent, "y"), monster, level,
-                            key[1])))
+                            key[1], tuple(
+                                str(value) for value in (
+                                    attr(obj, "animation"), attr(obj, "face"))
+                                if value))))
             else:
                 walk(obj["children"], obj)
 
@@ -1604,20 +1610,27 @@ class WorldGraph:
         value = value.casefold().strip().replace("_", " ")
         return re.sub(r"\.\d+$", "", value)
 
+    def floor_maps(self, map_path: str) -> list[str]:
+        """This map and those tiled to it on the same floor, whose monsters
+        can walk up to her. Not the floors above and below: live, on
+        2026-12-24, a level 55 wraith was rated by its level 72 kin one
+        floor down, and she would not fight the pack that boxed her in."""
+        return [map_path, *(
+            edge.destination
+            for edge in getattr(self.nodes.get(map_path), "edges", ())
+            if edge.kind == "tile" and
+            edge.label not in ("tile_path_9", "tile_path_10"))]
+
     def monster_level(self, *identities: str,
                       map_path: str = "") -> int:
-        # Resolve an exact live name/animation to an authored monster level.
+        # Resolve an exact live name/animation to an authored monster level:
+        # the highest on her floor here, else the highest anywhere.
         normalized = tuple(self._semantic_name(value)
                            for value in identities if value)
         if map_path:
-            paths = [map_path]
-            node = self.nodes.get(map_path)
-            if node is not None:
-                paths.extend(edge.destination for edge in node.edges
-                             if edge.kind == "tile")
             local = [
                 self.map_monster_levels.get(path, {}).get(identity, 0)
-                for path in paths for identity in normalized
+                for path in self.floor_maps(map_path) for identity in normalized
             ]
             if any(local):
                 return max(local)
@@ -1626,22 +1639,24 @@ class WorldGraph:
             for identity in normalized
         ), default=0)
 
+    def carrier_level(self, carrier: KeyCarrier) -> int:
+        """The level her defence rates a key carrier at when she meets it
+        (monster_level by name and looks, NavigateThenTask._dangerous): its
+        authored level or more, 0 when that is unknown."""
+        return carrier.level and max(carrier.level, self.monster_level(
+            carrier.monster_name, *carrier.visuals, map_path=carrier.map_path))
+
     def level_rerolled(self, *identities: str, map_path: str) -> bool:
-        """Whether a spawn on this map or one tiled to it rerolls this
+        """Whether a spawn on this map or one of floor_maps rerolls this
         monster's level from the map difficulty (map_rerolled_monsters)."""
         normalized = {self._semantic_name(value)
                       for value in identities if value}
-        paths = [map_path]
-        node = self.nodes.get(map_path)
-        if node is not None:
-            paths.extend(edge.destination for edge in node.edges
-                         if edge.kind == "tile")
         return any(normalized & self.map_rerolled_monsters.get(path, set())
-                   for path in paths)
+                   for path in self.floor_maps(map_path))
 
     def highest_level(self, *identities: str, map_path: str) -> int:
-        """The highest level this monster can have on this map or one tiled
-        to it, 0 when unknown: its authored level, or the most the server
+        """The highest level this monster can have on this map or one of
+        floor_maps, 0 when unknown: its authored level, or the most the server
         rolls from the difficulty of a map that rerolls it (spawn_point.c:
         one above the purple of exp.c's level_color, which is within a
         quarter and 4 of the difficulty)."""
@@ -1649,9 +1664,7 @@ class WorldGraph:
         if not self.level_rerolled(*identities, map_path=map_path):
             return level
         normalized = {self._semantic_name(value) for value in identities if value}
-        node = self.nodes.get(map_path)
-        for path in (map_path, *(edge.destination for edge in getattr(node, "edges", ())
-                                 if edge.kind == "tile")):
+        for path in self.floor_maps(map_path):
             if not normalized & self.map_rerolled_monsters.get(path, set()):
                 continue
             difficulty = int(getattr(self.nodes.get(path), "difficulty", 0) or 0)
@@ -7373,6 +7386,10 @@ class NavigateThenTask(BotTask):
         # fought until it dies or is more than 4 tiles off, so an opening
         # square does not flip her back to retreating mid-fight.
         self._cornered_target = 0
+        # The attacker she fights boxed in beside a dangerous one: kept while
+        # it hits her within two tiles, so the square she closed in from is
+        # no way out.
+        self._boxed_target = 0
         # Targets a cornered fight has been logged for, once each.
         self._cornered_logged: set[int] = set()
         # Since when a cornered split has held with no step (0: not).
@@ -7427,7 +7444,7 @@ class NavigateThenTask(BotTask):
         self._stand_total = 0.0
         self._stand_all = 0.0
         self._stand_tick_at = 0.0
-        self._cornered_target = 0
+        self._cornered_target = self._boxed_target = 0
         self._cornered_logged.clear()
         self._cornered_hold_since = 0.0
         self._split_hold = None
@@ -7723,6 +7740,9 @@ class NavigateThenTask(BotTask):
                            now: float) -> None:
         m = client.state.map
         self._retreat_attempt = (m.path, x, y, now)
+        # Its answer can no longer be told: her last step in is not learned
+        # as blocked because she has left its square again.
+        self._combat_attempt = None
         self._retreat_from = (m.path, m.world_x, m.world_y)
         self._retreat_sent_at = now
 
@@ -9593,7 +9613,7 @@ class NavigateThenTask(BotTask):
                              "recall")
             self._escaping = True
             self._defending = True
-            self._last_pull_target = 0
+            self._last_pull_target = self._boxed_target = 0
             if getattr(client.state, "combat", False):
                 await client.set_combat(False)
             return True
@@ -9622,10 +9642,40 @@ class NavigateThenTask(BotTask):
         resolver = getattr(self.navigation.graph, "monster_level", None)
         dangerous = [threat for threat in threats
                      if self._dangerous(client, threat[3])]
+        # Boxed in (COMBAT.md, "Boxed in by dangerous ones"): a dangerous one
+        # within two tiles, hits or misses at her, and no step that gains
+        # distance. Where the last resort may fight it does, for combat off
+        # has nowhere to take her: her attackers stay in the fight, the
+        # dangerous ones among them. One that leaves her alone is left
+        # alone, as a passer-by is; hit text that names nothing in view (a
+        # spell's) could be any of them. While safety has her safe she stays
+        # in the fight she closed in for; below that a way out always wins.
+        # Nor does a passer-by's own hit hide such a spell, unless
+        # passers-by are all that hits her.
+        attackers = (threats if passer_contact(client, threats, passers, 3.0)
+                     else fight_threats)
+        hitters = {threat[3].target_id for threat in attackers
+                   if self._hit_by(client, threat[3])}
+        hitting = [threat for threat in fight_threats if threat[0] <= 4 and
+                   (not hitters or threat[3].target_id in hitters)]
+        boxed_in = bool(
+            dangerous and hitting and contact and not hold_fire and
+            min(threat[0] for threat in dangerous) <= 2 and
+            ((safe and any(threat[0] <= 2 and
+                           threat[3].target_id == self._boxed_target
+                           for threat in hitting)) or
+             not await self._retreat_step(client, dangerous, gain_only=True,
+                                          probe=True)))
+        if boxed_in:
+            passers = passers | {
+                threat[3].target_id for threat in dangerous
+                if hitters and threat[3].target_id not in hitters}
+        else:
+            self._boxed_target = 0
         if dangerous:
             danger_ids = {threat[3].target_id for threat in dangerous}
-            manageable = [threat for threat in threats
-                          if threat[3].target_id not in danger_ids]
+            manageable = [threat for threat in threats if boxed_in or
+                          threat[3].target_id not in danger_ids]
             fight_manageable = [threat for threat in manageable
                                 if threat[3].target_id not in passers]
             committed = next((
@@ -9633,6 +9683,11 @@ class NavigateThenTask(BotTask):
                 if entry[3].target_id == committed_id), None)
             nearest = committed or min(
                 fight_manageable, key=lambda value: value[0], default=None)
+            if boxed_in:
+                attacker = min(hitting, key=lambda value: value[0])
+                if nearest is None or nearest[0] > attacker[0]:
+                    nearest = attacker
+                self._boxed_target = nearest[3].target_id
             nearby = [threat for threat in manageable if threat[0] <= 4]
             fight_nearby = [threat for threat in nearby
                             if threat[3].target_id not in passers]
@@ -9679,7 +9734,8 @@ class NavigateThenTask(BotTask):
             selected_danger = (
                 bool(getattr(client.state, "combat", False)) and
                 getattr(client.state, "target_id", 0) in danger_ids)
-            if closest_danger[0] <= 2 or selected_danger:
+            if ((closest_danger[0] <= 2 or selected_danger) and
+                    (safety_action_issued or not boxed_in)):
                 self._defending = True
                 if safety_action_issued:
                     # FIRE/APPLY was just sent by SafetyPolicy: a clear in
@@ -9707,10 +9763,12 @@ class NavigateThenTask(BotTask):
         # A critical escape that found no step gaining distance skips it too:
         # its equal-distance steps shuffled her beside a troll, combat off,
         # and the cornered defence below fights instead.
+        # So does being boxed in by dangerous ones: between heals she fights.
         # A heal waiting for her action timer holds even then: a fight
         # below would restart the timer it waits for.
-        safety_hold = not safe and (not starving_without_food(client) or
-                                    heal_waiting(client))
+        safety_hold = not safe and (
+            not (boxed_in or starving_without_food(client)) or
+            heal_waiting(client))
         if (safety_hold and (safety_action_issued or heal_waiting(client)) and
                 time.monotonic() < self._pressed_pause_until):
             # Healing up after a fight that got nowhere (_press_stalled) is
@@ -13413,8 +13471,8 @@ def route_death_blocked_maps(client: AtrinikClient, graph: "WorldGraph", *,
 
 
 # Key hunts (docs/ROUTING.md 4.12). A key carrier is hunted only when its
-# authored level is at least this far below hers: the gap at which a
-# hostile is outclassed (NavigateThenTask.OUTCLASSED_LEVEL_GAP).
+# level (WorldGraph.carrier_level) is at least this far below hers: the gap
+# at which a hostile is outclassed (NavigateThenTask.OUTCLASSED_LEVEL_GAP).
 KEY_HUNT_LEVEL_GAP = NavigateThenTask.OUTCLASSED_LEVEL_GAP
 # A hunt that failed waits this long before the same lock is hunted again;
 # one that started (and was perhaps dropped at a handover, or lost with its
@@ -13495,12 +13553,14 @@ def key_hunt_verdict(client: AtrinikClient, graph: "WorldGraph", *,
     access, but can with exactly one more lock, and a known carrier of
     that lock (WorldGraph.key_carriers) qualifies: she lacks the lock; no
     hunt for it failed, started or was dropped lately
-    (key_hunt_failed_recently); its level is known and at
-    least KEY_HUNT_LEVEL_GAP under hers; its key's name opens that lock
+    (key_hunt_failed_recently); its level is known and, as
+    her defence rates it (WorldGraph.carrier_level), at least
+    KEY_HUNT_LEVEL_GAP under hers; its key's name opens that lock
     alone (an ambiguous name never shows in her access); and its map is
     reachable now, not quarantined, not behind a route death
     (route_death_blocked_maps) and not all out of her league
-    (residents_out_of_league). The spots are taken in rank order, each
+    (residents_out_of_league), nor home to a resident she would step away
+    from rather than fight (dangerous_residents). The spots are taken in rank order, each
     lock's carriers by level. Whether she then farms the spot stays with
     the farm choice and its encounter verdict.
 
@@ -13530,12 +13590,13 @@ def key_hunt_verdict(client: AtrinikClient, graph: "WorldGraph", *,
     marked = out_of_league_marks(client)
 
     def huntable(carrier: KeyCarrier) -> bool:
-        return (0 < carrier.level <= level - KEY_HUNT_LEVEL_GAP and
+        return (0 < graph.carrier_level(carrier) <= level - KEY_HUNT_LEVEL_GAP and
                 carrier.map_path in graph.nodes and
                 carrier.key_name.casefold().strip() not in ambiguous and
                 float(quarantine.get(carrier.map_path, 0.0) or 0.0) <= now and
                 carrier.map_path not in blocked and
-                not residents_out_of_league(graph, (carrier.map_path,), marked))
+                not residents_out_of_league(graph, (carrier.map_path,), marked) and
+                not dangerous_residents(graph, carrier.map_path, level))
 
     candidates = {lock_id: [carrier for carrier in found if huntable(carrier)]
                   for lock_id, found in carriers.items()
@@ -13630,6 +13691,18 @@ def residents_out_of_league(graph: "WorldGraph", paths: Iterable[str],
             return ()
         kinds.add(spawn.named)
     return tuple(sorted(kinds))
+
+
+def dangerous_residents(graph: "WorldGraph", path: str, level: int) -> bool:
+    """Whether a hostile resident of ``path`` is one her defence steps away
+    from at ``level`` (NavigateThenTask._dangerous, the same rating).
+    residents_out_of_league knows only the kinds that out-healed her."""
+    peaceful = graph.peaceful_monster_identities | getattr(
+        graph.nodes.get(path), "peaceful_identities", set())
+    return any(graph.monster_level(identity, map_path=path) >=
+               level + NavigateThenTask.DANGEROUS_LEVEL_GAP
+               for identity in graph.map_monster_levels.get(path, ())
+               if identity not in peaceful)
 
 
 def farm_verdict_passes(spot: dict, ratings_known: bool) -> bool:
@@ -16238,6 +16311,14 @@ class FarmCircuitTask(BotTask):
                     "_emergency_recall_sent_at", "_emergency_recall_feedback",
                     "_recall_wand_fired")
 
+    @classmethod
+    def _carry_recall(cls, before: Any, after: Any) -> None:
+        """Hand a Word of Recall under way from one fighter to the next, so
+        the next fires no second one."""
+        for name in cls.RECALL_STATE:
+            if hasattr(before, name) and hasattr(after, name):
+                setattr(after, name, getattr(before, name))
+
     def _spot_key(self) -> str:
         return self_improvement.spot_key(self.spot, self.legs)
 
@@ -16471,9 +16552,7 @@ class FarmCircuitTask(BotTask):
         if self.child is not None:
             previous = getattr(self.child, "task", None)
             self.child = self._new_child()
-            for name in self.RECALL_STATE:
-                if hasattr(previous, name):
-                    setattr(self.child.task, name, getattr(previous, name))
+            self._carry_recall(previous, self.child.task)
             self._farm_started_at = 0.0
             self._empty_spawn_since = 0.0
         if pause:
@@ -17849,9 +17928,8 @@ class FarmCircuitTask(BotTask):
         before, self.child = self.child, child
         if (before is not None and isinstance(before.task, FarmTask) and
                 isinstance(child.task, FarmTask)):
-            for name in (*self.RECALL_STATE, "hold_new_pulls"):
-                if hasattr(before.task, name):
-                    setattr(child.task, name, getattr(before.task, name))
+            self._carry_recall(before.task, child.task)
+            child.task.hold_new_pulls = before.task.hold_new_pulls
             child.task.restart_sweep()
         # A child resumed after minutes last moved long ago: that is not
         # being cornered (NavigateThenTask.TRANSIT_CORNERED_SECONDS).
@@ -18234,6 +18312,7 @@ class FarmCircuitTask(BotTask):
         """Record a finished key hunt; a failed one is not hunted again for
         KEY_HUNT_BACKOFF_SECONDS (key_hunt_failed_recently)."""
         self._key_hunt = None
+        self._carry_recall(hunt.task, getattr(self.child, "task", None))
         self._key_hunt_check_at = self.clock()
         if hunt.status == TaskStatus.COMPLETE:
             log.info("key hunt done: %s from %s", hunt.lock_id,
@@ -20969,6 +21048,7 @@ class FarmCircuitTask(BotTask):
                 dropped.append(task.name)
                 setattr(self, name, None)
                 if isinstance(task, KeyHuntTask):
+                    self._carry_recall(task.task, getattr(self.child, "task", None))
                     # Not hunted again at once (key_hunt_failed_recently).
                     recorder = getattr(client, "record_action", None)
                     if recorder is not None:
@@ -22271,6 +22351,12 @@ class FarmCircuitTask(BotTask):
             return True
         if self._key_hunt is not None:
             hunt = self._key_hunt
+            # The walk to the carrier asks for the emergency recall as a
+            # farm walk does; its fighter asks only once she has arrived.
+            if (isinstance(getattr(hunt, "task", None), FarmTask) and
+                    (await self._transit_emergency_recall(client, hunt.task) or
+                     await hunt.task.recall_pending_step(client))):
+                return True
             await hunt.tick(client)
             if (hunt.status == TaskStatus.FAILED and
                     hunt.error == hunt.navigation.error and
@@ -23140,6 +23226,7 @@ class FarmCircuitTask(BotTask):
             await client.clear_actions()
             await client.set_combat(False)
             self._key_hunt = hunt
+            self._carry_recall(farm, hunt.task)
             self._key_hunt_since = time.time()
             note_key_hunt(client, hunt)
             await hunt.tick(client)
