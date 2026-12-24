@@ -2742,6 +2742,11 @@ holds the flag's offer; `NavigateTask` takes a voyage with
   amulet of Llwyfen, which has no other use; that is not modelled. The
   Nyhelobo suffix (1.1) is unchanged. LEARNING 4.5's `quest-gate` facts
   are not read: F8 offers them.
+- **Quest list still to come.** A login clears `quests_loaded`, and every
+  quest-gated exit is closed until the list arrives. Her client asks for it
+  again every 5 seconds, and a farm walk without a route waits up to a minute
+  for it (`farm-quest-list-hold`) before it is planned, so that no farm behind
+  such an exit is set aside as unreachable.
 - **No stranding.** A voyage is offered only when, from its arrival, a
   component route over the static graph and the other offered voyages
   reaches the map she boarded on or her savebed map. Dropping one voyage

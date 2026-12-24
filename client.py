@@ -2349,9 +2349,12 @@ class AtrinikClient:
             try:
                 await self.connect()
                 keepalive = asyncio.create_task(self._keepalive_loop())
+                quest_list = asyncio.create_task(self._quest_list_loop())
                 try:
                     await self._read_loop()
                 finally:
+                    quest_list.cancel()
+                    await asyncio.gather(quest_list, return_exceptions=True)
                     keepalive.cancel()
                     # Its outcome never replaces the read loop's: a failure
                     # of its own is only logged.
@@ -2403,6 +2406,27 @@ class AtrinikClient:
                 continue
             try:
                 await self.send_keepalive()
+            except ConnectionError:
+                # The read loop sees the same failure and reconnects.
+                return
+
+    # The login's request for her quest list is asked again this often until
+    # the list arrives.
+    QUEST_LIST_RETRY_SECONDS = 5.0
+
+    async def _quest_list_loop(self) -> None:
+        """Ask for her quest list again until it has arrived, for one
+        connection. Exits that open with a quest stay shut to her planner
+        without it, and a login asked for it only once. Live, on 2026-12-24,
+        her best farm was behind one, and every map of it was set aside
+        as unreachable."""
+        while not self._closed:
+            await asyncio.sleep(self.QUEST_LIST_RETRY_SECONDS)
+            if (self.state.phase != "playing" or self.writer is None or
+                    self.state.quests_loaded):
+                continue
+            try:
+                await self.request_quests()
             except ConnectionError:
                 # The read loop sees the same failure and reconnects.
                 return

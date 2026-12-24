@@ -568,6 +568,13 @@ def enabled(client: Any) -> bool:
     return bool(getattr(getattr(client, "config", None), "dialogue_edges", False))
 
 
+def awaits_journal(client: Any, graph: Any) -> bool:
+    """Whether some exit is shut to her planner only because her quest list
+    has not arrived since she logged in (UnlockState.met fails closed)."""
+    return (enabled(client) and bool(getattr(graph, "gated_exits", None)) and
+            not getattr(getattr(client, "state", None), "quests_loaded", True))
+
+
 def _refusals(client: Any, fingerprint: str, now: float) -> dict[str, dict]:
     """Her live voyage refusals; a changed unlock state lifts them all."""
     refusals = getattr(client, "_dialogue_refusals", None)
