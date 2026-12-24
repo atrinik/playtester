@@ -203,10 +203,11 @@
 
       <div id="tab-activity" class="tab">
         <div class="tab-tools">
-          <select id="activity-mode"><option value="decisions">Decisions</option><option value="actions">Raw orders</option></select>
+          <select id="activity-mode"><option value="decisions">Decisions</option><option value="record">Record (30 days)</option><option value="actions">Raw orders</option></select>
           <input id="activity-search" placeholder="Filter" autocomplete="off">
         </div>
         <div id="activity" class="activity scroll"></div>
+        <button type="button" id="activity-older" hidden>Show older</button>
       </div>
 
       <div id="tab-chat" class="tab">
@@ -348,6 +349,6 @@
   </main>
   <div id="toast" role="status"></div>
   <script src="/cytoscape-3.35.1.min.js"></script>
-  <script src="/app.js?v=66"></script>
+  <script src="/app.js?v=67"></script>
 </body>
 </html>
