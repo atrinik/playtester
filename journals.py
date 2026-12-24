@@ -29,8 +29,8 @@ stays small, and the big picture follows from the small ones.
   runs without the interpreter.
 - **Off the event loop.** One daemon thread (``sera-journals``) does every
   request and database call, one request at a time and at least
-  ``PACE_SECONDS`` apart; the large ones wait
-  while the owner chats; the small pages share the background readers' gate
+  ``PACE_SECONDS`` apart; the large ones share one slot with the chat and
+  other background work (local_model.LargeSlot); the small pages share the background readers' gate
   (local_model.BackgroundGate).
 - **An opinion, never a rule.** The dashboard and the Sera chat show the
   pages; nothing that decides what she does reads them. They stay in her
@@ -54,7 +54,7 @@ from . import knowledge
 from .knowledge_links import Atlas, atlas
 from .local_model import (BACKGROUND_GATE, BACKGROUND_MAX_TOKENS,
                           BACKGROUND_TIMEOUT,
-                          BackgroundGate, NoAnswer, Refused, RetryableError,
+                          BackgroundGate, LargeSlot, NoAnswer, Refused, RetryableError,
                           Transport, background_wait, endpoint_url, public_host,
                           read_key_file, send, urllib_transport)
 
@@ -102,7 +102,7 @@ REWRITE_SECONDS = 3 * 3600.0
 BIG_REWRITE_SECONDS = 8 * 3600.0
 # A page whose request failed or whose answer was no use waits this long.
 RETRY_SECONDS = 3600.0
-# How long a large page waits to look again while the owner chats.
+# How long a large page waits to look again while the slot is taken.
 CHAT_WAIT_SECONDS = 60.0
 # A page whose subject has been gone this long is dropped (at a start the
 # content is read late, and a place may lack some of its texts until then).
@@ -628,7 +628,7 @@ class JournalWriter:
                  clock: Callable[[], float] = time.time,
                  pace: float = PACE_SECONDS, timeout: float = BACKGROUND_TIMEOUT,
                  gate: BackgroundGate = BACKGROUND_GATE,
-                 chatting: Callable[[], bool] = lambda: False):
+                 slot: LargeSlot | None = None):
         self.url, self.model, self.__key = endpoint_url(url), model.strip(), key
         self.big_url = endpoint_url(big_url) if big_url.strip() else ""
         self.big_model, self.__big_key = big_model.strip(), big_key
@@ -636,10 +636,8 @@ class JournalWriter:
         self.content, self.level = content, level
         self.transport, self.clock = transport, clock
         self.pace, self.timeout, self.gate = pace, timeout, gate
-        # Whether the owner is using the chat: its key serves one request
-        # at a time, and the large pages use it too.
-        self.chatting = chatting
-        self.large_running = False
+        # The large model's one slot, shared with the chat.
+        self.slot = slot if slot is not None else LargeSlot()
         self._wake = threading.Event()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -773,7 +771,7 @@ class JournalWriter:
                 return 0.0
             # A model that does not answer holds up only its own pages.
             until = {big: at for big, (_, at) in self._down.items()}
-            if self.big_url and self.chatting():
+            if self.big_url and not self.slot.free():
                 until[True] = max(until.get(True, 0.0), now + CHAT_WAIT_SECONDS)
             one = next((page for page in waiting
                         if now >= until.get(self._big(page), 0.0)), None)
@@ -781,7 +779,10 @@ class JournalWriter:
                 return min([IDLE_SECONDS] + [
                     max(1.0, until[self._big(page)] - now) for page in waiting])
         big = self._big(one)
-        if not big:
+        if big:
+            if not self.slot.take():
+                return 1.0   # taken just now: the small pages go on
+        else:
             wait = self.gate.acquire()
             if wait:
                 self._chosen = one
@@ -796,15 +797,12 @@ class JournalWriter:
         with self._lock:
             self.sent += 1
         try:
-            self.large_running = big
             try:
                 answer = send(self.transport, self.big_url if big else self.url,
                               self.__big_key if big else self.__key,
                               build_request(model, one), self.timeout, label="journal")
             finally:
-                self.large_running = False
-                if not big:
-                    self.gate.release()
+                (self.slot if big else self.gate).release()
         except NoAnswer:
             with self._lock:
                 self.no_answer += 1
@@ -866,8 +864,7 @@ def build(url: str, *, model: str, key_file: Path | None, graph: Any,
           content: Callable[[], Any] = lambda: None,
           level: Callable[[], int] = lambda: 0, big_url: str = "",
           big_model: str = "", big_key_file: Path | None = None,
-          chatting: Callable[[], bool] = lambda: False
-          ) -> "JournalWriter | NullJournals":
+          slot: LargeSlot | None = None) -> "JournalWriter | NullJournals":
     """The writer the configuration asks for: ``NullJournals`` with no URL.
     Raises local_model.ConfigError for an unusable URL or key file."""
     if not url.strip():
@@ -877,4 +874,4 @@ def build(url: str, *, model: str, key_file: Path | None, graph: Any,
                if big_url.strip() and big_key_file is not None else "")
     return JournalWriter(url, model=model, key=key, graph=graph, store=store,
                          character=character, content=content, level=level, big_url=big_url,
-                         big_model=big_model, big_key=big_key, chatting=chatting)
+                         big_model=big_model, big_key=big_key, slot=slot)

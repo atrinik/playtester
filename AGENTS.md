@@ -182,9 +182,9 @@
   `/api/search` (scope `knowledge` or `situations`) is a read route in
   `controls.ROUTES`.
 - Her activity record and its half-day reviews (docs/REVIEW.md, `activity.py`,
-  `review.py`) are for the owner to read. Nothing that decides what she does
-  may read the recorder, the reviewer or their tables (`activity`,
-  `activity_events`, `stall_scenes`, `reviews`), nor may the feedback
+  `review.py`, `review_text.py`) are for the owner to read. Nothing that
+  decides what she does may read the recorder, the reviewer or their tables
+  (`activity`, `activity_events`, `stall_scenes`, `reviews`), nor may the feedback
   filer or its producers: their issues are public and the record is
   private. It may only read a task's state, never call a task method that
   changes it (`FarmTask.pull_rest_due` does). The loop never writes it:

@@ -1179,6 +1179,18 @@ class BotMemory:
                        WHERE server = ? AND account = ? AND character = ?
                        ORDER BY until DESC LIMIT ?))""", (*owner, *owner, REVIEW_ROWS))
 
+    def save_review_text(self, character: str, review: int, text: dict[str, Any], *,
+                         timeout: float = 10.0) -> None:
+        """Add the model's words (review_text.py) to one of her reviews."""
+        owner = (int(review), self.server, self.account, character.casefold())
+        with self._connect(timeout) as db:
+            row = db.execute("""SELECT report_json FROM reviews WHERE id = ? AND server = ?
+                                AND account = ? AND character = ?""", owner).fetchone()
+            if row is not None:
+                db.execute("UPDATE reviews SET report_json = ? WHERE id = ?", (json.dumps(
+                    {**json.loads(row[0]), "text": text}, ensure_ascii=False,
+                    separators=(",", ":")), owner[0]))
+
     def reviews(self, character: str, *, limit: int = 1, before: int = 0,
                 timeout: float = 10.0) -> list[dict[str, Any]]:
         """Her newest reviews, newest first; ``before`` a review's id for

@@ -666,11 +666,16 @@ async def get_reviews(backend, args):
         for item in row.pop("better", None) or ():
             since.setdefault(item["now"], []).append(f"{item['code']} {item['subject']}".strip())
         row["since_last_report"] = since
+        # A model's words, not checked, stay on the page: they would push
+        # findings out, and a reader here can look at the evidence.
+        row.pop("text", None)
         for name, bulky in (("trips", ("why", "evidence")), ("versions", ("since", "until")),
                             ("findings", ("events", "id", "severity", "subject"))):
             for item in row.get(name) or ():
                 for key in bulky:
                     item.pop(key, None)
+    for unused in ("names", "writer"):
+        found.pop(unused, None)
     return {**found, "note": REVIEW_NOTE}
 
 

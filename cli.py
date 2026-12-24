@@ -866,6 +866,17 @@ def start_interpreter(client: Any, args: argparse.Namespace) -> None:
     logging.getLogger(__name__).info("interpreter on: %s", client.interpreter.tag)
 
 
+def large_slot(client: Any) -> Any:
+    """The one slot of the chat's key that her journal, the daily digest and
+    the review share, and leave to the owner (local_model.LargeSlot)."""
+    from .local_model import LargeSlot
+
+    if getattr(client, "large_slot", None) is None:
+        client.large_slot = LargeSlot(lambda: bool(getattr(
+            getattr(client, "owner_chat", None), "in_use", bool)()))
+    return client.large_slot
+
+
 def start_leads(client: Any, args: argparse.Namespace) -> None:
     """Start the lead reader (leads.py) with the interpreter's endpoint,
     model and key, and the chat's for the daily digest; off without the
@@ -884,7 +895,7 @@ def start_leads(client: Any, args: argparse.Namespace) -> None:
             character=lambda: getattr(client, "_memory_character", "") or "",
             digest_url=str(getattr(args, "chat_url", "") or ""),
             digest_model=str(getattr(args, "chat_model", "") or sera_chat.DEFAULT_MODEL),
-            digest_key_file=getattr(args, "chat_key_file", None))
+            digest_key_file=getattr(args, "chat_key_file", None), slot=large_slot(client))
     except (local_model.ConfigError, ValueError) as error:
         logging.getLogger(__name__).error("leads off: %s", error)
         return
@@ -912,8 +923,7 @@ def start_journals(client: Any, args: argparse.Namespace, graph: Any) -> None:
             big_url=str(getattr(args, "chat_url", "") or ""),
             big_model=str(getattr(args, "chat_model", "") or sera_chat.DEFAULT_MODEL),
             big_key_file=getattr(args, "chat_key_file", None),
-            chatting=lambda: bool(getattr(getattr(client, "owner_chat", None),
-                                          "in_use", bool)()))
+            slot=large_slot(client))
     except (local_model.ConfigError, ValueError) as error:
         logging.getLogger(__name__).error("journals off: %s", error)
         return
@@ -1023,17 +1033,24 @@ def start_embeddings(client: Any, args: argparse.Namespace,
     logging.getLogger(__name__).info("embeddings on: %s", service.model)
 
 
-def start_activity(client: Any, graph: Any, loop: asyncio.AbstractEventLoop) -> None:
+def start_activity(client: Any, graph: Any, loop: asyncio.AbstractEventLoop,
+                   args: argparse.Namespace) -> None:
     """Start her activity record (activity.py): what she spends her time on
-    and her stalls, for the owner's review, and the reviews (review.py)."""
-    from . import embeddings, review
+    and her stalls, for the owner's review, and the reviews (review.py),
+    with the chat model's words on them (review_text.py) if there is one."""
+    from . import embeddings, review, review_text, sera_chat
 
     client.activity_record.version = build_info()["label"]
     client.activity_record.start(
         embeddings.loop_terms(client, loop),
         lambda: getattr(graph, "nodes", None) or ())
     client.reviewer = review.Reviewer(
-        client._memory_store, lambda: getattr(client, "_memory_character", "") or "")
+        client._memory_store, lambda: getattr(client, "_memory_character", "") or "",
+        explainer=review_text.build(
+            str(getattr(args, "chat_url", "") or ""),
+            model=str(getattr(args, "chat_model", "") or sera_chat.DEFAULT_MODEL),
+            key_file=getattr(args, "chat_key_file", None), slot=large_slot(client),
+            name=lambda path: review.place_name(graph, path)))
     client.reviewer.start()
 
 
@@ -1236,7 +1253,7 @@ async def main_async(args: argparse.Namespace) -> None:
         start_lessons(client, args)
         start_choices(client, args, engine)
         start_embeddings(client, args, asyncio.get_running_loop())
-        start_activity(client, graph, asyncio.get_running_loop())
+        start_activity(client, graph, asyncio.get_running_loop(), args)
         from .controls import controls_socket_path
 
         web_server = WebControlServer(

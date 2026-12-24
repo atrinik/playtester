@@ -39854,8 +39854,8 @@ class WebTests(RouteDeathReachIsolation, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status, 200)
         self.assertIn(b"Atrinik Observer", page)
         self.assertIn(b'data-tab="activity"', page)
-        self.assertIn(b"/app.js?v=71", page)
-        self.assertIn(b"/style.css?v=34", page)
+        self.assertIn(b"/app.js?v=72", page)
+        self.assertIn(b"/style.css?v=35", page)
         status, script = await self.request("GET", "/app.js")
         self.assertEqual(status, 200)
         self.assertIn(b"function renderGround", script)
@@ -43224,6 +43224,12 @@ class MindViewTests(unittest.IsolatedAsyncioTestCase):
 
                 (row,) = (await get(""))["reviews"]
                 self.assertEqual(row["until"], 3.0)
+                # Its maps by name, and what its model did.
+                memory.save_review("Sera", 3, 4.0, 5.0, {"until": 4.0, "findings": [
+                    {"figures": {"map": "/valley/old_mill"}}, {"figures": {}}]})
+                found = await get("")
+                self.assertEqual((found["names"], found["writer"]),
+                                 ({"/valley/old_mill": "old mill"}, {"active": False}))
                 self.assertEqual([found["until"] for found in (await get(
                     f"?limit=5&before={row['id']}"))["reviews"]], [2.0, 1.0])
                 self.assertEqual((await get("?scene=1"))["scene"]["data"], {"steps": 4})
@@ -43233,7 +43239,8 @@ class MindViewTests(unittest.IsolatedAsyncioTestCase):
                         "GET", f"/api/reviews?{query}"))[0], 400)
                 with patch.object(memory, "reviews",
                                   side_effect=sqlite3.OperationalError("locked")):
-                    self.assertEqual(await get(""), {"reviews": [], "busy": True})
+                    found = await get("")
+                    self.assertEqual((found["reviews"], found["busy"]), ([], True))
 
     def test_the_page_opens_on_the_mind_view_with_every_card(self):
         import re
@@ -43267,8 +43274,8 @@ class MindViewTests(unittest.IsolatedAsyncioTestCase):
         # script has loaded (the Sera panel's state is defined after this).
         self.assertIn("if (init) return;", section)
         # The page asks for the new versions, which the home-lab role pins.
-        self.assertIn("/app.js?v=71", html)
-        self.assertIn("/style.css?v=34", html)
+        self.assertIn("/app.js?v=72", html)
+        self.assertIn("/style.css?v=35", html)
 
     def test_the_graph_is_drawn_whole_and_only_changed_where_her_knowledge_did(self):
         html, script, css = self.static()
@@ -67716,6 +67723,8 @@ from .test_activity import (ActivityDoingTests, ActivityEventTests,  # noqa: E40
 # Her half-day reviews of that record (test_review.py).
 from .test_review import (ReviewerTests, ReviewFigureTests,  # noqa: E402,F401
                           ReviewFindingTests)
+from .test_review_text import (ExplainerTests, LargeSlotTests,  # noqa: E402,F401
+                               ReviewAnswerTests, ReviewNotesTests)
 
 
 if __name__ == "__main__":

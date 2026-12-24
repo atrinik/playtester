@@ -421,6 +421,7 @@ body.view-mind .layout, body:not(.view-mind) .mind { display: none; }
 .m-review .list { grid-template-columns: minmax(0, 1fr); }
 .m-review .reading, .m-review .reading-head, .m-review .reading-head > * { min-width: 0; overflow-wrap: anywhere; }
 .m-review .reading-head .flag { flex: none; }
+.m-review-reading { font-style: italic; }
 .m-review td { overflow-wrap: anywhere; }
 .m-review-scene small { display: block; margin-top: .3rem; white-space: pre-wrap; color: var(--muted); }
 .m-options > summary { margin: 0; font-size: 11px; }

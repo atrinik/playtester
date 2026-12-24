@@ -27,7 +27,8 @@ last one.
   (``local_model.BackgroundGate``), so the background readers together
   hold the model's node, which serves one request at a time, at most
   about a third of the time; the digest's input is at most ``DIGEST_INPUT_CHARACTERS``
-  within the large model's 8k context. No ``think`` field is ever sent.
+  within the large model's 8k context, and it waits for that model's slot
+  (``local_model.LargeSlot``). No ``think`` field is ever sent.
 - **Validation.** Strict JSON; a lead is kept only when its kind is one of
   ``LEAD_KINDS`` and its subject is a short name the text holds and says
   something about (``passage``); lists of creatures or spells and a shop's
@@ -54,7 +55,7 @@ from typing import Any, Callable
 from . import knowledge
 from .local_model import (BACKGROUND_GATE, BACKGROUND_MAX_TOKENS,
                           BACKGROUND_TEMPERATURE, BACKGROUND_TIMEOUT,
-                          BackgroundGate, NoAnswer, Refused, RetryableError,
+                          BackgroundGate, LargeSlot, NoAnswer, Refused, RetryableError,
                           Transport, background_wait, endpoint_url, public_host,
                           read_key_file, send, urllib_transport)
 
@@ -368,7 +369,7 @@ class LeadReader:
                  transport: Transport = urllib_transport,
                  clock: Callable[[], float] = time.time,
                  pace: float = PACE_SECONDS, timeout: float = REQUEST_TIMEOUT,
-                 gate: BackgroundGate = BACKGROUND_GATE):
+                 gate: BackgroundGate = BACKGROUND_GATE, slot: LargeSlot | None = None):
         self.url = endpoint_url(url)
         self.model = model.strip()
         self.tag = f"leads/{self.model}/{PROMPT_VERSION}"
@@ -380,6 +381,8 @@ class LeadReader:
         self.transport, self.clock = transport, clock
         self.pace, self.timeout = pace, timeout
         self.gate = gate
+        # The large model's one slot, shared with the chat (the digest).
+        self.slot = slot if slot is not None else LargeSlot()
         self._wake = threading.Event()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -452,8 +455,12 @@ class LeadReader:
         memory = self.store() if character else None
         if memory is None:
             return IDLE_SECONDS
-        if self._digest_due(memory, character, now):
-            self._digest(memory, character, now)
+        # While the slot is taken the medium reader goes on.
+        if self._digest_due(memory, character, now) and self.slot.take():
+            try:
+                self._digest(memory, character, now)
+            finally:
+                self.slot.release()
             return self._paced(now)
         rows = memory.knowledge(character, kinds=knowledge.KINDS, unread_by=self.tag,
                                 limit=1, timeout=5.0)
@@ -592,7 +599,8 @@ class LeadReader:
 
 def build(url: str, *, model: str, key_file: Path | None, store: Callable[[], Any],
           character: Callable[[], str], digest_url: str = "", digest_model: str = "",
-          digest_key_file: Path | None = None) -> "LeadReader | NullLeads":
+          digest_key_file: Path | None = None,
+          slot: LargeSlot | None = None) -> "LeadReader | NullLeads":
     """The reader the configuration asks for: ``NullLeads`` with no URL.
     Raises local_model.ConfigError for an unusable URL or key file."""
     if not url.strip():
@@ -602,4 +610,4 @@ def build(url: str, *, model: str, key_file: Path | None, store: Callable[[], An
                   if digest_url.strip() and digest_key_file is not None else "")
     return LeadReader(url, model=model, key=key, store=store, character=character,
                       digest_url=digest_url, digest_model=digest_model,
-                      digest_key=digest_key)
+                      digest_key=digest_key, slot=slot)

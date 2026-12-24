@@ -1684,7 +1684,7 @@ $("#m-routine").onchange = renderMindLedger;
 
 // ----- How she did (review.py) -----
 // Two reports a day, made by code. Read-only: figures and findings.
-const review = { row: null, newer: [], at: 0, busy: false };
+const review = { row: null, writer: null, newer: [], at: 0, busy: false };
 const xpHour = n => n == null ? "—" : `${Intl.NumberFormat([], { notation: "compact", maximumFractionDigits: 1 }).format(n)} XP/h`;
 const mins = m => span((m || 0) * 60);
 const percent = x => `${Math.round(x * 100)}%`;
@@ -1708,12 +1708,14 @@ function findingWords(f) {
     default: return [f.code, ""];
   }
 }
-function reviewFinding(f) {
+const NOT_CHECKED = "a model's reading, not checked";
+function reviewFinding(f, reading) {
   const row = node("div", "reading"), head = node("div", "reading-head"), [title, text] = findingWords(f);
   head.append(node("b", "", title));
   if (f.minutes) head.append(node("span", `flag${{ high: " bad", medium: " warn" }[f.severity] || ""}`, `${(f.figures || {}).at_least ? "at least " : ""}${mins(f.minutes)} lost`));
   row.append(head);
   if (text) row.append(node("p", "", text));
+  if (reading) row.append(node("p", "m-review-reading", reading));
   for (const id of (f.scenes || []).slice(0, 3)) row.append(reviewScene(id));
   return row;
 }
@@ -1761,9 +1763,28 @@ function renderReview() {
   fact(facts, "XP", r.rates ? `${xpHour(r.xp.per_hour)}${change}` : `${Number(r.xp.gained).toLocaleString()} gained. Under 2 hours of play: no rates.`);
   fact(facts, "Deaths", `${r.totals.deaths}${r.xp.lost ? `, ${Number(r.xp.lost).toLocaleString()} XP lost` : ""}${r.totals.recalls ? ` · ${plural(r.totals.recalls, "emergency recall")}` : ""}`);
   fact(facts, "Stalled", `${r.stalls.at_least ? "at least " : ""}${mins(r.stalls.minutes)}`);
+  const said = r.text || {}, readings = said.readings || {};
+  if (said.summary) {
+    const box = node("div", "reading"), head = node("div", "reading-head");
+    head.append(node("b", "", "In short"), node("span", "flag muted", NOT_CHECKED));
+    box.append(head, node("p", "m-review-reading", said.summary));
+    rows.push(box);
+  }
   rows.push(facts, node("h3", "", "What cost her most"));
-  if (r.findings.length) rows.push(...r.findings.map(reviewFinding)); else rows.push(empty("Nothing stood out."));
+  if (Object.keys(readings).length) rows.push(node("span", "muted small", `The slanted text is ${NOT_CHECKED}.`));
+  if (r.findings.length) rows.push(...r.findings.map(f => reviewFinding(f, readings[f.id]))); else rows.push(empty("Nothing stood out."));
   if (r.more_findings) rows.push(empty(`${r.more_findings} smaller ones left out.`));
+  if ((said.suggestions || []).length) {
+    const head = node("div", "reading-head");
+    head.append(node("h3", "", "What to look at"), node("span", "flag muted", "a model's ideas, not checked"));
+    rows.push(head);
+    const titles = new Map(r.findings.map(f => [f.id, findingWords(f)[0]]));
+    for (const s of said.suggestions) {
+      const row = node("div", "reading");
+      row.append(node("p", "m-review-reading", s.text), node("small", "", `About: ${s.findings.map(id => titles.get(id)).filter(Boolean).join("; ")}. It worked if this gets better: ${(s.measures || []).join(", ")}.`));
+      rows.push(row);
+    }
+  }
   if ((r.better || []).length) {
     rows.push(node("h3", "", "Since the report before"));
     for (const b of r.better) {
@@ -1787,7 +1808,11 @@ function renderReview() {
 }
 // Her wealth can be known only after the report is drawn.
 function markReviewHelp() { const help = $("#m-review-help"); if (help) help.hidden = !((live || {}).economy || {}).operator_assisted_copper; }
-async function getReviews(query) { return fetch(`/api/reviews?${query}`, { cache: "no-store" }).then(r => (r.ok ? r.json() : null)).catch(() => null); }
+async function getReviews(query) {
+  const got = await fetch(`/api/reviews?${query}`, { cache: "no-store" }).then(r => (r.ok ? r.json() : null)).catch(() => null);
+  if (got) { review.writer = got.writer; for (const [path, name] of Object.entries(got.names || {})) if (!mapNames.has(path)) mapNames.set(path, clean(name)); }
+  return got;
+}
 // The newest, looked for every five minutes; an older one being read stays.
 async function pollReview() {
   markReviewHelp();
@@ -1798,7 +1823,8 @@ async function pollReview() {
     if (!got || got.busy) { if (!review.row) fill($("#m-review"), [], "Her reports are unavailable; trying again shortly."); return; }
     review.at = Date.now();
     const row = got.reviews[0] || null;
-    if (!row || !review.row || row.id !== review.row.id) { review.row = row; renderReview(); }
+    // Its words come some minutes after it.
+    if (!row || !review.row || row.id !== review.row.id || !row.text !== !review.row.text) { review.row = row; renderReview(); }
   } finally { review.busy = false; }
 }
 $("#m-review-older").onclick = async () => {
@@ -1860,7 +1886,7 @@ function renderMindCombat() {
 
 // ----- Model calls -----
 function renderMindModels() {
-  const k = mind.knowledge || {}, i = slow.interpreter, c = slow.choices, lead = k.lead_reader, lessons = ((slow.internals || {}).combat || {}).lessons, pages = (mind.journals || {}).writer, chat = mind.sera && mind.sera.status, emb = slow.embeddings;
+  const k = mind.knowledge || {}, i = slow.interpreter, c = slow.choices, lead = k.lead_reader, lessons = ((slow.internals || {}).combat || {}).lessons, pages = (mind.journals || {}).writer, chat = mind.sera && mind.sera.status, emb = slow.embeddings, rev = review.writer;
   // [who, what it does, its counters]: sent, answered, no answer, errors.
   const users = [
     ["Interpreter", "reads books and signs for facts", i && { active: i.active, model: i.model, sent: i.sent, answered: i.answered, none: i.no_answer, errors: i.errors, errorAt: i.last_error_at, last: i.last_error, extra: i.rejected ? `${i.rejected} turned down` : "" }],
@@ -1868,6 +1894,7 @@ function renderMindModels() {
     ["Leads", "reads NPC talk and lore for leads", lead && { active: lead.active, model: lead.model, sent: lead.sent, answered: lead.read, none: lead.no_answer, errors: lead.errors, errorAt: lead.last_error_at, last: lead.last_error, extra: `${lead.leads || 0} leads · ${lead.digests || 0} journal entries` }],
     ["Lessons", "learns from her fights", lessons && { active: lessons.active, model: lessons.model, sent: lessons.sent, answered: Math.max(0, (lessons.sent || 0) - (lessons.no_answer || 0) - (lessons.errors || 0)), none: lessons.no_answer, errors: lessons.errors, errorAt: lessons.last_error_at, last: lessons.last_error, extra: `${lessons.applied || 0} applied` }],
     ["Journal", "writes her own pages", pages && { active: pages.active, model: pages.big_model, sent: pages.sent, answered: pages.written + pages.rejected, none: pages.no_answer, errors: pages.errors, errorAt: pages.last_error_at, last: pages.last_error, extra: `${pages.written || 0} pages written` }],
+    ["Review", "words her half-day reviews", rev && { active: rev.active, model: rev.model, sent: rev.sent, answered: rev.answered, none: rev.no_answer, errors: rev.errors, errorAt: rev.last_error_at, last: rev.last_error, extra: rev.dropped ? `${rev.dropped} sentences dropped` : "" }],
     ["Chat", "answers you in the Sera tab", chat && { active: chat.active, model: chat.model, sent: chat.sent, answered: chat.answered, none: 0, errors: chat.errors, last: chat.last_error }],
     ["Embeddings", "files texts by meaning", emb && { active: emb.active, model: emb.model, sent: emb.sent, answered: emb.embedded, none: emb.dropped, errors: emb.errors, errorAt: emb.last_error_at, last: emb.last_error }],
   ];

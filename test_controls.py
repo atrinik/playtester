@@ -375,8 +375,11 @@ class FakeDashboard:
                 {"code": "stall", "subject": "idle /m", "events": [1], "figures": {
                     "map": "Mallory's cellar"}}], "previous": [{}], "deaths": [
                     {"id": 4, "map": "/m", "cause": "Mallory", "xp_lost": 5}], "better": [
-                    {"code": "offline", "subject": "", "now": "gone", "figures": {}}]}],
-                       "busy": False}
+                    {"code": "offline", "subject": "", "now": "gone", "figures": {}}],
+                "text": {"summary": "Mallory was slow.", "readings": {"f1": "x"}, "suggestions": [
+                    {"findings": ["f1"], "text": "Look.", "measures": ["deaths"]}],
+                         "model": "m", "at": 1.0}}],
+                       "names": {}, "writer": {}, "busy": False}
         elif path == "/api/knowledge":
             payload = {"observations": [], "facts": [
                 {"kind": "key-name", "subject": "door:/m:2,2", "value": "brass key",

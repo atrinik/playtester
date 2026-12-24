@@ -2583,12 +2583,12 @@ class BusyTests(SeraFixture):
         self.assertEqual(self.waits, [2.0, sera_chat.BUSY_WAIT, sera_chat.BUSY_MAX_WAIT])
 
     async def test_a_429_waits_for_her_journals_page_first(self):
-        page = SimpleNamespace(large_running=True)
-        self.client.journals = page
+        page = SimpleNamespace(running=True)
+        self.client.large_slot = page
 
         def sleep(seconds):
             self.waits.append(seconds)
-            page.large_running = len(self.waits) < 30
+            page.running = len(self.waits) < 30
 
         self.chat.sleep = sleep
         self.assertFalse(self.chat.in_use())
@@ -2599,7 +2599,7 @@ class BusyTests(SeraFixture):
         self.assertTrue(self.chat.in_use())     # the next page leaves the slot free
 
     async def test_the_wait_for_a_page_is_bounded(self):
-        self.client.journals = SimpleNamespace(large_running=True)
+        self.client.large_slot = SimpleNamespace(running=True)
         await self.say("Hi?", self.busy(), completion("Hello."))
         self.assertEqual(len(self.waits), sera_chat.PAGE_MAX_WAIT + 1)
 
