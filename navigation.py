@@ -9650,7 +9650,11 @@ class NavigateThenTask(BotTask):
         # alone, as a passer-by is; hit text that names nothing in view (a
         # spell's) could be any of them. While safety has her safe she stays
         # in the fight she closed in for; below that a way out always wins.
-        hitters = {threat[3].target_id for threat in threats
+        # Nor does a passer-by's own hit hide such a spell, unless
+        # passers-by are all that hits her.
+        attackers = (threats if passer_contact(client, threats, passers, 3.0)
+                     else fight_threats)
+        hitters = {threat[3].target_id for threat in attackers
                    if self._hit_by(client, threat[3])}
         hitting = [threat for threat in fight_threats if threat[0] <= 4 and
                    (not hitters or threat[3].target_id in hitters)]

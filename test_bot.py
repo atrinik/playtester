@@ -16393,6 +16393,18 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
                     hits="firestorm")
         self.assertTrue(asyncio.run(task._defend_while_navigating(client)))
         self.assertEqual(client.combat, [True])
+        # An outclassed creature nibbling at her does not hide the spell.
+        client, node, task = self._danger_box()
+        task.navigation.graph.monster_levels["small rat"] = 5
+        node.blocked.discard((17, 7))
+        self._place(client, (804, (17, 7), "small rat"),
+                    (801, (15, 6), "lava golem"), (802, (15, 7), "lava golem"),
+                    (803, (16, 7), "lava golem"), hits="firestorm")
+        client.state.messages.append(
+            (time.time(), 2, "cc66ff", "small rat hit you for 1 damage."))
+        self.assertTrue(asyncio.run(task._defend_while_navigating(client)))
+        self.assertEqual(client.combat, [True])
+        self.assertNotEqual(client.targets[-1][2], 804)
 
     def test_a_square_she_stepped_back_from_is_not_learned_as_blocked(self):
         client, node, task = self._danger_box()
