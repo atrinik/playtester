@@ -457,6 +457,9 @@ class AtrinikClient:
         # 500-message buffer can drop a busy minute's oldest hits.
         # Bounded, and pruned from the front in O(1): a busy minute's 20,000
         # messages after a long gap cost no shifting.
+        # Rows of her long record still to be stored, after the last one
+        # stored, whose repeats still count (BotMemory.save_decision).
+        self._decision_rows: list[dict] = []
         self.review_messages: deque[tuple] = deque(maxlen=post_mortem.REVIEW_HISTORY_LIMIT)
         self._memory_character = ""
         # Start was pressed before her memory was loaded (play_on_auto).
@@ -688,6 +691,14 @@ class AtrinikClient:
         self.decision_history = [
             value for value in records if isinstance(value, dict)
         ][-2000:] if isinstance(records, list) else []
+        # After a reconnect a decision goes on in the reloaded ledger, and so
+        # in the same row of the long record.
+        if self._decision_rows and self.decision_history:
+            row, last = self._decision_rows[-1], self.decision_history[-1]
+            if (row["character"] == character and last.get("time", 0) >= row["first"]
+                    and all(last.get(key) == row["record"][key]
+                            for key in ("action", "detail", "task", "map"))):
+                row["record"] = last
         self._load_tile_facts(character)
         self._feedback_patterns = feedback_producers.load_patterns(memory.load(
             character, feedback_producers.PATTERN_KIND, {},
@@ -2064,6 +2075,11 @@ class AtrinikClient:
                 # not move the action history entry it came from.
                 self.decision_history.append(dict(record))
                 del self.decision_history[:-2000]
+                self._decision_rows.append({
+                    "character": self.state.player_name, "record": self.decision_history[-1],
+                    "first": record["time"], "exp": self.state.stats.get("exp"),
+                    "hp": self.state.stats.get("hp")})
+                del self._decision_rows[:-500]
             # Before the player packet arrives, config.character names the
             # intended selection but its persisted history has not been
             # loaded yet. Saving the new process's short pre-login list under
@@ -2071,13 +2087,20 @@ class AtrinikClient:
             character = self.state.player_name
             if character and save_timeout is not None:
                 try:
-                    self._memory_store().save(character, "decisions",
-                                              self.decision_history, timeout=save_timeout)
+                    self._save_decision(character, save_timeout)
                 except sqlite3.Error as error:
                     log.warning("decision not saved: %s", error)
             elif character:
-                self._memory_store().save(
-                    character, "decisions", self.decision_history)
+                self._save_decision(character)
+
+    def _save_decision(self, character: str, timeout: float = 10.0) -> None:
+        """Save her ledger and the decisions not yet in the long record."""
+        # A row belongs to the character it was written for.
+        self._decision_rows = [
+            row for row in self._decision_rows if row["character"] == character]
+        self._memory_store().save_decision(
+            character, self.decision_history, self._decision_rows, timeout=timeout)
+        del self._decision_rows[:-1]
 
     def _latest_ledger_death(self) -> float:
         """The persisted ledger's latest death (0 if none), overflow-safe."""
