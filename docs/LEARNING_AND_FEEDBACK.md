@@ -2311,8 +2311,8 @@ the names of her pages are taken out of it, since an image model writes them int
 Then an image model draws those words in one fixed style: a medieval world,
 medieval clothes, and she herself always looks like her character in the game
 (`HERSELF`). When these words change (`RECIPE`), every page and the last day's
-entry are described and drawn once more, and a picture is gone from the
-dashboard from its new words until it is drawn. The files (PNG, 0600)
+entry are described and drawn once more, those without a picture first. The old
+picture is shown until then. The files (PNG, 0600)
 lie in `pictures/` beside the memory; of diary pictures the newest 400 stay,
 and a page's picture goes with its page.
 

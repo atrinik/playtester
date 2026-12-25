@@ -108,7 +108,9 @@ SCHEMA = {"type": "object", "additionalProperties": False, "required": ["picture
 
 
 def file_name(character: str, key: str) -> str:
-    return hashlib.sha256(f"{character.casefold()}\n{key}".encode()).hexdigest()[:32] + ".png"
+    """Another one for another recipe: browsers keep a picture for a day."""
+    subject = f"{character.casefold()}\n{key}\n{RECIPE}"
+    return hashlib.sha256(subject.encode()).hexdigest()[:32] + ".png"
 
 
 def kept(folder: Path) -> set[str]:
@@ -117,6 +119,14 @@ def kept(folder: Path) -> set[str]:
         return {name for name in os.listdir(folder) if FILE_NAME.fullmatch(name)}
     except FileNotFoundError:
         return set()
+
+
+def shown(picture: dict[str, Any], files: set[str]) -> str:
+    """The file to show of a picture: its own, else the one of the recipe
+    before; "" when there is none."""
+    if picture["drawn_at"] and picture["file"] in files:
+        return picture["file"]
+    return picture["old_file"] if picture["old_file"] in files else ""
 
 
 def names(pages: list[dict]) -> list[str]:
@@ -144,7 +154,7 @@ def due(pages: list[dict], entries: list[dict], known: dict[str, dict],
         now: float) -> list[dict[str, str]]:
     """What has no words for a picture yet, or words of an older recipe: the
     newest entry first, then the people she has an opinion of and the lands.
-    Those with a picture come last."""
+    Those with a picture come after all others."""
     out = [{"key": f"{ENTRY}:{e['id']}", "kind": ENTRY, "name": "", "text": e["text"]}
            for e in entries if e["kind"] == diary.DAY and now - e["at"] < ENTRY_SECONDS]
     for kind in ("person", "region", "island"):
@@ -152,9 +162,9 @@ def due(pages: list[dict], entries: list[dict], known: dict[str, dict],
                  "text": " ".join(filter(None, (p["text"], p.get("opinion"))))}
                 for p in sorted(pages, key=lambda p: -p["updated_at"])
                 if p["kind"] == kind and p.get("opinion")]
-    return ([one for one in out if one["key"] not in known] +
-            [one for one in out if one["key"] in known
-             and known[one["key"]]["recipe"] < RECIPE])
+    return sorted((one for one in out if one["key"] not in known
+                   or known[one["key"]]["recipe"] < RECIPE),
+                  key=lambda one: bool(known.get(one["key"], {}).get("drawn_at")))
 
 
 def build_request(model: str, one: dict[str, str]) -> dict[str, Any]:
@@ -181,8 +191,10 @@ def validate(answer: str, taken_out: list[str]) -> str:
     if not isinstance(words, str):
         return ""
     for name in taken_out:
-        words = re.sub(rf"(?:\b(?:of|in|at|near|from) (?:the )?)?\b{re.escape(name)}"
-                       r"(?:['’]s)?(?!\w)", "", words)
+        name = re.escape(name)
+        # "of the NAME" goes whole, but not "of NAME's hat".
+        words = re.sub(rf"(?i:\b(?:of|in|at|near|from) (?:the )?)?\b{name}(?!['’]s|\w)|"
+                       rf"\b{name}(?:['’]s)?(?!\w)", "", words)
     words = re.sub(r"\s+([,.;:])", r"\1", " ".join(words.split())).strip(" ,;:")
     return words[:WORDS_CHARACTERS] if len(words) >= 30 else ""
 
@@ -291,7 +303,9 @@ class PictureMaker:
         gone = outdated(pages, known, now)
         if gone:
             for key in gone:
-                (self.folder / known.pop(key)["file"]).unlink(missing_ok=True)
+                row = known.pop(key)
+                for name in filter(None, (row["file"], row["old_file"])):
+                    (self.folder / name).unlink(missing_ok=True)
             memory.drop_pictures(character, gone, timeout=5.0)
         missing = [one for one in due(pages, memory.diary(character, kind=diary.DAY, limit=8,
                                                           timeout=5.0), known, now)
@@ -388,6 +402,8 @@ class PictureMaker:
             raise Refused("the answer held no PNG picture")
         self._keep(one["file"], image)
         memory.picture_drawn(character, one["key"], self.clock(), self.model, timeout=5.0)
+        if one["old_file"]:
+            (self.folder / one["old_file"]).unlink(missing_ok=True)
         with self._lock:
             self.answered += 1
         log.info("pictures: drew a %s", one["kind"])

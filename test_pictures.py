@@ -173,25 +173,51 @@ class PictureTests(unittest.TestCase):
         self.run_for(2)
         self.assertEqual((pictures.kept(self.maker.folder), len(self.asked)), ({name}, 2))
 
-    def test_a_new_recipe_draws_everything_once_more_after_the_new_ones(self):
+    def shown(self) -> dict[str, str]:
+        files = pictures.kept(self.maker.folder)
+        return {key: name for key, p in self.memory.pictures("Sera").items()
+                if (name := pictures.shown(p, files))}
+
+    def test_a_new_recipe_draws_everything_once_more_the_undrawn_first(self):
         self.memory.save_journals("Sera", [page("person", "Odo"), page("person", "Ada")])
         with mock.patch.object(pictures, "RECIPE", pictures.RECIPE - 1):
             self.run_for(4)
-            self.memory.save_journals("Sera", [page("person", "Bram", at=9.0)])
-            self.assertEqual(len(self.drawn()), 2)
-        self.now += pictures.BATCH_SECONDS
+            self.memory.save_journals("Sera", [page("region", "The Fen"),
+                                               page("region", "The Moor")])
+            self.run_for(1)   # words for one of the lands, not drawn yet
+            before = self.shown()
+        self.assertEqual(len(before), 2)
+        self.now += pictures.PACE_SECONDS
         self.words = "A woman in a grey robe leans on a mossy wall and laughs at the rain."
-        self.maker.step()
-        self.assertEqual([p["words"] for p in self.memory.pictures("Sera").values()
-                          if p["key"] == "person:bram"], [self.words])
-        self.assertEqual(len(self.drawn()), 2)   # the old ones are still shown
-        self.run_for(6)
-        self.assertEqual(len(self.drawn()), 3)
-        self.assertEqual({p["words"] for p in self.memory.pictures("Sera").values()},
-                         {self.words})
+        self.status = 503
+        self.run_for(8)
+        rows = list(self.memory.pictures("Sera").values())   # by the time of their words
+        self.assertEqual([p["kind"] for p in rows], ["region", "region", "person", "person"])
+        self.assertEqual({p["words"] for p in rows}, {self.words})
+        # The old picture is shown until there is a new one, under a new name.
+        self.assertEqual(self.shown(), before)
+        self.status, asked = 200, len(self.asked)
+        self.now += pictures.BATCH_SECONDS
+        self.run_for(2)
+        after = self.shown()
+        self.assertEqual((len(after), len(self.asked) - asked), (4, 4))
+        self.assertFalse(set(after.values()) & set(before.values()))
+        self.assertEqual(pictures.kept(self.maker.folder), set(after.values()))
         self.now += 2 * pictures.BATCH_SECONDS
         self.run_for(4)
-        self.assertEqual(len(self.asked), 5)
+        self.assertEqual(len(self.asked) - asked, 4)
+
+    def test_the_old_picture_goes_with_its_page(self):
+        self.memory.save_journals("Sera", [page("person", "Odo"), page("person", "Ada")])
+        with mock.patch.object(pictures, "RECIPE", pictures.RECIPE - 1):
+            self.run_for(4)
+        self.status = 503
+        self.now += pictures.PACE_SECONDS
+        self.run_for(4)
+        self.assertEqual(len(self.shown()), 2)
+        self.memory.tidy_journals("Sera", ["person:odo"], {})
+        self.run_for(1)
+        self.assertEqual(pictures.kept(self.maker.folder), {self.shown()["person:ada"]})
 
     def test_old_words_are_not_drawn_while_new_ones_are_due(self):
         self.memory.save_journals("Sera", [page("person", "Odo")])
@@ -215,18 +241,20 @@ class PictureTests(unittest.TestCase):
         prompts = {one["size"] + str("half-elf" in one["prompt"]): one["prompt"]
                    for one in self.asked}
         self.assertEqual(len(self.asked), 3)
-        self.assertIn(pictures.HERSELF, prompts["896x512True"])
+        self.assertIn(pictures.HERSELF + pictures.CLOTHES, prompts["896x512True"])
         self.assertIn(pictures.CLOTHES, prompts["512x512False"])
         self.assertNotIn(pictures.CLOTHES, prompts["896x512False"])   # a land has no people
 
     def test_a_memory_from_before_gets_the_column(self):
         with sqlite3.connect(self.memory.path) as db:
-            db.execute("ALTER TABLE pictures DROP COLUMN recipe")
+            for column in ("recipe", "old_file"):
+                db.execute(f"ALTER TABLE pictures DROP COLUMN {column}")
             db.execute("""INSERT INTO pictures (server, account, character, key, kind, at,
                                                 words, file)
                           VALUES ('s', 'a', 'sera', 'k', 'person', 1, 'w', 'f')""")
         again = BotMemory(self.memory.path, server="s", account="a")
-        self.assertEqual(again.pictures("Sera")["k"]["recipe"], 1)
+        row = again.pictures("Sera")["k"]
+        self.assertEqual((row["recipe"], row["old_file"]), (1, ""))
 
     def test_new_entries_come_before_many_lost_files(self):
         self.memory.save_journals("Sera", [page("person", f"Odo{n}") for n in range(20)])
@@ -299,6 +327,8 @@ class PictureTests(unittest.TestCase):
                          "face is lined, and, in a straw hat, holds a reed pipe.")
         self.assertEqual(words("She stands in a wet corridor of the Black Bog, her torch lit."),
                          "She stands in a wet corridor, her torch lit.")
+        self.assertEqual(words("In the Black Bog, a girl puts a grey feather in Odo's hat."),
+                         "a girl puts a grey feather in hat.")
         self.assertEqual(words("The mist hangs over Black Bog, where a Bog Toad sits on old wood."),
                          "The mist hangs over, where a Bog Toad sits on old wood.")
         for bad in ("Hm.", 3, None):

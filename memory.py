@@ -954,6 +954,7 @@ class BotMemory:
                        PRIMARY KEY (server, account, character, key)
                    )""")
             _add_column(db, "pictures", "recipe INTEGER NOT NULL DEFAULT 1")
+            _add_column(db, "pictures", "old_file TEXT NOT NULL DEFAULT ''")
         self._chat_appends = 0
         self._observation_inserts = 0
         self._knowledge_inserts = 0
@@ -1693,16 +1694,21 @@ class BotMemory:
         return [dict(zip(self.THOUGHT_COLUMNS, row)) for row in rows]
 
     PICTURE_COLUMNS = ("key", "kind", "at", "words", "file", "model", "drawn_at", "tries",
-                       "recipe")
+                       "recipe", "old_file")
 
     def save_picture(self, character: str, picture: dict[str, Any], *,
                      timeout: float = 10.0) -> None:
-        """Keep the words a picture (pictures.py) is to be drawn from."""
+        """Keep the words a picture (pictures.py) is to be drawn from, and
+        the file of the one drawn before (``old_file``) until it is."""
         with self._connect(timeout) as db:
             db.execute(
-                """INSERT OR REPLACE INTO pictures (server, account, character, key, kind, at,
-                                                    words, file, recipe)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                """INSERT INTO pictures (server, account, character, key, kind, at, words, file,
+                                         recipe)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT (server, account, character, key) DO UPDATE SET
+                       old_file = CASE WHEN drawn_at IS NULL THEN old_file ELSE file END,
+                       at = excluded.at, words = excluded.words, file = excluded.file,
+                       recipe = excluded.recipe, model = '', drawn_at = NULL, tries = 0""",
                 (self.server, self.account, character.casefold(), str(picture["key"]),
                  str(picture["kind"]), float(picture["at"]), str(picture["words"]),
                  str(picture["file"]), int(picture["recipe"])))
