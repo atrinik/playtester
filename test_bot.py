@@ -14845,6 +14845,236 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertEqual(task.navigation.route, [])
         self.assertEqual(client.combat.count(False), 2)
 
+    # A sewer room: two ways lead from the west to the way out in the south.
+    SEWER = (
+        "###.############..######", "###.############..#####.",
+        "###..##########....###..", "###.....#######.........",
+        "........####...........#", ".......................#",
+        "##.............####....#", "###...###############..#",
+        "###...##...########....#", "###..##.....####......##",
+        "..#..#.......##......##.", "..##.....##...#......##.",
+        "...#.....###............", "...##....###.....###....",
+        "##..##....###....####...", "###..#....###...######..",
+        "###..##....###..######..", "####..###...##..######..",
+        "..###...##..##..######..", "...###...##..#...####...",
+        "#...###...#..##..####...", "##...##......##..####...",
+        "###...##....##...###....", "####.......##...#####...")
+
+    def _sewer_walk(self, *packs, seconds=150, care=False, level=1):
+        """Walk from the west of SEWER to its way out, seeing only what no
+        wall hides, a tick every quarter second; the creatures of ``packs``
+        stand still, and one she fights beside her dies. The task, her
+        client, the squares she was on and the seconds it took."""
+        client = self._combat_client()
+        self._record_actions(client)
+        client.state.messages = []
+        client.state.stats["exp"] = 100
+        open_squares = {(x, y) for y, row in enumerate(self.SEWER)
+                        for x, tile in enumerate(row) if tile == "."}
+        node = MapNode(path="/test", width=24, height=24)
+        node.terrain = {(x, y): int((x, y) in open_squares)
+                        for x in range(24) for y in range(24)}
+        graph = WorldGraph()
+        graph.nodes = {"/test": node, "/farm": MapNode(path="/farm", width=24, height=24)}
+        graph.monster_levels["ghoul"] = level
+        task = NavigateThenTask(graph, "/farm", BuyGroundItemsTask(r"^staple food$", 5),
+                                combat_approach=True)
+        task.status = task.navigation.status = TaskStatus.RUNNING
+        if care:
+            task.navigation.care_holds_fire = lambda path: True
+        alive = {900 + n: spot for n, spot in enumerate(
+            spot for pack in packs for spot in pack)}
+        m = client.state.map
+        m.world_x, m.world_y = 4, 10
+
+        def sees(x, y):
+            steps = max(abs(x - m.world_x), abs(y - m.world_y))
+            return all((round(m.world_x + (x - m.world_x) * n / steps),
+                        round(m.world_y + (y - m.world_y) * n / steps)) in open_squares
+                       for n in range(1, steps))
+
+        def look():
+            m.tiles.clear()
+            for vx in range(17):
+                for vy in range(17):
+                    x, y = m.world_x + vx - 8, m.world_y + vy - 8
+                    m.tile(vx, vy).fogged = not sees(x, y)
+                    for target, spot in alive.items():
+                        if spot == (x, y) and sees(x, y):
+                            m.tile(vx, vy).objects[3] = MapObject(
+                                3, target, 0, 0, name="ghoul", target_id=target,
+                                target_hp=100)
+
+        async def move(direction, run=False):
+            dx, dy = c.DIRECTION_DELTAS.get(direction, (0, 0))
+            square = m.world_x + dx, m.world_y + dy
+            if square in open_squares and square not in alive.values():
+                m.world_x, m.world_y = square
+
+        client.move = move
+        way_out = MapEdge("/test", "/farm", 14, 24, kind="tile")
+
+        def plan(navigation, client, **_):
+            if ("/test", "/farm") in navigation._excluded_edges:
+                raise ValueError("no component route")
+            return [way_out]
+
+        clock, walked = [1000.0], [(4, 10)]
+        with patch("atrinik_bot.navigation.time.monotonic", side_effect=lambda: clock[0]), \
+                patch.object(NavigateTask, "_plan_off_loop", plan):
+            while clock[0] < 1000 + seconds and task.status == TaskStatus.RUNNING:
+                look()
+                fights = len(client.targets)
+                asyncio.run(task.tick(client))
+                for x, y, target in client.targets[fights:]:
+                    if max(abs(x - 8), abs(y - 8)) <= 1:
+                        alive.pop(target, None)
+                here = m.world_x, m.world_y
+                if here != walked[-1]:
+                    walked.append(here)
+                if here[1] == 23 and here[0] > 12:
+                    break
+                clock[0] += 0.25
+        return task, client, walked, clock[0] - 1000
+
+    def test_creatures_behind_a_wall_do_not_turn_her_round_for_ever(self):
+        # Live, on 2026-12-25: from one square she saw the creatures on the
+        # way east and turned north, from the next those on the way north
+        # and turned east, 20,000 steps in 102 minutes.
+        east, north = ((9, 9), (10, 9)), ((3, 5), (4, 4))
+        for name, packs in (("packs", (east, north)),
+                            ("lone", (east[:1], north[:1]))):
+            with self.subTest(name):
+                task, client, walked, took = self._sewer_walk(*packs)
+                self.assertEqual(task.status, TaskStatus.RUNNING, task.error)
+                self.assertGreater(walked[-1][1], 20, walked[-20:])
+                self.assertLess(took, 60)
+                self.assertLess(len(walked), 90)
+                actions = [action for action, _ in client.recorded]
+                self.assertEqual(actions.count("navigation-turned-round"), 1)
+                self.assertNotIn("navigation-click-failed", actions)
+
+    def test_packs_she_should_not_fight_end_the_walk_not_her(self):
+        # Both ways closed by creatures far above her, by too many, or on a
+        # care crossing: she fights none of them, and the walk ends after a
+        # minute back and forth.
+        east, north = ((9, 9), (10, 9)), ((3, 5), (4, 4))
+        for name, packs, how in (
+                ("strong", (east, north), {"level": 99}),
+                ("many", (east + ((9, 10), (10, 10)), north + ((3, 4), (4, 5))), {}),
+                ("care", (east, north), {"care": True})):
+            with self.subTest(name):
+                task, client, _, took = self._sewer_walk(*packs, **how)
+                self.assertEqual(client.targets, [])
+                self.assertEqual(task.status, TaskStatus.FAILED)
+                self.assertIn("back and forth", task.error)
+                self.assertLess(took, 70)
+
+    def test_a_care_crossing_lets_go_of_none(self):
+        # A wall hides the second of a pair: on a care crossing she does not
+        # walk up to the first, also on an urgent trip, which does not end.
+        packs = ((7, 19), (8, 21)), ((11, 11), (10, 10))
+        for urgent in (False, True):
+            with self.subTest(urgent=urgent):
+                with patch.object(NavigateTask, "_urgent", lambda _: urgent):
+                    _, client, walked, _ = self._sewer_walk(*packs, care=True)
+                self.assertEqual(client.targets, [])
+                self.assertGreater(min(
+                    max(abs(x - at[0]), abs(y - at[1]))
+                    for x, y in walked for pack in packs for at in pack), 1)
+
+    def test_one_seen_in_company_is_not_let_pass_as_a_lone_one(self):
+        client, task, _ = self._standing_pack_trip()
+        task._let_go = frozenset({300, 301}), time.monotonic() + 30
+        path, now = client.state.map.path, time.monotonic()
+        lone = [(3, 12, 9, MapObject(3, 1, 0, 0, name="orc", target_id=300, target_hp=100))]
+        task._sighted = {300: (path, 12, 9, now)}
+        task._let_lone_pass(client, lone)
+        self.assertEqual(task._halo_yield, {300})
+        # Its companion shows, then a wall hides it again: the halo is back.
+        task._sighted[301] = path, 14, 9, now
+        task._let_lone_pass(client, lone)
+        self.assertEqual(task._halo_yield, set())
+        # Two that stand far apart keep no company.
+        task._sighted[301] = path, 20, 9, now
+        task._let_lone_pass(client, lone)
+        self.assertEqual(task._halo_yield, {300})
+
+    def test_a_pack_too_big_to_fight_is_not_fought_in_part(self):
+        client, task, _ = self._standing_pack_trip()
+        task.navigation.graph.monster_levels.update(
+            {"orc captain": 1, "orc warlord": 1})
+        task.navigation.route = [MapEdge("/test", "/bed", 12, 2)]
+        task._let_go = frozenset({300, 301, 302}), time.monotonic() + 30
+        asyncio.run(task._defend_while_navigating(client))
+        path, x, y, seen = task._sighted[300]
+        for hidden, fights in (((path, x + 3, y, seen), False),
+                               ((path, x + 9, y + 9, seen), True)):
+            with self.subTest(fights=fights):
+                task._pack_way = frozenset()
+                task._sighted[302] = hidden
+                asyncio.run(task._defend_while_navigating(client))
+                self.assertEqual(bool(task._pack_way), fights)
+
+    def test_a_pack_that_did_not_turn_her_round_is_still_avoided(self):
+        for turned, fights in (({300, 301}, True), ({300}, False), (set(), False)):
+            with self.subTest(turned=turned):
+                client, task, _ = self._standing_pack_trip()
+                task.navigation.graph.monster_levels.update(
+                    {"orc captain": 1, "orc warlord": 1})
+                task.navigation.route = [MapEdge("/test", "/bed", 12, 2)]
+                task._let_go = frozenset(turned), time.monotonic() + 30
+                asyncio.run(task._defend_while_navigating(client))
+                self.assertEqual(bool(task._pack_way), fights)
+        # And only for a while.
+        task._pack_way = frozenset()
+        task._let_go = frozenset({300, 301}), time.monotonic() - 1
+        asyncio.run(task._defend_while_navigating(client))
+        self.assertFalse(task._pack_way)
+
+    def test_a_walk_back_and_forth_fails_after_a_minute(self):
+        def pace(seconds, *, squares=((12, 12), (12, 13)), during=None, change=None):
+            client, task, _ = self._standing_pack_trip()
+            client.state.map.tiles.clear()
+            client.state.stats["exp"] = 100
+            if change is not None:
+                change(task)
+            for tick in range(seconds * 2):
+                m = client.state.map
+                m.world_x, m.world_y = squares[tick % len(squares)]
+                if during is not None:
+                    during(client, tick)
+                with patch("atrinik_bot.navigation.time.monotonic",
+                           return_value=1000 + tick / 2):
+                    if task._back_and_forth(client):
+                        break
+            return task, client
+
+        task, client = pace(59)
+        self.assertEqual(task.status, TaskStatus.RUNNING)
+        task, client = pace(70)
+        self.assertEqual(task.status, TaskStatus.FAILED)
+        self.assertIn("back and forth on the way to /bed", task.error)
+        self.assertIn("12,12 12,13", dict(client.recorded)["navigation-back-and-forth"])
+
+        def gains(client, tick):
+            client.state.stats["exp"] = 100 + tick // 60
+
+        def hit(client, tick):
+            client.state.messages = [(time.time(), 2, "ff0000", "orc hit you for 3 damage.")]
+
+        for case in ({"during": gains}, {"during": hit},
+                     {"squares": [(12, y) for y in range(5, 20)]},
+                     {"squares": [(12, 12)]},
+                     {"change": lambda task: setattr(task.navigation, "critical", True)}):
+            with self.subTest(case):
+                self.assertEqual(pace(200, **case)[0].status, TaskStatus.RUNNING)
+        # A loop of a few squares more, but not a slow walk over as many.
+        loop = [(12, y) for y in (10, 11, 12, 13, 14, 13, 12, 11)]
+        self.assertEqual(pace(70, squares=loop)[0].status, TaskStatus.FAILED)
+        slow = [(12, y) for y in range(5, 12) for _ in range(20)]
+        self.assertEqual(pace(69, squares=slow)[0].status, TaskStatus.RUNNING)
+
     def test_a_walk_with_no_step_for_twenty_minutes_fails(self):
         # Whatever keeps refreshing the walk's own progress clock, standing
         # on one square that long ends the trip so the task above moves on.
@@ -18772,6 +19002,35 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertTrue(asyncio.run(
             circuit._recover_failed_navigation(client, farm)))
         self.assertEqual(navigation.status, TaskStatus.RUNNING)
+
+    def test_a_farm_walk_back_and_forth_leaves_that_farm_for_a_while(self):
+        # Between farm maps the circuit runs the walk itself: live, on
+        # 2026-12-25, 102 minutes of a day went back and forth there.
+        for chooses in (True, False):
+            with self.subTest(chooses=chooses):
+                client, circuit, farm = self._failed_route_in_view_of(contact=False)
+                state = GameState(phase="playing", map=client.state.map,
+                                  inventory_replay_complete=True)
+                state.stats.update(client.state.stats)
+                state.map.tiles.clear()
+                client.state = state
+                circuit.status = circuit.child.status = TaskStatus.RUNNING
+                circuit.child.navigation.status = TaskStatus.RUNNING
+                circuit.child.navigation.error = ""
+                circuit.analyzer_driven = True
+                circuit._upgrade_progression = lambda client, farm: (
+                    chooses and "/safe" in client.state.farm_zone_quarantine)
+                circuit.child._pace = (
+                    time.monotonic() - 61, {("/danger", 10, 10), ("/danger", 10, 11)}, 20,
+                    None, set())
+                circuit.child._pace_at = "/danger", 10, 11
+                circuit.child._pace_tick = time.monotonic()
+                asyncio.run(circuit.tick(client))
+                self.assertIn("navigation-back-and-forth",
+                              [action for action, _ in client.decisions])
+                self.assertAlmostEqual(client.state.farm_zone_quarantine["/safe"],
+                                       time.time() + 1800, delta=30)
+                self.assertEqual(circuit.status == TaskStatus.FAILED, not chooses)
 
     @staticmethod
     def _escaping_for(circuit, seconds):

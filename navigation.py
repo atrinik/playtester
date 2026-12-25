@@ -7198,6 +7198,20 @@ class NavigateThenTask(BotTask):
     # A pack avoidance replans once for a halo; its ticks this close
     # together are one avoidance, which replans only for new halo squares.
     PACK_AVOID_MEMORY_SECONDS = 2.0
+    # A walk on at most BACK_FORTH_SQUARES squares, each stepped on
+    # BACK_FORTH_VISITS times on average, goes back and forth
+    # (_back_and_forth). After TURNED_SECONDS the creatures it avoided there
+    # count as closing her way for LET_GO_SECONDS; after BACK_FORTH_SECONDS
+    # it fails.
+    BACK_FORTH_SQUARES = 12
+    BACK_FORTH_VISITS = 3
+    TURNED_SECONDS = 5.0
+    LET_GO_SECONDS = 30.0
+    BACK_FORTH_SECONDS = 60.0
+    # Creatures seen this close together within this long keep company: none
+    # of them is alone, whoever of them a wall hides now (_company).
+    COMPANY_SQUARES = 4
+    COMPANY_SECONDS = 120.0
     # A walk that has not moved her one square in this long has stalled,
     # whatever refreshed its own progress clock meanwhile: it fails, so
     # the task above moves on. Longer than any hold the walk makes on
@@ -7383,6 +7397,17 @@ class NavigateThenTask(BotTask):
         # since when avoiding packs has closed it and when that was last so.
         self._pack_way: frozenset[int] = frozenset()
         self._pack_way_closed = 0.0, 0.0
+        # Her walk on the same few squares: since when, those squares, her
+        # steps, her XP and the creatures avoided there (_back_and_forth);
+        # her last square and tick; and those let go of, until when.
+        self._pace: tuple[float, set, int, Any, set[int]] | None = None
+        self._pace_at: tuple[str, int, int] | None = None
+        self._pace_tick = 0.0
+        self._let_go: tuple[frozenset[int], float] = frozenset(), 0.0
+        # Where and when she last saw each creature (_company), and those
+        # whose halo yields because they are let go of.
+        self._sighted: dict[int, tuple[str, int, int, float]] = {}
+        self._let_pass: set[int] = set()
         # Since when held-fire halos alone have closed the local route.
         self._halo_closed_since = 0.0
         self._halo_closed_for: frozenset[int] = frozenset()
@@ -7511,6 +7536,10 @@ class NavigateThenTask(BotTask):
         self._cone_split_noted = ((), "")
         self._cone_holding = False
         self._pack_avoided = None
+        self._pace = None
+        self._let_go = frozenset(), 0.0
+        self._sighted = {}
+        self._let_pass = set()
         self._still_at = None
 
     def _no_step_stall(self, client: AtrinikClient) -> bool:
@@ -7548,6 +7577,112 @@ class NavigateThenTask(BotTask):
         self.fail(f"no step towards {self.navigation.destination} for "
                   f"{still:.0f}s at {m.path} {m.world_x},{m.world_y}{why}")
         return True
+
+    def _back_and_forth(self, client: AtrinikClient) -> bool:
+        """Notice a walk that steps about on the same few squares, neither
+        hit nor gaining XP. The creatures it avoided there turned her round:
+        they are let go of (_let_go_now). Still at it after
+        BACK_FORTH_SECONDS, whatever the cause, the walk fails, unless it is
+        an essential or critical trip.
+
+        Live, on 2026-12-25 in a sewer: from one square she saw the creature
+        on the way east and turned north, one step on a wall hid it and the
+        way east was the shorter again: 20,000 steps in 102 minutes, and
+        each restarted _no_step_stall's count."""
+        m = client.state.map
+        position = (m.path, m.world_x, m.world_y)
+        now = time.monotonic()
+        exp = client.state.stats.get("exp")
+        last_tick, self._pace_tick = self._pace_tick, now
+        moved, self._pace_at = position != self._pace_at, position
+        since, squares, steps, had, avoided = self._pace or (now, {position}, 0, exp, set())
+        squares = squares | {position}
+        steps += moved
+        if (self._pace is None or len(squares) > self.BACK_FORTH_SQUARES or
+                now - last_tick > self.NO_STEP_TICK_GAP_SECONDS or exp != had or
+                self.navigation.status == TaskStatus.COMPLETE or
+                recent_hostile_contact(client, 5.0)):
+            self._pace = now, {position}, 0, exp, set()
+            return False
+        self._pace = since, squares, steps, had, avoided
+        if (len(squares) < 2 or now - since < self.TURNED_SECONDS or
+                steps < self.BACK_FORTH_VISITS * len(squares)):
+            return False
+        where = " ".join(f"{x},{y}" for _, x, y in sorted(squares))
+        recorder = getattr(client, "record_action", None)
+        if (avoided - self._let_go_now(client) and
+                not self.navigation.care_holds_fire(m.path)):
+            self._let_go = frozenset(avoided), now + self.LET_GO_SECONDS
+            if recorder is not None:
+                recorder("navigation-turned-round",
+                         f"{m.path} on {where}: "
+                         f"targets={','.join(map(str, sorted(avoided)))}")
+        if now - since < self.BACK_FORTH_SECONDS or self.navigation._urgent():
+            return False
+        if recorder is not None:
+            recorder("navigation-back-and-forth",
+                     f"{m.path} on {where}: {steps} steps in {now - since:.0f}s")
+        self.fail(f"back and forth on the way to {self.navigation.destination} for "
+                  f"{now - since:.0f}s at {m.path} {where}")
+        return True
+
+    def _let_go_now(self, client: AtrinikClient) -> frozenset[int]:
+        """The creatures that turned her round (_back_and_forth), for
+        LET_GO_SECONDS: one that keeps no company gets no held-fire halo
+        (_let_lone_pass), a pack fit to fight is fought (_pack_closes_way).
+        None on a care crossing: what a wall hides beside them is not known."""
+        targets, until = self._let_go
+        if (time.monotonic() >= until or
+                self.navigation.care_holds_fire(client.state.map.path)):
+            return frozenset()
+        return targets
+
+    def _note_sighted(self, client: AtrinikClient, threats) -> None:
+        """Where these creatures stand now (_company)."""
+        m = client.state.map
+        cx, cy = m.width // 2, m.height // 2
+        now = time.monotonic()
+        self._sighted = {
+            target: seen for target, seen in self._sighted.items()
+            if seen[0] == m.path and now - seen[3] <= self.COMPANY_SECONDS}
+        for _, x, y, obj in threats:
+            self._sighted[obj.target_id] = (
+                m.path, m.world_x + x - cx, m.world_y + y - cy, now)
+
+    def _company(self, target: int) -> set[int]:
+        """This creature and all it stands with: each within COMPANY_SQUARES
+        of another, where she last saw them."""
+        company, reached = {target}, [target]
+        while reached:
+            at = self._sighted.get(reached.pop())
+            if at is None:
+                continue
+            near = {other for other, seen in self._sighted.items()
+                    if max(abs(seen[1] - at[1]), abs(seen[2] - at[2])) <=
+                    self.COMPANY_SQUARES} - company
+            company |= near
+            reached.extend(near)
+        return company
+
+    def _let_lone_pass(self, client: AtrinikClient, threats) -> None:
+        """The halos of those let go of that keep no company yield; one she
+        now sees in company gets its halo back."""
+        let_go = self._let_go_now(client)
+        alone = {threat[3].target_id for threat in threats
+                 if threat[3].target_id in let_go and
+                 len(self._company(threat[3].target_id)) == 1}
+        self._let_pass |= alone - self._halo_yield
+        self._halo_yield |= alone
+        care = self.navigation.care_holds_fire(client.state.map.path)
+        grouped = {target for target in self._let_pass
+                   if care or len(self._company(target)) > 1}
+        self._let_pass -= grouped
+        self._halo_yield -= grouped
+
+    def _note_avoided(self, threats) -> None:
+        """She walks round these now (_back_and_forth)."""
+        if self._pace is not None:
+            self._pace[4].update(threat[3].target_id for threat in threats)
 
     async def _bypass_pack_blocked_exit(
             self, client: AtrinikClient) -> bool:
@@ -8802,7 +8937,11 @@ class NavigateThenTask(BotTask):
             elif not since:
                 since = now
         self._pack_way_closed = since, now
-        if (not since or now - since < self.PACK_WAY_SECONDS or
+        # They turned her round, and none that stood with them is missing.
+        ids = {threat[3].target_id for threat in pack}
+        turned = ids <= self._let_go_now(client) and all(
+            self._company(target) <= ids for target in ids)
+        if (not turned and (not since or now - since < self.PACK_WAY_SECONDS) or
                 ratio <= self.safety.heal_below or
                 not self._pack_fit_to_fight(client, threats, pack)):
             return False
@@ -9538,6 +9677,9 @@ class NavigateThenTask(BotTask):
         # Pack counts leave out creatures far below her (_outclassed_ids),
         # but those that press her are fought (_pressing).
         outclassed = self._outclassed_ids(client, threats)
+        self._note_sighted(client, [
+            threat for threat in threats
+            if threat[3].target_id not in outclassed])
         was_pressed = bool(self._pressing_ids)
         pressing = self._pressing(client, threats, outclassed, attack)
         if was_pressed and not pressing:
@@ -10033,6 +10175,7 @@ class NavigateThenTask(BotTask):
                                 halo.add(point)
                 hard = set(self.navigation._threat_blocked)
                 self.navigation._threat_blocked.update(halo)
+                self._note_avoided(pull_pack)
                 if self._pack_closes_way(client, threats, pull_pack, ratio, hard):
                     self.navigation._threat_blocked.clear()
                     self.navigation._threat_blocked.update(hard)
@@ -10208,9 +10351,11 @@ class NavigateThenTask(BotTask):
             # Passers-by get no halo: her plan goes round them only as the
             # occupants they are, so one that closes her way shows
             # (_blocking_passer).
+            self._let_lone_pass(client, fight_nearby)
             soft = [threat for threat in fight_nearby
                     if threat[3].target_id not in self._halo_yield]
             self._halo_threats(client, soft, radius=1)
+            self._note_avoided(soft)
             now = time.monotonic()
             soft_ids = frozenset(threat[3].target_id for threat in soft)
             if not (soft and len(pull_pack) < 2 and
@@ -10252,6 +10397,7 @@ class NavigateThenTask(BotTask):
             return False
         self._hold_fire_signature = ()
         self._halo_yield.clear()
+        self._let_pass.clear()
         self._halo_closed_since = 0.0
         if (spells_only and nearest is not None and nearest[0] <= 4 and
                 time.monotonic() - self._last_defense_action < 0.30):
@@ -10753,7 +10899,7 @@ class NavigateThenTask(BotTask):
             return
         if self.recall_first is not None and await self._tick_recall_first(client):
             return
-        if self._no_step_stall(client):
+        if self._no_step_stall(client) or self._back_and_forth(client):
             await client.clear_actions()
             return
         self._record_trail(client)
@@ -17899,6 +18045,9 @@ class FarmCircuitTask(BotTask):
             client, navigation.destination, f"unreachable: {navigation.error}")
         return self._upgrade_progression(client, farm)
 
+    # A farm map her walk to went back and forth is left this long.
+    BACK_FORTH_QUARANTINE_SECONDS = 30 * 60.0
+
     # A spot whose approach a train of followers held (approach-train-held)
     # is left this long, longer each time within a day (farm_train_holds):
     # 30 minutes, then 2 hours, then 6.
@@ -23440,6 +23589,20 @@ class FarmCircuitTask(BotTask):
                 return
             if (isinstance(farm, FarmTask) and
                     await self._await_recall_wand_charges(client, farm)):
+                return
+            if self.child._back_and_forth(client):
+                # Her walk goes nowhere: another farm for a while.
+                await client.clear_actions()
+                if self._visit is not None:
+                    self._end_visit(client, "back-and-forth", back_off=True)
+                    return
+                if self.analyzer_driven and isinstance(farm, FarmTask):
+                    self._quarantine_farm_path(
+                        client, self.child.navigation.destination, self.child.error,
+                        seconds=self.BACK_FORTH_QUARANTINE_SECONDS)
+                    if self._upgrade_progression(client, farm):
+                        return
+                self.fail(self.child.error)
                 return
             # A newly selected circuit leg can begin while the previous farm's
             # pack is still pursuing across a seam. Defend/retreat before route

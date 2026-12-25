@@ -150,6 +150,9 @@ class AutoplayTask(BotTask):
     OUTINGS = (agenda.QUEST, agenda.KEY, agenda.EXPLORE)
     # One of them ends after this long.
     TRIP_SECONDS = 90 * 60.0
+    # A walk after something she read, as an exploring trip's walk to a map
+    # (reading.EXPLORE_WALK_SECONDS). Live, one took 102 minutes.
+    ERRAND_WALK_SECONDS = 10 * 60.0
     # The farm circuit runs at least this long between them, so she sells,
     # banks and restocks; the agenda is asked at most this often.
     CIRCUIT_FIRST_SECONDS = 20.0
@@ -197,6 +200,8 @@ class AutoplayTask(BotTask):
         self.agenda = agenda.Agenda(graph)
         self._outing: agenda.Choice | None = None
         self._outing_since = 0.0
+        # When the walk after a lead under way began (ERRAND_WALK_SECONDS).
+        self._errand_since = 0.0
         self._outing_epoch = 0.0
         # Why no trip may start (_trip_hold), as last recorded.
         self._trips_held = ""
@@ -767,6 +772,7 @@ class AutoplayTask(BotTask):
                                         safety=self.safety)
                 walk.navigation.tolerance = 2 if xy else 0
                 curiosity.errand_started(client, lead, path)
+                self._errand_since = time.monotonic()
                 try:
                     await self._set_child(client, "lead-errand", walk)
                 except ConnectionError:
@@ -1108,7 +1114,13 @@ class AutoplayTask(BotTask):
             ended = (self.phase == "temple-food" and food_obsolete(client) and
                      self.child.status not in (TaskStatus.COMPLETE,
                                                TaskStatus.FAILED))
-            if ended:
+            if (self.phase == "lead-errand" and
+                    self.child.status == TaskStatus.RUNNING and
+                    time.monotonic() - self._errand_since > self.ERRAND_WALK_SECONDS):
+                self.child.fail("the walk took over "
+                                f"{self.ERRAND_WALK_SECONDS / 60:.0f} minutes")
+                ended = True
+            elif ended:
                 # Food turned out obsolete (``auto``) during the trip: it
                 # ends as if she had eaten.
                 log.info("food is obsolete; ending %s", self.child.name)
