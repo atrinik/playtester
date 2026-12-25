@@ -774,7 +774,7 @@ class AutoplayTask(BotTask):
         # would outlive it.
         graph, safety, build = self.graph, self.safety, self._errand_walk
         home = recall_first_start(client, graph)
-        # Her farm's maps are of one region: elsewhere (a town trip, a
+        # Her farm's maps are usually of one region: in another (a town trip, a
         # death) the way is another, and is planned again.
         region = getattr(graph.nodes.get(client.state.map.path), "region", "")
         try:
