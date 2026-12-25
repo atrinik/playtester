@@ -46,6 +46,8 @@ ACTIVITY_READ_LIMIT = 50_000
 REVIEW_ROWS = 120
 # Her diary (diary.py): over a year of about five entries a day.
 DIARY_ROWS = 2000
+# Her thoughts (thoughts.py): some weeks of them.
+THOUGHT_ROWS = 1000
 
 # Observations (docs/LEARNING_AND_FEEDBACK.md 4.2): at most this many rows a
 # character, the least recently seen unreferenced ones evicted first,
@@ -872,6 +874,9 @@ class BotMemory:
                        note TEXT NOT NULL DEFAULT '',
                        UNIQUE (server, account, character, kind, subject)
                    )""")
+            # The map or NPC a lead's subject means (curiosity.read_lead,
+            # leads.LeadReader); '' when it names none, NULL until asked.
+            _add_column(db, "knowledge_leads", "read_as TEXT")
             # Her journal (journals.py): one page a subject, rewritten in
             # place. Private, like the knowledge it is written from.
             db.execute(
@@ -916,6 +921,21 @@ class BotMemory:
                    )""")
             db.execute("""CREATE INDEX IF NOT EXISTS diary_by_time
                           ON diary (server, account, character, at)""")
+            # Her thoughts on what just happened (thoughts.py). Private too.
+            db.execute(
+                """CREATE TABLE IF NOT EXISTS thoughts (
+                       id INTEGER PRIMARY KEY,
+                       server TEXT NOT NULL,
+                       account TEXT NOT NULL,
+                       character TEXT NOT NULL,
+                       at REAL NOT NULL,
+                       about TEXT NOT NULL,
+                       mood TEXT NOT NULL,
+                       text TEXT NOT NULL,
+                       model TEXT NOT NULL
+                   )""")
+            db.execute("""CREATE INDEX IF NOT EXISTS thoughts_by_time
+                          ON thoughts (server, account, character, at)""")
             # The pictures of her pages and entries (pictures.py): the words
             # each is drawn from and its file. Private too.
             db.execute(
@@ -1642,6 +1662,35 @@ class BotMemory:
                  max(1, min(int(limit), DIARY_ROWS)))).fetchall()
         return [{**json.loads(row[-1]), **dict(zip(self.DIARY_COLUMNS, row))} for row in rows]
 
+    THOUGHT_COLUMNS = ("id", "at", "about", "mood", "text", "model")
+
+    def add_thought(self, character: str, thought: dict[str, Any], *,
+                    timeout: float = 10.0) -> None:
+        """Keep a thought (thoughts.py); the newest THOUGHT_ROWS stay."""
+        owner = self.server, self.account, character.casefold()
+        with self._connect(timeout) as db:
+            db.execute(
+                """INSERT INTO thoughts (server, account, character, at, about, mood, text, model)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                (*owner, float(thought["at"]),
+                 *(str(thought[k]) for k in ("about", "mood", "text", "model"))))
+            db.execute(
+                """DELETE FROM thoughts WHERE id IN (
+                       SELECT id FROM thoughts WHERE server = ? AND account = ? AND character = ?
+                       ORDER BY at DESC, id DESC LIMIT -1 OFFSET ?)""", (*owner, THOUGHT_ROWS))
+
+    def thoughts(self, character: str, *, limit: int = 200,
+                 timeout: float = 10.0) -> list[dict[str, Any]]:
+        """Her thoughts, the newest first."""
+        with self._connect(timeout) as db:
+            rows = db.execute(
+                f"""SELECT {", ".join(self.THOUGHT_COLUMNS)} FROM thoughts
+                    WHERE server = ? AND account = ? AND character = ?
+                    ORDER BY at DESC, id DESC LIMIT ?""",
+                (self.server, self.account, character.casefold(),
+                 max(1, min(int(limit), THOUGHT_ROWS)))).fetchall()
+        return [dict(zip(self.THOUGHT_COLUMNS, row)) for row in rows]
+
     PICTURE_COLUMNS = ("key", "kind", "at", "words", "file", "model", "drawn_at", "tries")
 
     def save_picture(self, character: str, picture: dict[str, Any], *,
@@ -1689,7 +1738,7 @@ class BotMemory:
                 [(self.server, self.account, character.casefold(), key) for key in keys])
 
     LEAD_COLUMNS = ("id", "kind", "subject", "detail", "map", "knowledge_id", "model",
-                    "created_at", "updated_at", "status", "note")
+                    "created_at", "updated_at", "status", "note", "read_as")
 
     def record_lead(self, character: str, lead: dict[str, Any], *, cap: int,
                     timeout: float = 10.0) -> tuple[int, bool]:
@@ -1708,9 +1757,12 @@ class BotMemory:
                  str(lead["subject"])[:200])).fetchone()
             if existing:
                 db.execute(
-                    """UPDATE knowledge_leads SET detail = ?, map = ?, knowledge_id = ?,
-                              model = ?, updated_at = ? WHERE id = ?""",
-                    (str(lead.get("detail") or "")[:400], str(lead.get("map") or ""),
+                    # Other words may name what the old ones did not.
+                    """UPDATE knowledge_leads
+                       SET read_as = CASE WHEN detail = ? THEN read_as END,
+                           detail = ?, map = ?, knowledge_id = ?, model = ?, updated_at = ?
+                       WHERE id = ?""",
+                    (*[str(lead.get("detail") or "")[:400]] * 2, str(lead.get("map") or ""),
                      lead.get("knowledge_id"), str(lead.get("model") or ""), now,
                      int(existing[0])))
                 return int(existing[0]), False
@@ -1781,6 +1833,24 @@ class BotMemory:
         with self._connect(timeout) as db:
             db.executemany(
                 """UPDATE knowledge_leads SET status = ?, note = ?, updated_at = ?
+                   WHERE server = ? AND account = ? AND character = ? AND id = ?""",
+                rows)
+
+    def set_leads_read_as(self, character: str, readings, *,
+                          timeout: float = 10.0) -> None:
+        """What leads mean, ``(id, name)`` each: a map or an NPC, or "" for
+        none. An unresolved lead that now has a name is open again."""
+        rows = [(name, name, name, self.server, self.account, character.casefold(),
+                 int(lead_id)) for lead_id, name in readings]
+        if not rows:
+            return
+        with self._connect(timeout) as db:
+            db.executemany(
+                """UPDATE knowledge_leads SET read_as = ?,
+                          note = CASE WHEN status = 'unresolved' AND ? != ''
+                                      THEN '' ELSE note END,
+                          status = CASE WHEN status = 'unresolved' AND ? != ''
+                                        THEN 'open' ELSE status END
                    WHERE server = ? AND account = ? AND character = ? AND id = ?""",
                 rows)
 

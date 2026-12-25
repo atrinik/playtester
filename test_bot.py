@@ -40189,8 +40189,8 @@ class WebTests(RouteDeathReachIsolation, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status, 200)
         self.assertIn(b"Atrinik Observer", page)
         self.assertIn(b'data-tab="activity"', page)
-        self.assertIn(b"/app.js?v=74", page)
-        self.assertIn(b"/style.css?v=37", page)
+        self.assertIn(b"/app.js?v=75", page)
+        self.assertIn(b"/style.css?v=38", page)
         status, script = await self.request("GET", "/app.js")
         self.assertEqual(status, 200)
         self.assertIn(b"function renderGround", script)
@@ -43610,8 +43610,8 @@ class MindViewTests(unittest.IsolatedAsyncioTestCase):
         # script has loaded (the Sera panel's state is defined after this).
         self.assertIn("if (init) return;", section)
         # The page asks for the new versions, which the home-lab role pins.
-        self.assertIn("/app.js?v=74", html)
-        self.assertIn("/style.css?v=37", html)
+        self.assertIn("/app.js?v=75", html)
+        self.assertIn("/style.css?v=38", html)
 
     def test_the_graph_is_drawn_whole_and_only_changed_where_her_knowledge_did(self):
         html, script, css = self.static()
@@ -43687,12 +43687,18 @@ class MindViewTests(unittest.IsolatedAsyncioTestCase):
             body = json.loads((await self.request("GET", "/api/journals"))[1])
             self.assertEqual(body["pictures"], {"person:odo": name})
             self.assertEqual(body["painter"], {"active": False})
+            for n in range(5):
+                store.add_thought("Sera", {"at": n, "about": "a", "mood": "", "text": str(n),
+                                           "model": "m"})
+            self.assertEqual(body["thinker"], {"active": False})
             for query, shown in (("", "43210"), ("?diary=2", "43"), ("?name=", "432"),
                                  ("?name=odo", None)):
                 body = json.loads((await self.request("GET", f"/api/journals{query}"))[1])
                 self.assertEqual("".join(e["title"] for e in body["diary"]) if "diary" in body
                                  else None, shown, query)
                 self.assertEqual(body.get("diary_total"), None if "name" in query else 5)
+                self.assertEqual("".join(t["text"] for t in body.get("thoughts", ())),
+                                 {"?name=": "432", "?name=odo": ""}.get(query, "43210"))
             for query, names in (("", ["Ada", "Odo", "Atrinik"]), ("?name=odo", ["Odo"]),
                                  ("?name=", ["Atrinik"]), ("?name=nobody", [])):
                 with self.subTest(query):
@@ -68045,7 +68051,9 @@ from .test_mind_graph import (MindGraphTests, MindLibraryTests,  # noqa: E402,F4
 from .test_diary import DiaryNotesTests, DiaryWriterTests  # noqa: E402,F401
 from .test_journals import JournalPageTests, JournalWriterTests  # noqa: E402,F401
 from .test_pictures import PictureTests  # noqa: E402,F401
+from .test_thoughts import ThoughtTests  # noqa: E402,F401
 from .test_knowledge import (CuriosityTests, KnowledgeCaptureTests,  # noqa: E402,F401
+                             LeadNameTests,
                              LeadReaderTests,
                              SlowExamineTests)
 

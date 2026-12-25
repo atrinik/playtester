@@ -812,7 +812,7 @@ MENU_DESCRIPTIONS = {
                      "is only where she read it.",
     "get_journal": "Her own journal: how she sees each place, person, creature, "
                    "region and island, and the whole world. Give name for one of them; "
-                   "without it also her last diary entries. "
+                   "without it also her last diary entries and thoughts. "
                    "Her opinion, not confirmed fact.",
     "get_reviews": "How her last half-days went: play time, XP an hour, farms, trips, "
                    "deaths, stalls and the findings that cost most time. Give scene (a "

@@ -6,7 +6,7 @@
   <meta name="theme-color" content="#121618">
   <title>Atrinik Observer</title>
   <!-- Its id tells the graph library that its one style rule is here already: it adds no style element, which the policy would block. -->
-  <link rel="stylesheet" id="__________cytoscape_stylesheet" href="/style.css?v=37">
+  <link rel="stylesheet" id="__________cytoscape_stylesheet" href="/style.css?v=38">
 </head>
 <body class="view-mind">
   <header class="topbar">
@@ -59,6 +59,7 @@
       </section>
       <section class="card m-diary" aria-labelledby="m-diary-title">
         <div class="row between"><h2 id="m-diary-title">Her diary</h2><span id="m-diary-count" class="muted small"></span></div>
+        <div id="m-thoughts" class="m-thoughts" hidden></div>
         <div class="m-diary-cols">
           <div id="m-diary" class="m-diary-list"><span class="muted">Loading…</span></div>
           <div id="m-game" class="m-game"></div>
@@ -370,6 +371,6 @@
   </main>
   <div id="toast" role="status"></div>
   <script src="/cytoscape-3.35.1.min.js"></script>
-  <script src="/app.js?v=74"></script>
+  <script src="/app.js?v=75"></script>
 </body>
 </html>
