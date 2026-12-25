@@ -2141,7 +2141,8 @@ so is every other open one that names it when an errand arrives. Each lead
 is tried once (status `errand`, then `visited` or `failed`; `unresolved`
 when it names nothing she can walk to; the first look after a start reads
 those again, since a newer version or content may know the place). When no
-way an optional trip may take leads there from where she is, the lead stays
+way an optional trip may take leads there from where she is, nor from her
+savebed by a ready rod of word of recall (`recall_first_walk`), the lead stays
 open (`lead-errand-later`) and is looked at again after six hours, and leads
 that failed so before are opened again at a start. Any of her safety rules ends the
 walk as it ends any other, and so do ten minutes (`ERRAND_WALK_SECONDS`).

@@ -27,6 +27,7 @@ from .navigation import (ERRAND_HOME_ARRIVED, RECALL_REQUIRED_LEVEL,
                          WorldGraph, analyzer_farm_selection,
                          farm_home_first, farm_home_walk, map_hops,
                          farming_unsafe_reason, food_reserve, hungry, note_key_hunt,
+                         recall_first_walk,
                          PLANNING, TempleFoodPlanner)
 from .alerts import HUNGRY_FOOD
 from .hunger import food_obsolete
@@ -771,6 +772,10 @@ class AutoplayTask(BotTask):
                                         destination_xy=xy, combat_approach=True,
                                         safety=self.safety)
                 walk.navigation.tolerance = 2 if xy else 0
+                # Home first by rod when that is the shorter walk, or the
+                # only one, as a farm's town trip: from the sewers nearly
+                # every errand found no route (live, on 2026-12-25).
+                recall_first_walk(walk)
                 curiosity.errand_started(client, lead, path)
                 self._errand_since = time.monotonic()
                 try:

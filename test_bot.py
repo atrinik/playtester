@@ -34463,6 +34463,97 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
             asyncio.run(circuit._tick_running_service(client))
         self.assertEqual(applied, [])
 
+    def cut_off_cure(self, client, errors):
+        """A farm circuit at the Trees whose cure trip's walk fails with
+        each of ``errors`` in turn, then goes on: (circuit, trip)."""
+        circuit, _ = self.town_trip(client)
+        circuit._banking = None
+        trip = circuit._cure = circuit._new_disease_cure()
+        errors = list(errors)
+
+        async def walk(client):
+            trip.navigation.status = TaskStatus.RUNNING
+            if errors:
+                trip.navigation.fail(errors.pop(0))
+
+        trip.navigation.tick = walk
+        return circuit, trip
+
+    def test_a_cure_trip_with_no_route_from_the_farm_recalls_home(self):
+        # Live, on 2026-12-25: ill in the sewers for over two hours, every
+        # cure trip failed for want of a route, her rod unused.
+        no_route = f"no component route from {self.TREES} (1, 1) to /shop []"
+        client, _ = self.client()
+        rod, applied, fired = self.rod_trip(client)
+        circuit, trip = self.cut_off_cure(client, [no_route, no_route])
+        with patch("atrinik_bot.navigation._recall_first_costs",
+                   return_value=(math.inf, 40.0)) as costs:
+            asyncio.run(circuit._tick_running_service(client))
+            # It walks first, and is compared only once cut off.
+            costs.assert_not_called()
+            self.assertIs(circuit._cure, trip)
+            asyncio.run(circuit._tick_running_service(client))
+        self.assertEqual(costs.call_count, 1)
+        self.assertEqual(applied, [76])
+        asyncio.run(circuit._tick_running_service(client))
+        self.assertEqual(fired, [(0, 0)])
+        client.state.add_message(0, "ffffff", self.BUILDING)
+        asyncio.run(circuit._tick_running_service(client))
+        self.place(client, self.HOME)
+        # Landed, it walks from there; without a route from home either it
+        # fails, with no second recall.
+        asyncio.run(circuit._tick_running_service(client))
+        self.assertIsNone(circuit._cure)
+        self.assertEqual(trip.error, no_route)
+        self.assertEqual(applied, [76])
+        self.assertEqual(self.actions(client).count("errand-recall"), 1)
+
+    def test_a_cure_trip_recalls_only_when_that_gives_it_a_route(self):
+        no_route = f"no component route from {self.TREES} (1, 1) to /shop []"
+        for errors, costs, compared in (
+                # No route from home either.
+                ([no_route, no_route], (math.inf, math.inf), 1),
+                # It failed for another reason.
+                (["the shop is shut"], (math.inf, 40.0), 0)):
+            client, _ = self.client()
+            rod, applied, fired = self.rod_trip(client)
+            circuit, trip = self.cut_off_cure(client, errors)
+            with patch("atrinik_bot.navigation._recall_first_costs",
+                       return_value=costs) as asked:
+                for _ in range(3):
+                    if circuit._cure is not None:
+                        asyncio.run(circuit._tick_running_service(client))
+            self.assertIsNone(circuit._cure)
+            self.assertEqual(trip.error, errors[0])
+            self.assertEqual(asked.call_count, compared)
+            self.assertEqual(applied, [])
+        # Nor without a rod: it fails as before.
+        client, _ = self.client(recall=False)
+        circuit, trip = self.cut_off_cure(client, [no_route, no_route])
+        with patch("atrinik_bot.navigation._recall_first_costs") as asked:
+            for _ in range(2):
+                asyncio.run(circuit._tick_running_service(client))
+        asked.assert_not_called()
+        self.assertEqual(trip.status, TaskStatus.FAILED)
+
+    def test_a_cure_trip_may_recall_from_its_first_tick(self):
+        client, _ = self.client()
+        circuit, _ = self.town_trip(client)
+        circuit._banking = None
+        trip, armed = circuit._new_disease_cure(), []
+
+        async def tick(client):
+            armed.append(trip.recall_first)
+
+        trip.tick = tick
+        with patch.object(circuit, "_disease_cure_trip", return_value=trip), \
+                patch.object(circuit, "_needs_disease_cure_purchase",
+                             return_value=True):
+            for _ in range(5):
+                if not armed:
+                    asyncio.run(circuit.tick(client))
+        self.assertEqual(armed, [circuit.child.task])
+
     def test_no_comparison_without_a_ready_rod_or_off_the_farm_map(self):
         client, _ = self.client(recall=False)
         circuit, trip = self.town_trip(client)

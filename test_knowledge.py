@@ -1277,6 +1277,28 @@ class CuriosityTests(unittest.TestCase):
         self.assertEqual(recovered, ["curiosity", "lead-errand"])
         self.assertEqual(Walk.ticks, 0)
 
+    def test_a_walk_after_a_lead_may_recall_home_first(self):
+        # Live, on 2026-12-25: from the sewers nearly every one of them
+        # found no route, and her rod was never asked.
+        from . import curiosity
+        from .autoplay import AutoplayTask
+        from .navigation import FarmTask
+        from types import SimpleNamespace
+        graph = SimpleNamespace(nodes={"/town": SimpleNamespace(path="/town")})
+        client = SimpleNamespace(
+            clear_actions=mock.AsyncMock(), set_combat=mock.AsyncMock(),
+            clear_target=mock.AsyncMock(), state=self.client.state)
+        task = AutoplayTask(graph, target_level=115)
+        task._trip_hold = lambda client: ""
+        task._set_child = mock.AsyncMock()
+        with mock.patch.object(curiosity, "next_errand", return_value=(
+                {"id": 1, "kind": "place", "subject": "Town"}, "/town", None)), \
+                mock.patch.object(curiosity, "errand_started"):
+            self.assertTrue(asyncio.run(task._start_curious(client)))
+        _, phase, walk = task._set_child.call_args.args
+        self.assertEqual(phase, "lead-errand")
+        self.assertIsInstance(walk.recall_first, FarmTask)
+
     def test_a_walk_after_a_lead_ends_after_ten_minutes(self):
         # Live, on 2026-12-25: one lasted 102 minutes, until a restart.
         import time
