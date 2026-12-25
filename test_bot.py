@@ -34768,8 +34768,12 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
             circuit, trip = self.town_trip(client)
             trip.navigation.essential = "food"
             asyncio.run(circuit._tick_running_service(client))
-            self.assertIsNone(trip.recall_first)
             costs.assert_not_called()
+            # It walks: no comparison, no recall under way (only once it has
+            # no route, test_a_cure_trip_with_no_route_from_the_farm...).
+            self.assertEqual(trip._recall_first_stage, "")
+            self.assertEqual(applied, [])
+            self.assertEqual(trip.navigation.status, TaskStatus.RUNNING)
             # An apartment bed whose exit she has not seen: not compared.
             client.state.savebed_map = STARTER_APARTMENT
             client.state.savebed_xy = (2, 2)

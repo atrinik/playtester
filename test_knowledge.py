@@ -14,6 +14,7 @@ import tempfile
 import unittest
 from unittest import mock
 from pathlib import Path
+from types import SimpleNamespace
 
 from . import constants as c
 from .model import GameState, Item
@@ -1283,7 +1284,6 @@ class CuriosityTests(unittest.TestCase):
         from . import curiosity
         from .autoplay import AutoplayTask
         from .navigation import FarmTask
-        from types import SimpleNamespace
         graph = SimpleNamespace(nodes={"/town": SimpleNamespace(path="/town")})
         client = SimpleNamespace(
             clear_actions=mock.AsyncMock(), set_combat=mock.AsyncMock(),
