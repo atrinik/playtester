@@ -154,9 +154,9 @@ class AutoplayTask(BotTask):
     TRIP_SECONDS = 90 * 60.0
     # A walk after something she read, as an exploring trip's walk to a map
     # (reading.EXPLORE_WALK_SECONDS). Live, one took 102 minutes.
+    ERRAND_WALK_SECONDS = 10 * 60.0
     # How long the way planned for a lead's errand holds (_errand_way).
     ERRAND_WAY_SECONDS = 600.0
-    ERRAND_WALK_SECONDS = 10 * 60.0
     # The farm circuit runs at least this long between them, so she sells,
     # banks and restocks; the agenda is asked at most this often.
     CIRCUIT_FIRST_SECONDS = 20.0
@@ -774,13 +774,16 @@ class AutoplayTask(BotTask):
         # would outlive it.
         graph, safety, build = self.graph, self.safety, self._errand_walk
         home = recall_first_start(client, graph)
+        # Her farm's maps are of one region: elsewhere (a town trip, a
+        # death) the way is another, and is planned again.
+        region = getattr(graph.nodes.get(client.state.map.path), "region", "")
         try:
             return self._errand_plans.get(
                 "errand", graph, client,
                 lambda proxy: way_into(
                     proxy, graph, maps,
                     lambda path: build(graph, safety, path, xy).navigation, home),
-                key=(maps, xy, home))
+                key=(maps, xy, home, region))
         except Exception:
             log.warning("no way planned for an errand", exc_info=True)
             return None

@@ -13409,8 +13409,8 @@ def way_into(proxy: Any, graph: "WorldGraph", maps: Iterable[str],
     """On the planner worker: the one of ``maps`` a walk enters first
     (WorldGraph.first_reached), and every map that ``walk(path)`` would
     cross to it from where she stands and, with ``home``
-    (recall_first_start), from there, less the map each way starts on;
-    None when neither has a route."""
+    (recall_first_start), from there; None when neither has a route. The
+    map every recall lands her on is left out of the way from it."""
     view = graph.planner_view(planner.worker_generation())
     inputs = _plan_inputs_of(proxy)
     offer = dialogue_edges.settled(inputs.offer)
@@ -13442,9 +13442,8 @@ def way_into(proxy: Any, graph: "WorldGraph", maps: Iterable[str],
         except ValueError:
             continue
         found = True
-        crossed |= ({edge.source for edge in route} |
-                    {edge.destination for edge in route}) - {
-                        here.path if at is None else at[0]}
+        way = {path for edge in route for path in (edge.source, edge.destination)}
+        crossed |= way if at is None else way - {at[0]}
     return (path, frozenset(crossed)) if found else None
 
 

@@ -34461,9 +34461,7 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
         task = AutoplayTask(graph, target_level=115)
         path, crossed = task._errand_way(client, incuna, None)
         self.assertEqual(path, harbour)
-        # Less the map she starts on, which says nothing of one lead.
-        self.assertNotIn(self.HOME[0], crossed)
-        self.assertLessEqual({"/shattered_islands/world_0_70",
+        self.assertLessEqual({self.HOME[0], "/shattered_islands/world_0_70",
                               "/shattered_islands/world_2_87", harbour}, crossed)
         # Without the voyages no walk reaches the island.
         client.config = dataclasses.replace(client.config, dialogue_edges=False)
@@ -34516,7 +34514,14 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
             answer.set_result(("/x", frozenset()))
             now[0] += 300.0
             self.assertEqual(task._errand_way(client, ("/x",), None), ("/x", frozenset()))
-        self.assertEqual(submit.call_count, 1)
+            self.assertEqual(submit.call_count, 1)
+            # Not once she is somewhere else: the way is another there.
+            submit.return_value = concurrent.futures.Future()
+            self.assertFalse(task._errand_way(client, ("/x",), None))
+            self.place(client, (self.TREES, (12, 12)))
+            calls = submit.call_count
+            self.assertFalse(task._errand_way(client, ("/x",), None))
+            self.assertEqual(submit.call_count, calls + 1)
 
     def cut_off_cure(self, client, errors):
         """A farm circuit at the Trees whose cure trip's walk fails with
