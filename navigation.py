@@ -2568,6 +2568,22 @@ class WorldGraph:
             avoided_maps=avoided_maps, offer=offer, stop_maps=stop_maps)[0]
         return frozenset(map_path for map_path, _ in states)
 
+    def first_reached(self, source: str, source_xy: tuple[int, int],
+                      destinations: Iterable[str], *, allow_locked=False,
+                      walls: OwnerWalls | None = None,
+                      offer: dialogue_edges.DialogueOffer | None = None
+                      ) -> str | None:
+        """The one of ``destinations`` a walk from ``source_xy`` enters
+        first, by the fewest transitions over ground she can walk and with
+        ``offer``'s voyages, behind the owner's ``walls``; None when it
+        reaches none. A whole-world search
+        when there is none: call it on the planner worker."""
+        goals = set(destinations)
+        states = self._component_states(
+            source, source_xy, None, allow_locked=allow_locked, walls=walls,
+            offer=offer, stop_maps=goals)[0]
+        return next((path for path, _ in states if path in goals), None)
+
     ROUTE_OPEN_CACHE_SIZE = 256
 
     def route_open(self, *args, **kwargs) -> bool:
@@ -2978,16 +2994,6 @@ class WorldGraph:
         if route is None:
             raise ValueError(f"no route from {source} to {destination}")
         return route
-
-    def nearest_map(self, source: str, destinations: Iterable[str], *, access=None,
-                    source_xy: tuple[int, int] | None = None) -> str | None:
-        """The one of ``destinations`` the fewest map transitions from
-        ``source``, by ``route``'s rules; None when no way leads to any."""
-        goals = set(destinations)
-        if source in goals:
-            return source
-        route = self._route_to(source, goals, access=access, source_xy=source_xy)
-        return None if route is None else route[-1].destination
 
     def _route_to(self, source: str, destinations: set[str], *,
                   excluded: set[tuple[str, str]] | None = None,
@@ -13372,13 +13378,73 @@ def _recall_first_origin(client: AtrinikClient,
     return back[0], (int(back[1][0]), int(back[1][1]))
 
 
-def recall_first_start(client: AtrinikClient, graph: "WorldGraph") -> str:
-    """The map a walk starts from if it goes home first by rod
-    (recall_first_walk), or "" when it cannot."""
-    origin = _recall_first_origin(client, _savebed_of(client, graph))
-    if origin is None or FarmTask.home_recall_rod(client) is None:
-        return ""
-    return origin[0]
+def recall_first_start(client: AtrinikClient, graph: "WorldGraph"
+                       ) -> tuple[str, tuple[int, int]] | None:
+    """Where a walk starts if it goes home first by rod
+    (recall_first_walk), or None when it cannot."""
+    if FarmTask.home_recall_rod(client) is None:
+        return None
+    return _recall_first_origin(client, _savebed_of(client, graph))
+
+
+def _twin_of(client: Any, at: tuple[str, tuple[int, int]] | None = None
+             ) -> planner.PlanningClient:
+    """On the planner worker: a copy of her planning client whose recorded
+    actions are never replayed; with ``at``, one standing there with nothing
+    in view."""
+    twin = planner.PlanningClient(client)
+    # Dropping the plan stops the copy's too (PlanCancelled).
+    object.__setattr__(twin, "cancelled", client.cancelled)
+    if at is not None:
+        twin.state.map = dataclasses.replace(
+            twin.state.map, path=at[0], world_x=at[1][0], world_y=at[1][1],
+            tiles={}, level_tiles={}, ignored_targets={}, animations=[])
+    return twin
+
+
+def way_into(proxy: Any, graph: "WorldGraph", maps: Iterable[str],
+             walk: Callable[[str], "NavigateTask"],
+             home: tuple[str, tuple[int, int]] | None
+             ) -> tuple[str, frozenset[str]] | None:
+    """On the planner worker: the one of ``maps`` a walk enters first
+    (WorldGraph.first_reached), and every map that ``walk(path)`` would
+    cross to it from where she stands and, with ``home``
+    (recall_first_start), from there; None when neither has a route. The
+    map every recall lands her on is left out of the way from it."""
+    view = graph.planner_view(planner.worker_generation())
+    inputs = _plan_inputs_of(proxy)
+    offer = dialogue_edges.settled(inputs.offer)
+    here = proxy.state.map
+    path = None
+    for start, xy in ((here.path, (here.world_x, here.world_y)),
+                      *((home,) if home is not None else ())):
+        if start not in view.nodes:
+            continue
+        try:
+            path = view.first_reached(start, xy, maps, allow_locked=inputs.access,
+                                      walls=inputs.walls, offer=offer)
+        except ValueError:      # she stands on no ground the graph knows
+            continue
+        if path is not None:
+            break
+    if path is None:
+        return None
+    crossed: set[str] = set()
+    found = False
+    for at in (None, home) if home is not None else (None,):
+        trip = walk(path)
+        if trip.destination_xy is not None:
+            # As its start does: beside an NPC, whose own square may be
+            # behind a counter.
+            trip._approach = trip._approach_candidates()
+        try:
+            route = trip._plan(_twin_of(proxy, at))
+        except ValueError:
+            continue
+        found = True
+        way = {path for edge in route for path in (edge.source, edge.destination)}
+        crossed |= way if at is None else way - {at[0]}
+    return (path, frozenset(crossed)) if found else None
 
 
 def _recall_first_costs(here: "NavigateTask", there: "NavigateTask",
@@ -13393,12 +13459,6 @@ def _recall_first_costs(here: "NavigateTask", there: "NavigateTask",
     she is planned as standing there with nothing in view."""
     deadline = time.monotonic() + RECALL_FIRST_PRICE_SECONDS
 
-    def copy_of(client: Any) -> planner.PlanningClient:
-        twin = planner.PlanningClient(client)
-        # Dropping the comparison stops both plans (PlanCancelled).
-        object.__setattr__(twin, "cancelled", client.cancelled)
-        return twin
-
     def price(trip: "NavigateTask", client: Any) -> float:
         try:
             route = trip._plan(client)
@@ -13406,12 +13466,7 @@ def _recall_first_costs(here: "NavigateTask", there: "NavigateTask",
         except (ValueError, _VarietySlow):
             return math.inf
 
-    from_here = price(here, copy_of(proxy))
-    away = copy_of(proxy)
-    away.state.map = dataclasses.replace(
-        away.state.map, path=home[0], world_x=home[1][0], world_y=home[1][1],
-        tiles={}, level_tiles={}, ignored_targets={}, animations=[])
-    return from_here, price(there, away)
+    return price(here, _twin_of(proxy)), price(there, _twin_of(proxy, home))
 
 
 def farm_home_walk(graph: "WorldGraph", client: AtrinikClient,

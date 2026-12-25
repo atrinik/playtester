@@ -25926,7 +25926,7 @@ class NavigationTests(unittest.TestCase):
         self.assertEqual(summary["locks_known"], 2)
         self.assertFalse(summary["override"])
 
-    def test_the_nearest_map_of_a_town_is_where_a_walk_there_enters_it(self):
+    def test_a_town_is_the_maps_that_share_its_name(self):
         from .curiosity import Places
         graph = built_graph()
         towns = Places(graph)
@@ -25936,20 +25936,6 @@ class NavigationTests(unittest.TestCase):
         self.assertGreater(len(towns.maps("Greyton")), 10)
         # Thousands of maps, not all joined: no one place.
         self.assertEqual(towns.maps("World"), ())
-        maps = towns.maps("Brynknot")
-        source = towns.maps("Asteria")[0]
-        found = graph.nearest_map(source, maps)
-        self.assertIn(found, maps)
-        way = graph.route(source, found)
-        # It enters the town at that map, and no other is nearer.
-        self.assertFalse({edge.source for edge in way} & set(maps))
-        for other in maps[:5]:
-            self.assertLessEqual(len(way), len(graph.route(source, other)))
-        self.assertEqual(graph.nearest_map(found, maps), found)
-        self.assertIsNone(graph.nearest_map(source, ("/nowhere",)))
-        self.assertIsNone(graph.nearest_map("/nowhere", maps))
-        # By the gates she can open, as route.
-        self.assertIsNotNone(graph.nearest_map(source, maps, access=False))
 
     def test_route_keeps_closed_gates_shut_under_an_access_set(self):
         graph = WorldGraph()
@@ -34462,6 +34448,80 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
                    return_value=(math.inf, math.inf)):
             asyncio.run(circuit._tick_running_service(client))
         self.assertEqual(applied, [])
+
+    def test_an_errand_to_an_island_town_enters_it_from_the_ship(self):
+        # Live, on 2026-12-25: 18 errands to Incuna in a day and a half were
+        # for world_6_80, a map of nothing but water.
+        from .curiosity import Places
+        graph = built_graph()
+        harbour = "/shattered_islands/world_4_85"
+        incuna = Places(graph).maps("Incuna")
+        self.assertIn("/shattered_islands/world_6_80", incuna)
+        client, _ = self.client(config=ClientConfig(dialogue_edges=True))
+        task = AutoplayTask(graph, target_level=115)
+        path, crossed = task._errand_way(client, incuna, None)
+        self.assertEqual(path, harbour)
+        self.assertLessEqual({self.HOME[0], "/shattered_islands/world_0_70",
+                              "/shattered_islands/world_2_87", harbour}, crossed)
+        # Without the voyages no walk reaches the island.
+        client.config = dataclasses.replace(client.config, dialogue_edges=False)
+        self.assertIsNone(AutoplayTask(graph, target_level=115)._errand_way(
+            client, incuna, None))
+
+    def test_an_errand_cut_off_here_has_its_way_from_her_savebed(self):
+        # Every map beside her is one an optional trip avoids: only a recall
+        # gives the errand a way, and only with a ready rod.
+        graph = built_graph()
+        for recall, known in ((True, True), (False, False)):
+            client, _ = self.client(recall=recall)
+            self.place(client, (self.TREES, (12, 12)))
+            real = NavigateTask._plan
+
+            def plan(trip, proxy, **kwargs):
+                if proxy.state.map.path == self.TREES:
+                    raise ValueError("no component route")
+                return real(trip, proxy, **kwargs)
+
+            with patch.object(NavigateTask, "_plan", plan):
+                way = AutoplayTask(graph, target_level=115)._errand_way(
+                    client, (self.SHOP[0],), None)
+            self.assertEqual(way is not None, known)
+            if known:
+                self.assertEqual(way[0], self.SHOP[0])
+                self.assertIn(self.SHOP[0], way[1])
+                self.assertFalse({self.HOME[0], self.TREES} & way[1])
+
+    def test_an_errand_to_an_npc_ends_beside_it(self):
+        # No walk reaches its own square, only those near it.
+        graph = built_graph()
+        client, _ = self.client(recall=False)
+        glade = "/shattered_islands/world_7_61"
+        way = AutoplayTask(graph, target_level=115)._errand_way(client, (glade,), (8, 8))
+        self.assertIsNotNone(way)
+        self.assertEqual(way[0], glade)
+
+    def test_an_errands_way_keeps_between_two_long_pulls(self):
+        import concurrent.futures
+
+        graph = built_graph()
+        client, _ = self.client(recall=False)
+        task = AutoplayTask(graph, target_level=115)
+        now = [1_000.0]
+        task._errand_plans.clock = lambda: now[0]
+        answer = concurrent.futures.Future()
+        with patch("atrinik_bot.planner.submit", return_value=answer) as submit:
+            self.assertFalse(task._errand_way(client, ("/x",), None))
+            answer.set_result(("/x", frozenset()))
+            now[0] += 300.0
+            self.assertEqual(task._errand_way(client, ("/x",), None), ("/x", frozenset()))
+            self.assertEqual(submit.call_count, 1)
+            # Not once she is somewhere else: the way is another there.
+            submit.return_value = concurrent.futures.Future()
+            self.assertFalse(task._errand_way(client, ("/x",), None))
+            self.place(client, (self.TREES, (12, 12)))
+            calls = submit.call_count
+            self.assertFalse(task._errand_way(client, ("/x",), None))
+            self.assertEqual(submit.call_count, calls + 1)
 
     def cut_off_cure(self, client, errors):
         """A farm circuit at the Trees whose cure trip's walk fails with
