@@ -118,7 +118,7 @@ class ThoughtTests(unittest.TestCase):
         found = thoughts.moments(self.memory, "Sera", since, lambda path: PLACES.get(path, ""))
         self.assertEqual(found, [])
         self.trip("Black Bog circuit", kind="town", why="uncurse: he kept my silver")
-        self.heard("Toads", "All about toads, their songs and the ways of the bog.",
+        self.heard("Toads", "All about toads, their nightly songs and the old ways of the bog.",
                    knowledge.BOOK)
         self.memory.record_activity("Sera", samples=[
             {"at": self.now, "seconds": 60.0, "moved": 5, "squares": 3, "actions": {}, "activity": "farm", "subject": "Black Bog",
@@ -132,8 +132,8 @@ class ThoughtTests(unittest.TestCase):
             "You were killed at Black Bog, The Fen and came back to life: 2 attackers: bog toad",
             "You just reached level 9.",
             "Your errand in town went wrong: uncurse: he kept my silver.",
-            "You read a book at Reed Inn, Fenton: All about toads, their songs and the ways of "
-            "the bog."])
+            "You read a book at Reed Inn, Fenton: All about toads, their nightly songs and the old ways "
+            "of the bog."])
 
     def test_what_the_note_does_not_say_is_dropped(self):
         note = 'Your trip "Exploring Bare Hill" worked out.'

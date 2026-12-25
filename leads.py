@@ -573,7 +573,8 @@ class LeadReader:
             name = json.loads(answer)["name"]
         except (ValueError, TypeError, KeyError, RecursionError):
             return ""
-        return name if name in names and holds_name(lead, name, names[name]) else ""
+        return (name if isinstance(name, str) and name in names and
+                holds_name(lead, name, names[name]) else "")
 
     def _read(self, memory: Any, character: str, row: dict[str, Any]) -> None:
         """Read one row; the gate (held by the caller) is released as soon

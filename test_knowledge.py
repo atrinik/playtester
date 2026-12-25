@@ -803,7 +803,7 @@ class LeadNameTests(unittest.TestCase):
             "/fern": _place("Fern"), "/ashby": _place("The City of Ashby"),
             "/cave": _place("Lantern Cave"), "/sewer": _place("Fern Sewers"),
             "/moss": _place("Moss Island"), "/peak": _place("Dragon Peak", difficulty=90),
-            "/w1": _place("World"), "/lost": _place("Unreached Vale")})
+            "/w1": _place("World"), "/drain": _place("Sewers"), "/lost": _place("Unreached Vale")})
         self.sent, self.replies, self.near = [], [], []
 
         def transport(url, headers, body, timeout):
@@ -846,7 +846,8 @@ class LeadNameTests(unittest.TestCase):
                 ("Fern, The City of Ashby", "Fern"), ("The City of Ashby, Fern", "Ashby"),
                 ("Fern on Moss Island", "Fern"), ("sail to Fern", "Fern"),
                 ("a well below Fern Sewers", ""), ("Fern sewer system", ""),
-                ("north of Fern", ""), ("Fern's mayor", ""), ("Fernando", ""),
+                ("north of Fern", ""), ("two miles from Fern", ""),
+                ("Sewers under the hill", ""), ("Fern's mayor", ""), ("Fernando", ""),
                 ("the fern in the pot", ""), ("Guard at the gate", ""),
                 ("World of wonders", ""), ("ready to go", "")):
             self.assertEqual(places.name_in(subject), name, subject)
@@ -938,6 +939,33 @@ class LeadNameTests(unittest.TestCase):
         self.now[0] += curiosity.ERRAND_RECHECK_SECONDS
         lead, path, _ = curiosity.next_errand(self.client, self.graph, lambda path: True)
         self.assertEqual((lead["id"], path), (cave, "/cave"))
+
+    def test_leads_that_mean_one_person_need_one_walk(self):
+        from . import curiosity
+        first, other, place = (self.lead(s, status="open") for s in (
+            "Mira Holt the weaver", "a letter for Mira Holt", "Lantern Cave"))
+        lead, path, _ = curiosity.next_errand(self.client, self.graph, lambda path: path == "/fern")
+        curiosity.errand_started(self.client, lead, path)
+        self.client.state.map.path = "/fern"
+        curiosity.errand_ended(self.client, True, "arrived")
+        self.assertEqual([self.row(one)["status"] for one in (first, other, place)],
+                         ["visited", "visited", "open"])
+
+    def test_an_odd_answer_ends_as_none(self):
+        lead = self.lead("the old lantern place", "The Lantern Cave is old.")
+        self.replies = [["Lantern Cave"]]
+        self.turn()
+        self.assertEqual(self.row(lead)["read_as"], "")
+
+    def test_other_words_are_asked_about_again(self):
+        lead = self.lead("the old tower", "It is old.")
+        self.replies = ["none"]
+        self.turn()
+        self.assertEqual(self.row(lead)["read_as"], "")
+        self.lead("the old tower", "It is old.")
+        self.assertEqual(self.row(lead)["read_as"], "")
+        self.lead("the old tower", "It is in the Lantern Cave.")
+        self.assertIsNone(self.row(lead)["read_as"])
 
     def test_an_errand_keeps_what_a_rule_read(self):
         from . import curiosity

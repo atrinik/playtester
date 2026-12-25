@@ -1757,9 +1757,12 @@ class BotMemory:
                  str(lead["subject"])[:200])).fetchone()
             if existing:
                 db.execute(
-                    """UPDATE knowledge_leads SET detail = ?, map = ?, knowledge_id = ?,
-                              model = ?, updated_at = ? WHERE id = ?""",
-                    (str(lead.get("detail") or "")[:400], str(lead.get("map") or ""),
+                    # Other words may name what the old ones did not.
+                    """UPDATE knowledge_leads
+                       SET read_as = CASE WHEN detail = ? THEN read_as END,
+                           detail = ?, map = ?, knowledge_id = ?, model = ?, updated_at = ?
+                       WHERE id = ?""",
+                    (*[str(lead.get("detail") or "")[:400]] * 2, str(lead.get("map") or ""),
                      lead.get("knowledge_id"), str(lead.get("model") or ""), now,
                      int(existing[0])))
                 return int(existing[0]), False

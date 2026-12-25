@@ -252,6 +252,23 @@ class EmbeddingUnitTests(unittest.TestCase):
         self.assertIsNone(found.nearest("Another text about a tower.", names))
         self.assertIsNone(embeddings.OFF.nearest("A pond.", names))
 
+    def test_names_are_kept_batch_by_batch(self):
+        found = service(self.path, self.endpoint)
+        found.batch = 2
+        real, calls = found.embed, []
+
+        def embed(texts):
+            calls.append(len(texts))
+            if len(calls) == 2:
+                raise embeddings.RetryableError("HTTP 503")
+            return real(texts)
+
+        vector = real(["a cave"])[0]
+        with patch.object(found, "embed", embed), self.assertRaises(embeddings.RetryableError):
+            found._closest(vector, ["Fernhold", "Lantern Cave", "Mill Pond"], 2,
+                           embeddings.Screen([]))
+        self.assertEqual(set(found._name_vectors), {"Fernhold", "Lantern Cave"})
+
     def test_caps_hold_and_a_full_kind_never_churns(self):
         memory = BotMemory(self.path, server="test", account="seraacct")
         for index in range(12):

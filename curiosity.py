@@ -98,14 +98,14 @@ _PLACE_PREFIX = re.compile(r"^(?:the )?(?:(?:city|town|village) of )?")
 # The same as a text writes it, inside a subject ("Fern, The City of Ashby").
 _WRITTEN_PREFIX = re.compile(r"^(?:The )?(?:(?:City|Town|Village) of )?")
 # Map names that are no place's own name.
-_NO_NAMES = frozenset({"", "world", "<unnamed>"})
+_NO_NAMES = frozenset({"", "world", "<unnamed>", "sewers"})
 # What may follow a name a subject holds: its end, a mark, or a word that
 # starts a title or says where it is ("Mira the weaver", "Fern on Moss
 # Island"). Any other word makes another thing of it ("Fern sewer system").
 _AFTER_NAME = re.compile(r"\s*(?:$|[,;:.!?()]|(?:the|of|on|in|at|by|from|near|north|south|east|"
                          r"west)\b)", re.IGNORECASE)
 # Before a name, these point beside the place, not at it.
-_BESIDE_NAME = re.compile(r"\b(?:(?:north|south|east|west) of|near|outside|beyond|around|past|"
+_BESIDE_NAME = re.compile(r"\b(?:(?:north|south|east|west|miles?) (?:of|from)|away from|near|outside|beyond|around|past|"
                           r"behind|above|below|beneath|under)\s+(?:the\s+)?$", re.IGNORECASE)
 _PLAIN_TAGS = frozenset({"message", "response"})
 
@@ -176,6 +176,8 @@ class Curiosity:
         self.last_errand = float("-inf")
         self.next_errand_look = float("-inf")
         self.errand_lead: int | None = None
+        # Where it leads (resolve_lead).
+        self.errand_to: tuple | None = None
         self.errand_from = ""
         # The map names of the graph last looked at, and whether this
         # process has read the unresolved leads again.
@@ -862,6 +864,8 @@ def errand_started(client: Any, lead: dict[str, Any], path: str) -> None:
     cur.last_errand = cur.clock()
     cur.errand_lead = int(lead["id"])
     cur.errand_from = client.state.map.path
+    cur.errand_to = (resolve_lead(cur.places.graph, lead, cur.places)
+                     if cur.places is not None else None)
     _set_status(client, lead["id"], "errand", f"walking to {path}")
     recorder = getattr(client, "record_action", None)
     if recorder is not None:
@@ -898,7 +902,8 @@ def errand_ended(client: Any, ok: bool, detail: str) -> None:
 
 def _visited_too(client: Any, cur: Curiosity) -> None:
     """She arrived: the other open leads that name this place ("Greyton",
-    "City of Greyton") need no walk of their own."""
+    "City of Greyton") or the person she came for ("Mira the weaver", "a
+    letter for Mira") need no walk of their own."""
     character, here = getattr(client, "_memory_character", ""), client.state.map.path
     if not character or cur.places is None:
         return
@@ -909,8 +914,9 @@ def _visited_too(client: Any, cur: Curiosity) -> None:
                                  timeout=0.25):
             if lead.get("kind") not in ERRAND_KINDS:
                 continue
-            maps, xy = resolve_lead(cur.places.graph, lead, cur.places) or ((), None)
-            if xy is None and here in maps:
+            found = resolve_lead(cur.places.graph, lead, cur.places)
+            if found is not None and (found == cur.errand_to or
+                                      found[1] is None and here in found[0]):
                 updates.append((lead["id"], "visited", f"already on {here}"))
         memory.set_leads_status(character, updates, timeout=0.25)
     except Exception:

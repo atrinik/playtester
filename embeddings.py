@@ -1127,9 +1127,10 @@ class Embeddings:
         name her screen changes (a player's too) is left out."""
         names = [name for name in names if screen.name(name) == name]
         fresh = [name for name in names if name not in self._name_vectors]
-        if fresh:
-            self._name_vectors.update(zip(fresh, self.embed(
-                [model_input(self.model, name) for name in fresh])))
+        for start in range(0, len(fresh), self.batch):   # each kept though a later one fails
+            part = fresh[start:start + self.batch]
+            self._name_vectors.update(zip(part, self.embed(
+                [model_input(self.model, name) for name in part])))
             self._ok()
         return sorted(names, key=lambda name: (
             -similarity(vector, self._name_vectors[name]), name))[:limit]

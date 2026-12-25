@@ -31,9 +31,9 @@ from pathlib import Path
 from typing import Any, Callable, NamedTuple
 
 from . import diary, journals, knowledge
-from .local_model import (BACKGROUND_GATE, BackgroundGate, NoAnswer, Refused, RetryableError,
-                          Transport, endpoint_url, public_host, read_key_file, send,
-                          urllib_transport)
+from .local_model import (BACKGROUND_GATE, BACKGROUND_MAX_TOKENS, BACKGROUND_TIMEOUT,
+                          BackgroundGate, NoAnswer, Refused, RetryableError, Transport,
+                          endpoint_url, public_host, read_key_file, send, urllib_transport)
 
 log = logging.getLogger(__name__)
 
@@ -44,11 +44,9 @@ AGAIN_SECONDS = 24 * 3600.0
 LOOK_SECONDS = 60.0
 # After an error or an answer without a usable thought.
 RETRY_SECONDS = 10 * 60.0
-REQUEST_TIMEOUT = 60.0
 SAID_CHARACTERS = 400
 TEXT_CHARACTERS = 240
 MIN_CHARACTERS = 15
-MAX_TOKENS = 200
 TEMPERATURE = 0.7
 
 SYSTEM_PROMPT = (
@@ -144,7 +142,7 @@ def build_request(model: str, note: str) -> dict[str, Any]:
         "messages": [{"role": "system", "content": SYSTEM_PROMPT},
                      {"role": "user", "content": f"What just happened: {note}"}],
         "temperature": TEMPERATURE,
-        "max_tokens": MAX_TOKENS,
+        "max_tokens": BACKGROUND_MAX_TOKENS,   # a model that reasons needs them
         "stream": False,
         "response_format": {"type": "json_schema", "json_schema": {
             "name": "thought", "strict": True, "schema": {
@@ -250,7 +248,7 @@ class Thinker:
             self.sent += 1
         try:
             answer = send(self.transport, self.url, self.__key,
-                          build_request(self.model, moment.note), REQUEST_TIMEOUT,
+                          build_request(self.model, moment.note), BACKGROUND_TIMEOUT,
                           label="thoughts")
         except NoAnswer:
             with self._lock:
