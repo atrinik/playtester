@@ -8,8 +8,11 @@ picture is a fact, and nothing that decides what she does looks at one.
 
 **It asks little.** The image model shares a machine with other work and may
 say no: descriptions are gathered first, then drawn in a batch of at most
-``BATCH``, and batches are ``BATCH_SECONDS`` apart. A refusal ends the batch
-and is tried again ``BUSY_SECONDS`` later. Each subject is drawn once.
+``BATCH``, and batches are ``BATCH_SECONDS`` apart (the first after a start
+comes at once). "Busy" (503, 429) ends the batch, which goes on
+``BUSY_SECONDS`` later; any other failure is told in the status, waits
+``RETRY_SECONDS`` and puts the subject behind the others. Each subject is
+drawn once, and again only if its file is lost.
 
 The words are kept in the private memory table ``pictures``, the files (PNG)
 in a folder beside the memory. Off without an image URL (ATRINIK_BOT_PICTURES_URL)
@@ -25,10 +28,12 @@ import json
 import logging
 import os
 import re
+import sqlite3
 import threading
 import time
 import urllib.error
 import urllib.request
+from collections import Counter
 from pathlib import Path
 from typing import Any, Callable
 
@@ -49,12 +54,16 @@ PACE_SECONDS = 60.0
 IDLE_SECONDS = 300.0
 CHAT_WAIT_SECONDS = 30.0
 RETRY_SECONDS = 3600.0
-# A subject that failed this often is left alone.
+# A subject refused this often is left alone.
 TRIES = 3
 # The image model may have to start first.
 DRAW_TIMEOUT = 270.0
 # A diary entry older than this gets no picture any more.
 ENTRY_SECONDS = 24 * 3600.0
+# What the image endpoint answers while it has something better to do.
+BUSY = ("HTTP 503", "HTTP 429")
+# Pictures of diary entries kept, each a file of about 1 MB.
+DIARY_PICTURES = 400
 WORDS_CHARACTERS = 600
 SOURCE_CHARACTERS = 3000
 FILE_BYTES = 6 << 20
@@ -90,6 +99,35 @@ def file_name(character: str, key: str) -> str:
     return hashlib.sha256(f"{character.casefold()}\n{key}".encode()).hexdigest()[:32] + ".png"
 
 
+def kept(folder: Path) -> set[str]:
+    """The names of the pictures that are there."""
+    try:
+        return {name for name in os.listdir(folder) if FILE_NAME.fullmatch(name)}
+    except OSError:
+        return set()
+
+
+def names(pages: list[dict]) -> list[str]:
+    """What the words for a picture may not hold, the longest first: the
+    names of her pages, and each part of a person's."""
+    found = {p["name"] for p in pages if p["kind"] != "creature"}
+    found |= {part for p in pages if p["kind"] == "person" for part in p["name"].split()
+              if part.casefold() not in ("the", "old", "of")}
+    return sorted((n for n in found if len(n) > 2 and n[0].isupper()),
+                  key=lambda n: (-len(n), n))
+
+
+def outdated(pages: list[dict], known: dict[str, dict], now: float) -> list[str]:
+    """The pictures to delete: of pages that are gone, of all but the newest
+    diary entries, and of old entries that were never drawn."""
+    there = {p["key"] for p in pages}
+    entries = sorted((p for p in known.values() if p["kind"] == ENTRY), key=lambda p: -p["at"])
+    drawn = [p for p in entries if p["drawn_at"]]
+    return [p["key"] for p in known.values() if there and p["kind"] != ENTRY
+            and p["key"] not in there] + [p["key"] for p in drawn[DIARY_PICTURES:]] + [
+        p["key"] for p in entries if not p["drawn_at"] and now - p["at"] > 7 * ENTRY_SECONDS]
+
+
 def due(pages: list[dict], entries: list[dict], known: dict[str, dict],
         now: float) -> list[dict[str, str]]:
     """What still has no words for a picture, the newest entry first, then
@@ -118,19 +156,17 @@ def build_request(model: str, one: dict[str, str]) -> dict[str, Any]:
             "name": "picture", "strict": True, "schema": SCHEMA}}}
 
 
-def validate(answer: str, one: dict[str, str]) -> str:
-    """The words for the painter, "" when the answer is of no use. Names are
-    taken out: an image model tends to write them into the picture."""
+def validate(answer: str, taken_out: list[str]) -> str:
+    """The words for the painter without the names ``taken_out`` (an image
+    model tends to write them into the picture); "" when of no use."""
     try:
         words = json.loads(answer)["picture"]
     except (ValueError, KeyError, TypeError):
         return ""
     if not isinstance(words, str):
         return ""
-    words = " ".join(words.split())
-    for part in sorted({one["name"], *one["name"].split()}, key=len, reverse=True):
-        if len(part) > 2 and part[:1].isupper():
-            words = re.sub(rf"\b{re.escape(part)}(?:['’]s)?(?!\w)", "", words)
+    for name in taken_out:
+        words = re.sub(rf"\b{re.escape(name)}(?:['’]s)?(?!\w)", "", words)
     words = re.sub(r"\s+([,.;:])", r"\1", " ".join(words.split())).strip(" ,;:")
     return words[:WORDS_CHARACTERS] if len(words) >= 30 else ""
 
@@ -189,9 +225,11 @@ class PictureMaker:
         self._thread: threading.Thread | None = None
         self._lock = threading.Lock()
         self.next_words, self.next_batch = 0.0, 0.0
-        # Subjects the model gave no usable words for.
-        self._no_words: dict[str, int] = {}
-        self.asked = self.drawn = self.yielded = self.errors = self.waiting = 0
+        # By character and subject: how often the model gave no usable words,
+        # and when a picture last failed.
+        self._no_words: Counter = Counter()
+        self._failed: dict[tuple[str, str], float] = {}
+        self.sent = self.answered = self.busy = self.errors = self.waiting = 0
         self.last_error, self.last_error_at = "", None
         if public_host(self.url):
             log.warning("picture endpoint is a public address: her journal would leave the "
@@ -202,8 +240,8 @@ class PictureMaker:
 
     def status(self) -> dict[str, Any]:
         with self._lock:
-            return {"active": True, "model": self.model, "asked": self.asked,
-                    "drawn": self.drawn, "yielded": self.yielded, "waiting": self.waiting,
+            return {"active": True, "model": self.model, "sent": self.sent,
+                    "answered": self.answered, "busy": self.busy, "waiting": self.waiting,
                     "errors": self.errors, "last_error": self.last_error,
                     "last_error_at": self.last_error_at}
 
@@ -232,23 +270,35 @@ class PictureMaker:
         if memory is None:
             return IDLE_SECONDS
         known = memory.pictures(character, timeout=5.0)
-        missing = [one for one in due(memory.journals(character, timeout=5.0),
-                                      memory.diary(character, kind=diary.DAY, limit=8, timeout=5.0),
-                                      known, now)
-                   if self._no_words.get(one["key"], 0) < TRIES]
-        ready = [p for p in known.values() if not p["drawn_at"] and p["tries"] < TRIES]
+        pages = memory.journals(character, timeout=5.0)
+        gone = outdated(pages, known, now)
+        if gone:
+            for key in gone:
+                (self.folder / known.pop(key)["file"]).unlink(missing_ok=True)
+            memory.drop_pictures(character, gone, timeout=5.0)
+        missing = [one for one in due(pages, memory.diary(character, kind=diary.DAY, limit=8,
+                                                          timeout=5.0), known, now)
+                   if self._no_words[character, one["key"]] < TRIES]
+        files = kept(self.folder)
+        ready = sorted((p for p in known.values() if p["tries"] < TRIES
+                        and not (p["drawn_at"] and p["file"] in files)),
+                       key=lambda p: (self._failed.get((character, p["key"]), 0.0), p["at"]))
         with self._lock:
             self.waiting = len(missing) + len(ready)
-        if ready and now >= self.next_batch and (len(ready) >= BATCH or not missing):
+        # A full batch, or all there is, or words that waited long for more.
+        if ready and now >= self.next_batch and (
+                len(ready) >= BATCH or not missing
+                or now - min(p["at"] for p in ready) > BATCH_SECONDS):
             return self._batch(memory, character, ready[:BATCH])
         # No more words than the next batch can draw.
         if missing and len(ready) < BATCH:
             if now < self.next_words:
                 return self.next_words - now
-            return self._describe(memory, character, missing[0])
+            return self._describe(memory, character, missing[0], names(pages))
         return min(IDLE_SECONDS, self.next_batch - now) if ready else IDLE_SECONDS
 
-    def _describe(self, memory: Any, character: str, one: dict[str, str]) -> float:
+    def _describe(self, memory: Any, character: str, one: dict[str, str],
+                  taken_out: list[str]) -> float:
         if not self.slot.take():
             return CHAT_WAIT_SECONDS
         words = ""
@@ -259,7 +309,7 @@ class PictureMaker:
                               label="picture words")
             finally:
                 self.slot.release()
-            words = validate(answer, one)
+            words = validate(answer, taken_out)
         except (RetryableError, Refused, NoAnswer) as error:
             self._error(f"words: {error}")
             if isinstance(error, RetryableError):
@@ -270,7 +320,7 @@ class PictureMaker:
                 "key": one["key"], "kind": one["kind"], "at": self.clock(), "words": words,
                 "file": file_name(character, one["key"])}, timeout=5.0)
         else:
-            self._no_words[one["key"]] = self._no_words.get(one["key"], 0) + 1
+            self._no_words[character, one["key"]] += 1
         self.next_words = self.clock() + PACE_SECONDS
         return PACE_SECONDS
 
@@ -280,22 +330,28 @@ class PictureMaker:
                 return 0.0
             try:
                 self._draw(memory, character, one)
-            except RetryableError as error:
-                # Busy, gaming or away: the rest would fare no better.
-                with self._lock:
-                    self.yielded += 1
-                log.info("pictures: %s; again later", error)
-                self.next_batch = self.clock() + BUSY_SECONDS
-                return BUSY_SECONDS
             except Refused as error:
                 self._error(str(error))
                 memory.picture_failed(character, one["key"], timeout=5.0)
+            except (RetryableError, OSError, sqlite3.Error) as error:
+                busy = str(error).startswith(BUSY)
+                if busy:
+                    with self._lock:
+                        self.busy += 1
+                    log.info("pictures: the painter is busy; again later")
+                else:
+                    # The endpoint, its key, this subject or the disk.
+                    self._failed[character, one["key"]] = self.clock()
+                    self._error(str(error))
+                wait = BUSY_SECONDS if busy else RETRY_SECONDS
+                self.next_batch = self.clock() + wait
+                return min(IDLE_SECONDS, wait)
         self.next_batch = self.clock() + BATCH_SECONDS
         return PACE_SECONDS
 
     def _draw(self, memory: Any, character: str, one: dict[str, Any]) -> None:
         with self._lock:
-            self.asked += 1
+            self.sent += 1
         body = post(self.transport, self.url, self.__key, {
             "model": self.model, "prompt": STYLE + one["words"], "n": 1,
             "size": KINDS[one["kind"]][1], "response_format": "b64_json"},
@@ -304,11 +360,9 @@ class PictureMaker:
         if not image:
             raise Refused("the answer held no PNG picture")
         self._keep(one["file"], image)
-        for name in memory.picture_drawn(character, one["key"], self.clock(), self.model,
-                                         timeout=5.0):
-            (self.folder / name).unlink(missing_ok=True)
+        memory.picture_drawn(character, one["key"], self.clock(), self.model, timeout=5.0)
         with self._lock:
-            self.drawn += 1
+            self.answered += 1
         log.info("pictures: drew a %s", one["kind"])
 
     def _keep(self, name: str, image: bytes) -> None:

@@ -1894,7 +1894,7 @@ function renderMindModels() {
     ["Leads", "reads NPC talk and lore for leads", lead && { active: lead.active, model: lead.model, sent: lead.sent, answered: lead.read, none: lead.no_answer, errors: lead.errors, errorAt: lead.last_error_at, last: lead.last_error, extra: `${lead.leads || 0} leads` }],
     ["Lessons", "learns from her fights", lessons && { active: lessons.active, model: lessons.model, sent: lessons.sent, answered: Math.max(0, (lessons.sent || 0) - (lessons.no_answer || 0) - (lessons.errors || 0)), none: lessons.no_answer, errors: lessons.errors, errorAt: lessons.last_error_at, last: lessons.last_error, extra: `${lessons.applied || 0} applied` }],
     ["Journal", "writes her diary and pages", pages && { active: pages.active, model: pages.model, sent: pages.sent, answered: pages.written + pages.rejected, none: pages.no_answer, errors: pages.errors, errorAt: pages.last_error_at, last: pages.last_error, extra: `${pages.written || 0} pages, ${pages.entries || 0} diary entries written` }],
-    ["Pictures", "draws people, lands and days", art && { active: art.active, model: art.model, sent: art.asked, answered: art.drawn, none: art.yielded, errors: art.errors, errorAt: art.last_error_at, last: art.last_error, extra: art.waiting ? `${art.waiting} wait their turn` : "" }],
+    ["Pictures", "draws people, lands and days", art && { active: art.active, model: art.model, sent: art.sent, answered: art.answered, none: 0, errors: art.errors, errorAt: art.last_error_at, last: art.last_error, extra: [art.waiting && `${art.waiting} to draw`, art.busy && `painter busy ${art.busy} times`].filter(Boolean).join(", ") }],
     ["Review", "words her half-day reviews", rev && { active: rev.active, model: rev.model, sent: rev.sent, answered: rev.answered, none: rev.no_answer, errors: rev.errors, errorAt: rev.last_error_at, last: rev.last_error, extra: rev.dropped ? `${rev.dropped} sentences dropped` : "" }],
     ["Chat", "answers you in the Sera tab", chat && { active: chat.active, model: chat.model, sent: chat.sent, answered: chat.answered, none: 0, errors: chat.errors, last: chat.last_error }],
     ["Embeddings", "files texts by meaning", emb && { active: emb.active, model: emb.model, sent: emb.sent, answered: emb.embedded, none: emb.dropped, errors: emb.errors, errorAt: emb.last_error_at, last: emb.last_error }],
@@ -2904,16 +2904,17 @@ const JOURNAL_KINDS = { island: "Islands and lands", region: "Regions", place: "
 const JOURNAL_VIEWS = { deadly: "bad", evil: "bad", shady: "warn", risky: "warn", tough: "warn", safe: "good", kind: "good", helpful: "good", easy: "good", fond: "good", trust: "good", admire: "good", amused: "good", wary: "warn", dislike: "bad" };
 // ----- Pictures from her imagination (pictures.py) -----
 const IMAGINED = "Drawn by an image model from her own words: how she imagines it, not how it looks in the game";
-function picture(key, kind, alt) {
+function picture(key, kind, alt, instead) {
   const file = ((mind.journals || {}).pictures || {})[key];
   if (!file) return null;
   const img = node("img", kind);
   img.src = `/api/pictures/${encodeURIComponent(file)}`; img.alt = alt; img.title = IMAGINED;
   img.loading = "lazy"; img.decoding = "async";
+  img.onerror = () => { if (instead) img.replaceWith(instead); else (img.closest("figure") || img).remove(); };
   return img;
 }
 function captioned(key, alt) {
-  const img = picture(key, "m-picture", alt);
+  const img = picture(key, `m-picture${key.startsWith("person:") ? " portrait" : ""}`, alt);
   if (!img) return [];
   const figure = node("figure", "m-figure");
   figure.append(img, node("figcaption", "muted", "As she imagines it"));
@@ -3061,7 +3062,8 @@ function renderPeople() {
   const sig = JSON.stringify([met.map(p => [p.key, p.updated_at, p.parent, (mind.journals.pictures || {})[p.key]]), people]);
   if (sig === mind.peopleSig) return;
   mind.peopleSig = sig;
-  $("#m-people-count").textContent = met.length ? `${met.length} people` : "";
+  const painted = met.some(p => (mind.journals.pictures || {})[p.key]);
+  $("#m-people-count").textContent = met.length ? `${met.length} people${painted ? " · portraits as she imagines them" : ""}` : "";
   $("#m-people-views").replaceChildren(...Object.entries(counts).sort((a, b) => b[1] - a[1]).map(([view, n]) => {
     const b = node("button", "chip", `${view} ${n}`);
     b.type = "button"; b.dataset.feeling = view;
@@ -3081,7 +3083,8 @@ function renderPeople() {
     words.append(node("span", p.opinion ? "m-opinion" : "", p.opinion || p.summary));
     if ((p.was || []).length) words.append(node("small", "muted", `She used to feel ${p.was[0].view} about them.`));
     // The name stands beside it, so a screen reader needs no more.
-    card.append(picture(p.key, "m-face", "") || node("span", "m-face", p.name.slice(0, 1)), words);
+    const letter = node("span", "m-face", p.name.slice(0, 1));
+    card.append(picture(p.key, "m-face", "", letter) || letter, words);
     return card;
   });
   if (wanted.length > cards.length) {

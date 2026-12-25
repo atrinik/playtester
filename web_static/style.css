@@ -542,7 +542,8 @@ body.view-mind .layout, body:not(.view-mind) .mind { display: none; }
 img.m-face { object-fit: cover; }
 .m-figure { margin: 0; display: grid; gap: .2rem; }
 .m-figure figcaption { font-size: 12px; }
-.m-picture { display: block; width: 100%; max-width: 640px; max-height: 340px; object-fit: cover; border-radius: 8px; background: var(--panel2); }
+.m-picture { display: block; width: 100%; max-width: 640px; aspect-ratio: 7 / 4; object-fit: cover; border-radius: 8px; background: var(--panel2); }
+.m-picture.portrait { max-width: 320px; aspect-ratio: 1; }
 .m-person-words { display: grid; gap: .15rem; min-width: 0; overflow-wrap: anywhere; }
 .m-person-head { display: flex; flex-wrap: wrap; gap: .2rem .5rem; align-items: baseline; }
 .m-opinion { font-style: italic; line-height: 1.45; }

@@ -68042,7 +68042,6 @@ from .test_danger import (FightNoteTests, LearnedKindsTests,  # noqa: E402,F401
 from .test_mind_graph import (MindGraphTests, MindLibraryTests,  # noqa: E402,F401
                               ReadingsTests)
 # Her knowledge of the world and the slow gear examine (test_knowledge.py).
-from .test_pictures import *  # noqa: F401,F403
 from .test_diary import DiaryNotesTests, DiaryWriterTests  # noqa: E402,F401
 from .test_journals import JournalPageTests, JournalWriterTests  # noqa: E402,F401
 from .test_pictures import PictureTests  # noqa: E402,F401

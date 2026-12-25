@@ -2060,8 +2060,10 @@ class WebControlServer:
                         entries = memory.diary(character, limit=_limit(params, "diary", 60),
                                                timeout=KNOWLEDGE_READ_TIMEOUT)
                         total = memory.diary_count(character, timeout=KNOWLEDGE_READ_TIMEOUT)
+                        files = pictures.kept(memory.path.parent / "pictures")
                         drawn = {key: one["file"] for key, one in memory.pictures(
-                            character, timeout=KNOWLEDGE_READ_TIMEOUT).items() if one["drawn_at"]}
+                            character, timeout=KNOWLEDGE_READ_TIMEOUT).items()
+                            if one["drawn_at"] and one["file"] in files}
                 except sqlite3.OperationalError:
                     busy = True
                 answer = (journals.select(pages, params["name"][0], _limit(params, "limit", 5))

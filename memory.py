@@ -46,8 +46,6 @@ ACTIVITY_READ_LIMIT = 50_000
 REVIEW_ROWS = 120
 # Her diary (diary.py): over a year of about five entries a day.
 DIARY_ROWS = 2000
-# Pictures of diary entries kept (pictures.py), each a file of about 1 MB.
-DIARY_PICTURES = 400
 
 # Observations (docs/LEARNING_AND_FEEDBACK.md 4.2): at most this many rows a
 # character, the least recently seen unreferenced ones evicted first,
@@ -1675,25 +1673,20 @@ class BotMemory:
                 (self.server, self.account, character.casefold(), key))
 
     def picture_drawn(self, character: str, key: str, at: float, model: str, *,
-                      timeout: float = 10.0) -> list[str]:
-        """Note that a picture's file is there. Returns the files no longer
-        kept: of diary entries, the newest DIARY_PICTURES stay."""
-        owner = self.server, self.account, character.casefold()
+                      timeout: float = 10.0) -> None:
         with self._connect(timeout) as db:
             db.execute(
                 """UPDATE pictures SET drawn_at = ?, model = ?
                    WHERE server = ? AND account = ? AND character = ? AND key = ?""",
-                (at, model, *owner, key))
-            old = db.execute(
-                """SELECT key, file FROM pictures
-                   WHERE server = ? AND account = ? AND character = ? AND kind = 'diary'
-                     AND drawn_at IS NOT NULL
-                   ORDER BY at DESC LIMIT -1 OFFSET ?""", (*owner, DIARY_PICTURES)).fetchall()
+                (at, model, self.server, self.account, character.casefold(), key))
+
+    def drop_pictures(self, character: str, keys: Iterable[str], *,
+                      timeout: float = 10.0) -> None:
+        with self._connect(timeout) as db:
             db.executemany(
                 """DELETE FROM pictures
                    WHERE server = ? AND account = ? AND character = ? AND key = ?""",
-                [(*owner, gone) for gone, _ in old])
-        return [file for _, file in old]
+                [(self.server, self.account, character.casefold(), key) for key in keys])
 
     LEAD_COLUMNS = ("id", "kind", "subject", "detail", "map", "knowledge_id", "model",
                     "created_at", "updated_at", "status", "note")

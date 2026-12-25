@@ -2273,17 +2273,20 @@ now have for anything at all in her mind?"
 person and a view of each region and island she has an opinion of, and a moment
 of each day entry in her diary of the last 24 hours. Each once. The large
 model first says in one or two sentences what she pictures, from her own page;
-names are taken out of it, since an image model writes them into the picture.
+the names of her pages are taken out of it, since an image model writes them into the picture.
 Then an image model draws those words in one fixed style. The files (PNG, 0600)
-lie in `pictures/` beside the memory; of diary pictures the newest 400 stay.
+lie in `pictures/` beside the memory; of diary pictures the newest 400 stay,
+and a page's picture goes with its page.
 
-**It is her imagination.** The dashboard says so under each picture. Nothing
+**It is her imagination.** The dashboard says so beside the pictures. Nothing
 that decides what she does, and no feedback, reads the words or the files.
 
 **It asks little.** The descriptions share the chat's one place on the large
 model and give way to the chat. Up to 12 are gathered, then drawn one after
-another; the next batch comes 2 hours later. An endpoint that is busy ends the
-batch, which goes on 10 minutes later. A picture refused three times is left.
+another; the next batch comes 2 hours later. An endpoint that is busy
+(503, 429) ends the batch, which goes on 10 minutes later. Any other failure
+shows in the model calls, waits an hour, and puts that subject behind the
+others. A picture refused three times is left.
 
 | Option | Environment | Default |
 |---|---|---|

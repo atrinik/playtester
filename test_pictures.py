@@ -8,8 +8,9 @@ import tempfile
 import unittest
 from unittest import mock
 from pathlib import Path
+from types import SimpleNamespace
 
-from . import diary, pictures
+from . import cli, diary, pictures
 from .local_model import ConfigError, LargeSlot
 from .memory import BotMemory
 
@@ -97,10 +98,10 @@ class PictureTests(unittest.TestCase):
         self.memory.save_journals("Sera", [page("person", "Odo"), page("person", "Ada")])
         self.status = 503
         self.run_for(2)
-        self.assertEqual(self.maker.step(), pictures.BUSY_SECONDS)
+        self.assertEqual(self.maker.step(), pictures.IDLE_SECONDS)
         self.now += pictures.BUSY_SECONDS - 1
         self.assertEqual(self.maker.step(), 1.0)   # not before then
-        self.assertEqual((len(self.asked), self.maker.yielded, self.maker.errors), (1, 1, 0))
+        self.assertEqual((len(self.asked), self.maker.busy, self.maker.errors), (1, 1, 0))
         self.status = 200
         self.now += 1
         self.run_for(1)
@@ -127,29 +128,99 @@ class PictureTests(unittest.TestCase):
         self.run_for(60)
         self.assertEqual((self.memory.pictures("Sera"), self.slot.running), ({}, False))
 
+    def test_other_failures_are_told_and_do_not_block_the_rest(self):
+        self.memory.save_journals("Sera", [page("person", "Odo"), page("person", "Ada")])
+        self.run_for(1)
+        draw, ada = self.maker.transport, []
+
+        def picky(url, headers, body, timeout):
+            ada.append(json.loads(body)["prompt"])
+            return (500, b"") if len(ada) == 1 else draw(url, headers, body, timeout)
+        self.maker.transport = picky
+        start = self.now
+        while len(self.drawn()) < 2:
+            self.run_for(1)
+            self.assertLess(self.now, start + 5 * pictures.BATCH_SECONDS)
+        self.assertEqual((self.maker.errors, self.maker.busy, self.maker.last_error), (1, 0, "HTTP 500"))
+        first = [key for key, p in sorted(self.memory.pictures("Sera").items(),
+                                          key=lambda p: p[1]["drawn_at"])]
+        self.assertEqual(first, ["person:ada", "person:odo"])   # the one that failed came last
+
+    def test_a_wrong_key_or_a_full_disk_waits_an_hour(self):
+        self.memory.save_journals("Sera", [page("person", "Odo")])
+        for change in ({"status": 401}, {"status": 200}):
+            self.status, self.asked = change["status"], []
+            self.maker.next_batch = 0.0
+            full = mock.patch.object(self.maker, "_keep", side_effect=OSError("disk full"))
+            with full, self.subTest(change):
+                began, errors = self.now, self.maker.errors
+                while self.now < began + 3 * pictures.RETRY_SECONDS:
+                    self.run_for(1)
+                self.assertLessEqual(len(self.asked), 4)
+                self.assertEqual(self.maker.errors - errors, len(self.asked))
+        self.assertEqual(self.maker.last_error, "disk full")
+        self.maker.next_batch = 0.0
+        self.run_for(1)
+        self.assertEqual(self.drawn(), ["person:odo"])
+
+    def test_a_lost_file_is_drawn_again(self):
+        self.memory.save_journals("Sera", [page("person", "Odo")])
+        self.run_for(3)
+        name, = pictures.kept(self.maker.folder)
+        (self.maker.folder / name).unlink()
+        self.now += pictures.BATCH_SECONDS
+        self.run_for(2)
+        self.assertEqual((pictures.kept(self.maker.folder), len(self.asked)), ({name}, 2))
+
+    def test_words_are_drawn_though_no_more_come(self):
+        self.memory.save_journals("Sera", [page("person", "Odo"), page("person", "Ada")])
+        self.run_for(1)
+
+        def down(url, headers, body, timeout):
+            raise OSError("down")
+        self.maker.words_transport = down
+        end = self.now + 1.2 * pictures.BATCH_SECONDS
+        while self.now < end:
+            self.run_for(1)
+        self.assertEqual(len(self.drawn()), 1)
+
     def test_the_words_hold_no_name(self):
-        one = {"name": "Odo Reed the Elder", "key": "k", "kind": "person", "text": ""}
+        taken = pictures.names([page("person", "Odo Reed the Elder"), page("place", "Black Bog"),
+                                page("region", "The Fen"), page("creature", "Bog Toad")])
 
         def words(text):
-            return pictures.validate(json.dumps({"picture": text}), one)
+            return pictures.validate(json.dumps({"picture": text}), taken)
         self.assertEqual(words("Odo Reed’s face is lined, and Odo, in a straw hat, holds a reed pipe."),
                          "face is lined, and, in a straw hat, holds a reed pipe.")
+        self.assertEqual(words("The mist hangs over Black Bog, where a Bog Toad sits on old wood."),
+                         "The mist hangs over, where a Bog Toad sits on old wood.")
         for bad in ("Hm.", 3, None):
             self.assertEqual(words(bad), "")
-        self.assertEqual(pictures.validate("no json", one), "")
+        self.assertEqual(pictures.validate("no json", taken), "")
         self.assertLessEqual(len(words("moss " * 400)), pictures.WORDS_CHARACTERS)
 
-    def test_only_the_newest_diary_pictures_are_kept(self):
-        for n in range(4):
-            self.memory.save_picture("Sera", {"key": f"diary:{n}", "kind": "diary", "at": n,
-                                              "words": "w", "file": f"{n}.png"})
-        self.memory.save_picture("Sera", {"key": "person:odo", "kind": "person", "at": 0,
-                                          "words": "w", "file": "odo.png"})
-        with mock.patch("atrinik_bot.memory.DIARY_PICTURES", 2):
-            gone = [self.memory.picture_drawn("Sera", key, 9.0, "m")
-                    for key in ("person:odo", "diary:0", "diary:1", "diary:2", "diary:3")]
-        self.assertEqual(gone, [[], [], [], ["0.png"], ["1.png"]])
-        self.assertEqual(self.drawn(), ["person:odo", "diary:2", "diary:3"])
+    def test_pictures_of_gone_pages_and_old_entries_are_deleted(self):
+        self.memory.save_journals("Sera", [page("person", "Odo", opinion="")])
+        folder = self.maker.folder
+        folder.mkdir()
+        for key, kind, at, drawn in (
+                ("person:odo", "person", 0, True), ("person:ada", "person", 0, True),
+                ("diary:1", "diary", 1, True), ("diary:2", "diary", 2, True),
+                ("diary:3", "diary", 3, True), ("diary:4", "diary", 4, False),
+                ("diary:5", "diary", self.now, False)):
+            name = pictures.file_name("Sera", key)
+            self.memory.save_picture("Sera", {"key": key, "kind": kind, "at": at, "words": "w",
+                                              "file": name})
+            if drawn:
+                (folder / name).write_bytes(PNG)
+                self.memory.picture_drawn("Sera", key, 9.0, "m")
+        self.maker.next_batch = self.now + 1
+        with mock.patch.object(pictures, "DIARY_PICTURES", 2):
+            self.maker.step()
+        self.assertEqual(sorted(self.memory.pictures("Sera")),
+                         ["diary:2", "diary:3", "diary:5", "person:odo"])
+        self.assertEqual(pictures.kept(folder), {pictures.file_name("Sera", key) for key in (
+            "diary:2", "diary:3", "person:odo")})
 
     def test_only_a_pictures_name_reads_a_file(self):
         folder = self.maker.folder
@@ -158,6 +229,24 @@ class PictureTests(unittest.TestCase):
         for name in ("../secret.png", "%2e%2e/secret.png", "", "a" * 32, "a" * 32 + ".png\n",
                      "A" * 32 + ".png", "a" * 32 + ".png"):
             self.assertIsNone(pictures.read(folder, name), name)
+
+    def test_it_starts_only_with_her_journal_and_a_usable_key(self):
+        client = SimpleNamespace(journals=SimpleNamespace(active=False), pictures=None,
+                                 _memory_store=lambda: self.memory, _memory_character="")
+        key = self.maker.folder.parent / "key"
+        args = SimpleNamespace(pictures_url=URL, pictures_model="", pictures_key_file=key,
+                               chat_url=URL, chat_model="", chat_key_file=None)
+        cli.start_pictures(client, args)
+        self.assertIsNone(client.pictures)
+        client.journals.active = True
+        with self.assertLogs(level="ERROR"):
+            cli.start_pictures(client, args)   # no such file: the game goes on
+        self.assertIsNone(client.pictures)
+        key.write_text("k" * 40)
+        key.chmod(0o600)
+        cli.start_pictures(client, args)
+        self.addCleanup(client.pictures.stop)
+        self.assertEqual(client.pictures.status()["model"], pictures.DEFAULT_MODEL)
 
     def test_off_without_a_painter_or_words(self):
         def build(url, words):
