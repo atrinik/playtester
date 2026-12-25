@@ -2227,7 +2227,8 @@ whose words fill a page, each creature on maps she fought on, each place with
 enough texts or fights, each region, each island and the world. A few dialogue
 windows have a title of their own instead of a speaker's name; the content
 says which (`AuthoredContent.window_titles`), and their text goes to the page
-of the place, as a scene (`knowledge.told`). A town whose
+of the place, as a scene; her diary and thoughts tell it as something that
+happened (`knowledge.told`). A town whose
 region has its name is one page. Each belongs to the one around it, and a
 page is written from her own notes on it plus the summaries of the pages
 under it: the pages grow from the bottom up and each request stays small.

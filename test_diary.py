@@ -284,7 +284,10 @@ class DiaryWriterTests(unittest.TestCase):
         # A window under a title of its own was no one's words.
         found = diary.records(self.memory, "Sera", diary.DAY, self.now + 1, place=place,
                               content=AuthoredContent(window_titles={"odo"}))
-        self.assertIn("- a scene at Fenton (Odo): Buy my reeds", diary.day_notes(found))
+        did, _, heard = diary.day_notes(found).partition("Whom you spoke to")
+        self.assertIn("- Odo at Fenton: Buy my reeds", did)
+        self.assertEqual(heard, "")
+        self.assertNotIn("What you read", did)
         self.assertEqual(place("/nowhere"), "")
 
     def test_the_slot_is_given_back_whatever_goes_wrong(self):

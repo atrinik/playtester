@@ -89,7 +89,7 @@ STYLE = ("Medieval fantasy world, ink and watercolour, soft natural light, muted
          "paint reaching every edge, no lettering and no signature. ")
 # People wear what the world has: left open, the image model draws jackets.
 CLOTHES = "medieval clothes: tunics, robes, cloaks, leather or mail."
-# "Everyone" in a portrait puts a crowd behind the person.
+# Under "everyone wears" most portraits had guards behind the person.
 ALONE = " One person alone in the picture, in " + CLOTHES
 # After her character in the game, so that she is the same one in each.
 HERSELF = (" The young woman is a slim half-elf with pointed ears, short fair hair and a green "

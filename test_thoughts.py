@@ -17,6 +17,7 @@ from unittest import mock
 from . import cli, knowledge, thoughts
 from .local_model import BackgroundGate
 from .memory import BotMemory
+from .observations import AuthoredContent
 
 URL = "http://small.invalid"
 PLACES = {"/moss/bog": "Black Bog, The Fen", "/moss/inn": "Reed Inn, Fenton"}
@@ -134,6 +135,21 @@ class ThoughtTests(unittest.TestCase):
             "Your errand in town went wrong: uncurse: he kept my silver.",
             "You read a book at Reed Inn, Fenton: All about toads, their nightly songs and the old ways "
             "of the bog."])
+
+    def test_a_window_with_its_own_title_is_nobody_she_spoke_to(self):
+        self.heard("Mending the Raft", "You hand over the saw and mend the "
+                                       "raft together until the evening.")
+        client = SimpleNamespace(
+            _memory_store=lambda: self.memory, _memory_character="Sera",
+            interpreter=SimpleNamespace(active=True),
+            authored_content=AuthoredContent(window_titles={"mending the raft"}))
+        with mock.patch.object(thoughts.Thinker, "start"):
+            cli.start_thoughts(client, SimpleNamespace(interpreter_url=URL), None)
+        self.thinker.content = client.thoughts.content
+        self.run_for(60)
+        self.assertEqual(self.kept(), [
+            "This happened at Reed Inn, Fenton: You hand over the saw and mend the raft together "
+            "until the evening."])
 
     def test_what_the_note_does_not_say_is_dropped(self):
         note = 'Your trip "Exploring Bare Hill" worked out.'

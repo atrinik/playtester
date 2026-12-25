@@ -250,6 +250,9 @@ def day_notes(r: Records) -> str:
         said = _cut(row.get("text"), 260)
         if row.get("kind") == "npc" and name[:1].isupper():
             people[name].append(said)
+        elif said and row.get("kind") == "scene":   # knowledge.told
+            where = r.place(str(row.get("map") or ""))
+            lines.append(f"- {name}{f' at {where}' if where else ''}: {said}")
         elif said:
             where = r.place(str(row.get("map") or ""))
             read.append(f"- a {row.get('kind') or 'text'}{f' at {where}' if where else ''}"
