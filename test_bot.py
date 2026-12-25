@@ -34492,13 +34492,13 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
                 self.assertFalse({self.HOME[0], self.TREES} & way[1])
 
     def test_an_errand_to_an_npc_ends_beside_it(self):
-        # Behind a counter: no walk reaches her own square.
+        # No walk reaches its own square, only those near it.
         graph = built_graph()
         client, _ = self.client(recall=False)
-        shop = "/shattered_islands/world_7_45"
-        way = AutoplayTask(graph, target_level=115)._errand_way(client, (shop,), (5, 15))
+        glade = "/shattered_islands/world_7_61"
+        way = AutoplayTask(graph, target_level=115)._errand_way(client, (glade,), (8, 8))
         self.assertIsNotNone(way)
-        self.assertEqual(way[0], shop)
+        self.assertEqual(way[0], glade)
 
     def test_an_errands_way_keeps_between_two_long_pulls(self):
         import concurrent.futures
