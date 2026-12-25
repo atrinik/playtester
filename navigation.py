@@ -7394,12 +7394,12 @@ class NavigateThenTask(BotTask):
         self._pack_way_closed = 0.0, 0.0
         # The creatures she avoids: map, square, halo radius and when last
         # avoided; of them, the squares avoided now for those out of view;
-        # since when these have closed her way; and until when the ones let
-        # go of stay so (_recall_halos).
+        # since when these have closed her way; and those let go of, until
+        # when (_recall_halos, _let_go).
         self._halo_seen: dict[int, tuple[str, tuple[int, int], int, float]] = {}
         self._halo_recalled: set[tuple[int, int]] = set()
         self._recall_closed_since = 0.0
-        self._halo_yield_until = 0.0
+        self._halo_let_go: tuple[frozenset[int], float] = frozenset(), 0.0
         # The squares she has been on, her steps and XP since when
         # (_back_and_forth), her last square and tick.
         self._pace: tuple[float, set, int, Any] | None = None
@@ -7535,7 +7535,8 @@ class NavigateThenTask(BotTask):
         self._pack_avoided = None
         self._halo_seen.clear()
         self._halo_recalled = set()
-        self._recall_closed_since = self._halo_yield_until = 0.0
+        self._recall_closed_since = 0.0
+        self._halo_let_go = frozenset(), 0.0
         self._pace = None
         self._still_at = None
 
@@ -8299,9 +8300,10 @@ class NavigateThenTask(BotTask):
         here = m.world_x, m.world_y
         node = getattr(self.navigation.graph, "nodes", {}).get(m.path)
         in_view = {obj.target_id: (x, y) for x, y, obj in m.targets()}
-        fought = self._halo_yield | self._pack_way | {
+        fought = self._halo_yield | self._pack_way | self._let_go_now() | {
             self._way_blocker_id, self._way_ahead_id, self._passer_blocker_id}
         recalled = set()
+        pack = 0  # of those recalled, in view as near as a pack is judged
         for target, (path, square, radius, at) in list(self._halo_seen.items()):
             if now - at > self.HALO_MEMORY_SECONDS or target in fought:
                 del self._halo_seen[target]
@@ -8314,6 +8316,7 @@ class NavigateThenTask(BotTask):
                     continue  # judged by the rules for those near her
                 square = here[0] + seen[0] - cx, here[1] + seen[1] - cy
                 self._halo_seen[target] = path, square, radius, at
+                pack += max(abs(seen[0] - cx), abs(seen[1] - cy)) <= 6
             else:
                 tile = m.tiles.get((square[0] - here[0] + cx, square[1] - here[1] + cy))
                 if tile is not None and not tile.fogged:
@@ -8327,8 +8330,10 @@ class NavigateThenTask(BotTask):
                             *point, allow_locked=self.navigation._allow_locked(client)):
                         self._halo_recalled.add(point)
         self.navigation._threat_blocked.update(self._halo_recalled)
-        if not recalled or not self._halo_alone_closes_route(client, set()):
-            if self.navigation.route or not recalled:
+        # A pack in view is judged by its own rule (_pack_closes_way).
+        if (not recalled or pack >= 2 or
+                not self._halo_alone_closes_route(client, set())):
+            if self.navigation.route or not recalled or pack >= 2:
                 self._recall_closed_since = 0.0
         elif not self._recall_closed_since:
             self._recall_closed_since = now
@@ -8336,17 +8341,23 @@ class NavigateThenTask(BotTask):
             self.navigation._threat_blocked.clear()
             self._let_go(client, recalled)
 
+    def _let_go_now(self) -> frozenset[int]:
+        """The creatures let go of within HALO_LET_GO_SECONDS."""
+        targets, until = self._halo_let_go
+        return targets if time.monotonic() < until else frozenset()
+
     def _let_go(self, client: AtrinikClient, targets: set[int]) -> None:
-        """Avoid these, and all she remembers here, no more for a while: together
-        they close her way."""
+        """Avoid these no more: they close her way. With any out of view
+        among what closes it, all she remembers here is let go of for a
+        while: a lone one gets no halo, a pack fit to fight is fought."""
         here = client.state.map.path
-        remembered = {target for target, seen in self._halo_seen.items() if seen[0] == here}
         if self._halo_recalled:
-            self._halo_yield_until = time.monotonic() + self.HALO_LET_GO_SECONDS
-            targets = targets | remembered
-        for target in remembered:
-            del self._halo_seen[target]
-        self._halo_yield |= targets
+            targets = targets | {target for target, seen in self._halo_seen.items()
+                                 if seen[0] == here}
+            self._halo_let_go = (frozenset(targets),
+                                 time.monotonic() + self.HALO_LET_GO_SECONDS)
+        for target in targets:
+            self._halo_seen.pop(target, None)
         self._halo_recalled = set()
         self._recall_closed_since = 0.0
         recorder = getattr(client, "record_action", None)
@@ -8946,8 +8957,7 @@ class NavigateThenTask(BotTask):
                 since = now
         self._pack_way_closed = since, now
         # One of a pack she let go of closed her way with others out of view.
-        let_go = now < self._halo_yield_until and any(
-            threat[3].target_id in self._halo_yield for threat in pack)
+        let_go = any(threat[3].target_id in self._let_go_now() for threat in pack)
         if (not let_go and (not since or now - since < self.PACK_WAY_SECONDS) or
                 ratio <= self.safety.heal_below or
                 not self._pack_fit_to_fight(client, threats, pack)):
@@ -10358,8 +10368,10 @@ class NavigateThenTask(BotTask):
             # Passers-by get no halo: her plan goes round them only as the
             # occupants they are, so one that closes her way shows
             # (_blocking_passer).
+            passed = self._halo_yield | (
+                self._let_go_now() if len(pull_pack) < 2 else frozenset())
             soft = [threat for threat in fight_nearby
-                    if threat[3].target_id not in self._halo_yield]
+                    if threat[3].target_id not in passed]
             self._halo_threats(client, soft, radius=1)
             now = time.monotonic()
             soft_ids = frozenset(threat[3].target_id for threat in soft)
@@ -10376,6 +10388,7 @@ class NavigateThenTask(BotTask):
                 self._halo_closed_since = 0.0
                 self.navigation._threat_blocked.clear()
                 self.navigation._threat_blocked.update(hard)
+                self._halo_yield |= soft_ids
                 self._let_go(client, set(soft_ids))
                 soft = []
             if getattr(client.state, "combat", False) and not combat_released:
@@ -10396,8 +10409,7 @@ class NavigateThenTask(BotTask):
             self._defending = False
             return False
         self._hold_fire_signature = ()
-        if time.monotonic() >= self._halo_yield_until:
-            self._halo_yield.clear()
+        self._halo_yield.clear()
         self._halo_closed_since = 0.0
         if (spells_only and nearest is not None and nearest[0] <= 4 and
                 time.monotonic() - self._last_defense_action < 0.30):

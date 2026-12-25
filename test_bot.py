@@ -14569,6 +14569,8 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         # collision squares learned from actual movement stalls remain
         # independent in _runtime_blocked.
         client.state.map.tiles.clear()
+        client.state.map.tile(13, 8)
+        client.state.map.tile(12, 12)
         self.assertFalse(asyncio.run(task._defend_while_navigating(client)))
         self.assertEqual(task.navigation._threat_blocked, set())
 
