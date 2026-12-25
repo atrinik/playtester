@@ -1559,15 +1559,16 @@ savebed is the shorter, she recalls home first and walks from there.
   they start at her savebed, so there is nothing to compare.
 - **When.** She must have a ready rod (`home_recall_rod`) and stand on the
   map the trip was armed on, off her savebed's map and off the trip's
-  destination map. An essential or critical trip (food, the cure) walks
-  at once, without waiting for a comparison. Only when it finds no route
-  from where she stands is it compared, once, before it fails: live, on
-  2026-12-25, every way out of the sewers crossed maps such a trip
-  avoids, and she stayed ill for over two hours. Wands and the spell are
+  destination map. An essential one of them (food, the cure, depletion,
+  its funding) walks at once, without waiting for a comparison. Only when
+  it finds no route from where it then stands is it compared, once, before
+  it fails: live, on 2026-12-25, every way out of the sewers crossed maps
+  such a trip avoids, and she stayed ill for over two hours. Wands and the spell are
   never used.
 - **Errands too.** The walk after something she read (`lead-errand`) goes
   home first by the same rule; before, 47 of 55 in a day and a half were
-  put off, most of them begun in the sewers or another tunnel.
+  put off, most of them begun in the sewers or another tunnel. Its check
+  for recent deaths and lost fights covers the way from her savebed too.
 - **The comparison.** The trip is planned and priced twice on the planner
   worker (`_recall_first_costs`): from where she stands, and from her
   savebed as if she stood there with nothing in view. Each plan uses its

@@ -27,7 +27,7 @@ from .navigation import (ERRAND_HOME_ARRIVED, RECALL_REQUIRED_LEVEL,
                          WorldGraph, analyzer_farm_selection,
                          farm_home_first, farm_home_walk, map_hops,
                          farming_unsafe_reason, food_reserve, hungry, note_key_hunt,
-                         recall_first_walk,
+                         recall_first_start, recall_first_walk,
                          PLANNING, TempleFoodPlanner)
 from .alerts import HUNGRY_FOOD
 from .hunger import food_obsolete
@@ -546,11 +546,12 @@ class AutoplayTask(BotTask):
             # A trip's own: nothing of an older recall may fire on this one.
             self._recaller = RecoveryTask(self.graph)
             self._recaller_child, self._recaller_since = self.child, time.time()
-            # A walk home that recalls, or a key hunt's fighter, keeps one
-            # set of books with it.
+            # A walk that recalls home, for good or first, or a key hunt's
+            # fighter, keeps one set of books with it.
             fighter = getattr(self.child, "task", None)
             guard = self._recaller.guard = (
                 getattr(self.child, "recall_home", None) or
+                getattr(self.child, "recall_first", None) or
                 (fighter if isinstance(fighter, FarmTask) else self._recaller.guard))
         if self.child is None and not guard.emergency_recall_under_way():
             return False
@@ -676,15 +677,17 @@ class AutoplayTask(BotTask):
             return False
         return True
 
-    def _owner_hint_maps(self, client: AtrinikClient, path: str) -> set[str]:
-        """The hint's map and the maps on her fewest-transition way there."""
+    def _owner_hint_maps(self, client: AtrinikClient, path: str,
+                         start: str = "") -> set[str]:
+        """The hint's map and the maps on her fewest-transition way there,
+        from ``start`` or else from where she stands."""
         maps = {path}
         try:
             access = unlocks.unlock_state(client, self.graph).access
         except Exception:
             access = None
         try:
-            route = self.graph.route(client.state.map.path, path, access=access)
+            route = self.graph.route(start or client.state.map.path, path, access=access)
         except (ValueError, KeyError):
             route = []
         for edge in route:
@@ -746,12 +749,17 @@ class AutoplayTask(BotTask):
         """The owner hints' map checks (_owner_hint_usable) for a lead's
         errand: an authored map, not owner-blocked, its residents not all
         out of her league, no recent death or pack failure there or on her
-        way."""
+        way, nor on her way from her savebed when a rod may take her there
+        first (_start_curious)."""
         if path not in self.graph.nodes or map_subject(path) in active_subjects(client):
             return False
         if residents_out_of_league(self.graph, (path,), out_of_league_marks(client)):
             return False
-        return not self._trip_dangers(client, self._owner_hint_maps(client, path))
+        maps = self._owner_hint_maps(client, path)
+        home = recall_first_start(client, self.graph)
+        if home:
+            maps |= self._owner_hint_maps(client, path, home)
+        return not self._trip_dangers(client, maps)
 
     async def _start_curious(self, client: AtrinikClient) -> bool:
         """An errand from a lead, else a short curious outing

@@ -34536,6 +34536,39 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
         asked.assert_not_called()
         self.assertEqual(trip.status, TaskStatus.FAILED)
 
+    def test_a_strict_trip_the_planner_refuses_recalls_home(self):
+        # The planner's own refusal: every way off the farm is a hazard.
+        client, _ = self.client(depletion=92)
+        rod, applied, fired = self.rod_trip(client)
+        circuit, _ = self.town_trip(client)
+        circuit._banking = None
+        client.state.route_hazards = {
+            edge.destination: time.time() + 3600
+            for edge in circuit.graph.nodes[self.TREES].edges
+            if edge.destination != self.TREES}
+        trip = circuit._restoration = circuit._new_depletion_service(client)
+        with patch("atrinik_bot.navigation._recall_first_costs",
+                   return_value=(math.inf, 40.0)):
+            for _ in range(4):
+                if not applied:
+                    asyncio.run(circuit._tick_running_service(client))
+        self.assertIs(circuit._restoration, trip)
+        self.assertEqual(applied, [76])
+        self.assertEqual(self.moves, [])
+
+    def test_an_urgent_trip_keeps_no_verdict_against_a_recall(self):
+        no_route = f"no component route from {self.TREES} (1, 1) to /shop []"
+        client, _ = self.client()
+        self.rod_trip(client)
+        for _ in range(2):
+            circuit, trip = self.cut_off_cure(client, [no_route, no_route])
+            with patch("atrinik_bot.navigation._recall_first_costs",
+                       return_value=(math.inf, math.inf)) as asked:
+                for _ in range(2):
+                    asyncio.run(circuit._tick_running_service(client))
+            self.assertEqual(asked.call_count, 1)
+            self.assertEqual(client.recall_first_verdicts, {})
+
     def test_a_cure_trip_may_recall_from_its_first_tick(self):
         client, _ = self.client()
         circuit, _ = self.town_trip(client)

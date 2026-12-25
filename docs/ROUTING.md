@@ -1101,8 +1101,8 @@ savebed (`_recall_first_costs`, priced by `_walk_cost`; an apartment bed
 from her recorded return). It recalls first when the walk from home plus
 the recall's 15 s is shorter, or when only home has a route. A strict trip
 refused from a farm (1.13) may so start from town without walking home.
-An essential or critical trip walks without a comparison; only when it has
-no route from where she stands is it compared, once, before it fails
+An essential one of these trips walks without a comparison; only when it
+has no route from where she stands is it compared, once, before it fails
 (`NavigateThenTask._cut_off`). The walk after a lead (`lead-errand`) goes
 home first by the same rule. The verdict is kept for
 30 min. The comparison costs two more whole-world searches per trip, and

@@ -1298,6 +1298,36 @@ class CuriosityTests(unittest.TestCase):
         _, phase, walk = task._set_child.call_args.args
         self.assertEqual(phase, "lead-errand")
         self.assertIsInstance(walk.recall_first, FarmTask)
+        # An emergency recall on the way keeps one set of books with it, so
+        # it never fires a second one over the first.
+        client.decision_history = ()
+        client.state.map.path = "/sewers"
+        task.child = walk
+        with mock.patch("atrinik_bot.autoplay._contact_this_life", return_value=False):
+            self.assertFalse(asyncio.run(task._trip_recall(client)))
+        self.assertIs(task._recaller.guard, walk.recall_first)
+
+    def test_an_errand_checks_the_way_from_her_savebed_too(self):
+        from . import autoplay
+        ways = {"/sewers": ["/sewers", "/tunnel", "/town"],
+                "/bed": ["/bed", "/crypt", "/town"]}
+
+        def route(source, path, access=None):
+            way = ways[source]
+            return [SimpleNamespace(source=a, destination=b)
+                    for a, b in zip(way, way[1:])]
+
+        graph = SimpleNamespace(nodes={"/town": SimpleNamespace(path="/town")}, route=route)
+        client = SimpleNamespace(state=SimpleNamespace(
+            map=SimpleNamespace(path="/sewers")))
+        task = autoplay.AutoplayTask(graph, target_level=115)
+        task._trip_dangers = lambda client, maps: maps & {"/crypt"}
+        with mock.patch.object(autoplay, "active_subjects", return_value=()), \
+                mock.patch.object(autoplay, "out_of_league_marks", return_value=()), \
+                mock.patch.object(autoplay, "residents_out_of_league", return_value=False):
+            for home, usable in (("", True), ("/bed", False)):
+                with mock.patch.object(autoplay, "recall_first_start", return_value=home):
+                    self.assertEqual(task._errand_path_usable(client, "/town"), usable)
 
     def test_a_walk_after_a_lead_ends_after_ten_minutes(self):
         # Live, on 2026-12-25: one lasted 102 minutes, until a restart.

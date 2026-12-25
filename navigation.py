@@ -10780,9 +10780,11 @@ class NavigateThenTask(BotTask):
         out of the sewers she farmed crossed maps such a trip avoids: her
         cure trips failed at once for over two hours, with a ready rod of
         word of recall in her pack."""
+        error = self.navigation.error
         if (self.recall_first is None or self._recall_first_cut_off or
-                not self.navigation._urgent() or
-                not self.navigation.error.startswith("no component route")):
+                not self.navigation._urgent() or not (
+                    error.startswith("no component route") or
+                    strict_route_refused(error))):
             return False
         self._recall_first_cut_off = True
         FarmCircuitTask._start_again(self.navigation)
@@ -10838,7 +10840,7 @@ class NavigateThenTask(BotTask):
         navigation = self.navigation
         key = (navigation._plan_key(client), navigation.destination,
                navigation.destination_xy, origin, navigation.strict_safety,
-               navigation.allow_ranged_hazard_fallback,
+               navigation.allow_ranged_hazard_fallback, navigation.essential,
                pack_fragile(client.state))
         verdicts = recall_first_verdicts(client)
         now = time.time()
@@ -10853,7 +10855,9 @@ class NavigateThenTask(BotTask):
             _recall_first_costs, navigation._planning_copy(),
             navigation._planning_copy(), home=origin)
         result = self._recall_first_plans.get(
-            "recall-first", navigation._graph, client, build, key=key)
+            "recall-first", navigation._graph, client, build, key=key,
+            priority=(planner.PRIORITY_FOOD if navigation._urgent()
+                      else planner.PRIORITY_OTHER))
         if result is PLANNING:
             return PLANNING
         if result is None:
@@ -10866,7 +10870,10 @@ class NavigateThenTask(BotTask):
                    home_steps + recall_steps < here_steps)
         if len(verdicts) > 256:
             verdicts.clear()
-        verdicts[key] = (verdict, now)
+        if verdict or not self._recall_first_cut_off:
+            # An urgent trip with no route from her savebed either asks
+            # again on its next try: a passing exclusion may have closed it.
+            verdicts[key] = (verdict, now)
         if verdict:
             recorder = getattr(client, "record_action", None)
             if recorder is not None:
@@ -13363,6 +13370,15 @@ def _recall_first_origin(client: AtrinikClient,
     if not back:
         return None
     return back[0], (int(back[1][0]), int(back[1][1]))
+
+
+def recall_first_start(client: AtrinikClient, graph: "WorldGraph") -> str:
+    """The map a walk starts from if it goes home first by rod
+    (recall_first_walk), or "" when it cannot."""
+    origin = _recall_first_origin(client, _savebed_of(client, graph))
+    if origin is None or FarmTask.home_recall_rod(client) is None:
+        return ""
+    return origin[0]
 
 
 def _recall_first_costs(here: "NavigateTask", there: "NavigateTask",
