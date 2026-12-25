@@ -88,11 +88,13 @@ KINDS = {
 STYLE = ("Medieval fantasy world, ink and watercolour, soft natural light, muted colours, the "
          "paint reaching every edge, no lettering and no signature. ")
 # People wear what the world has: left open, the image model draws jackets.
-CLOTHES = " Everyone wears medieval clothes: tunics, robes, cloaks, leather or mail."
+CLOTHES = "medieval clothes: tunics, robes, cloaks, leather or mail."
+# "Everyone" in a portrait puts a crowd behind the person.
+ALONE = " One person alone in the picture, in " + CLOTHES
 # After her character in the game, so that she is the same one in each.
 HERSELF = (" The young woman is a slim half-elf with pointed ears, short fair hair and a green "
            "tunic over green trousers, a curved sword at her belt.")
-ENDINGS = {"person": CLOTHES, ENTRY: HERSELF + CLOTHES}
+ENDINGS = {"person": ALONE, ENTRY: HERSELF + " Everyone wears " + CLOTHES}
 SYSTEM = (
     "You are Sera, an adventurer in the medieval fantasy world Atrinik, and you imagine what "
     "something in your journal looks like so that a painter can draw it. Answer with "

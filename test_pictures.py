@@ -241,8 +241,12 @@ class PictureTests(unittest.TestCase):
         prompts = {one["size"] + str("half-elf" in one["prompt"]): one["prompt"]
                    for one in self.asked}
         self.assertEqual(len(self.asked), 3)
-        self.assertIn(pictures.HERSELF + pictures.CLOTHES, prompts["896x512True"])
+        self.assertIn(pictures.HERSELF + " Everyone wears " + pictures.CLOTHES,
+                      prompts["896x512True"])
         self.assertIn(pictures.CLOTHES, prompts["512x512False"])
+        # A portrait is of one: "everyone" drew guards behind them.
+        self.assertIn("One person alone", prompts["512x512False"])
+        self.assertNotIn("veryone", prompts["512x512False"])
         self.assertNotIn(pictures.CLOTHES, prompts["896x512False"])   # a land has no people
 
     def test_a_memory_from_before_gets_the_column(self):

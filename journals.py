@@ -756,7 +756,8 @@ class JournalWriter:
         lessons = memory.load(character, "combat_lessons", {}, timeout=5.0)
         deaths = memory.load(character, "post_mortems", [], timeout=5.0)
         return Memories(
-            rows=knowledge.placed(rows, content), leads=knowledge.placed(leads, content),
+            rows=knowledge.told(knowledge.placed(rows, content), content),
+            leads=knowledge.placed(leads, content),
             fights=memory.fights_by_map(character, timeout=5.0),
             deaths=[d for d in deaths if isinstance(d, dict)] if isinstance(deaths, list) else [],
             level=self.level(),
@@ -918,7 +919,7 @@ class JournalWriter:
                 self._diary_at[kind] = now + wait
                 continue
             self._diary_at[kind] = now + diary.RETRY_SECONDS
-            found = diary.records(memory, character, kind, now,
+            found = diary.records(memory, character, kind, now, content=self.content(),
                                   place=lambda path: place_name(self.graph, path))
             text = diary.notes(kind, found) if found.played >= diary.LEAST_PLAY[kind] else ""
             if text:
