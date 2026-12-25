@@ -2132,8 +2132,15 @@ become one walk there, at most one an hour, under the owner hints' trip
 rules and only to a map whose difficulty is at most her level. A town or a
 region is many maps with one name: a proper name (written with a capital)
 names them together when the ways between them join them all, and she walks
-to the one she would enter it by (`WorldGraph.nearest_map`, by the gates she
-can open; when that one is above her level the lead waits); maps apart that share a name
+to the one she would enter it by: the first her walk reaches over ground she
+can stand on, by the gates she can open and the voyages offered to her
+(`navigation.way_into`, on the planner worker, so the look goes on a moment
+later; when that one is above her level the lead waits). The same answer
+gives the maps the walk would cross, from where she is and from her savebed
+when a ready rod may take her there first, and those are checked for recent
+deaths and lost fights. Counted in map changes alone, as before 2026-12-25,
+the way to an island town led to a map of nothing but water, 18 times in a
+day and a half. Maps apart that share a name
 ("Caverns") are different places, so the lead stays unresolved. "Greyton"
 also finds "The City of Greyton" (a leading "The", "City of", "Town of" or
 "Village of" may differ). A lead for a place she stands in is visited, and

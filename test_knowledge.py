@@ -796,9 +796,6 @@ class _Graph:
         self.dialogue_npcs = npcs
         self.nodes = nodes or {}
 
-    def nearest_map(self, source, destinations, *, access=None):
-        return min(destinations)
-
 
 def _place(name, *ways, difficulty=1):
     edges = [type("Edge", (), {"destination": path})() for path in ways]
@@ -1307,31 +1304,78 @@ class CuriosityTests(unittest.TestCase):
             self.assertFalse(asyncio.run(task._trip_recall(client)))
         self.assertIs(task._recaller.guard, walk.recall_first)
 
-    def test_an_errand_checks_the_way_from_her_savebed_too(self):
+    def test_an_errand_checks_the_maps_it_would_cross(self):
         from . import autoplay
-        ways = {"/sewers": ["/sewers", "/tunnel", "/town"],
-                "/bed": ["/bed", "/crypt", "/town"]}
-
-        def route(source, path, access=None):
-            way = ways[source]
-            return [SimpleNamespace(source=a, destination=b)
-                    for a, b in zip(way, way[1:])]
-
-        graph = SimpleNamespace(nodes={"/town": SimpleNamespace(path="/town")}, route=route)
-        client = SimpleNamespace(state=SimpleNamespace(
-            map=SimpleNamespace(path="/sewers")))
+        graph = SimpleNamespace(nodes={"/town": SimpleNamespace(path="/town")})
+        client = SimpleNamespace(state=SimpleNamespace(map=SimpleNamespace(path="/sewers")))
         task = autoplay.AutoplayTask(graph, target_level=115)
-        task._trip_dangers = lambda client, maps: maps & {"/crypt"}
+        crossed = frozenset({"/sewers", "/tunnel", "/bed", "/crypt", "/town"})
         with mock.patch.object(autoplay, "active_subjects", return_value=()), \
                 mock.patch.object(autoplay, "out_of_league_marks", return_value=()), \
-                mock.patch.object(autoplay, "residents_out_of_league", return_value=False):
-            for home, usable in (("", True), ("/bed", False)):
-                with mock.patch.object(autoplay, "recall_first_start", return_value=home):
-                    self.assertEqual(task._errand_path_usable(client, "/town"), usable)
-            # A death on her savebed's own map blocks no errand.
-            task._trip_dangers = lambda client, maps: maps & {"/bed"}
-            with mock.patch.object(autoplay, "recall_first_start", return_value="/bed"):
-                self.assertTrue(task._errand_path_usable(client, "/town"))
+                mock.patch.object(autoplay, "residents_out_of_league", return_value=False), \
+                mock.patch.object(autoplay, "recall_first_start",
+                                  return_value=("/bed", (1, 1))):
+            # A death where she stands or on her savebed's own map blocks no
+            # errand; one on the way or there does.
+            for danger, usable in (("/crypt", False), ("/town", False), ("/bed", True),
+                                   ("/sewers", True), ("/elsewhere", True)):
+                task._trip_dangers = lambda client, maps: maps & {danger}
+                self.assertEqual(
+                    task._errand_path_usable(client, "/town", crossed), usable, danger)
+
+    def test_an_errand_waits_for_its_way_and_checks_that_way(self):
+        from . import autoplay, curiosity
+        from .navigation import PLANNING
+        self.graph.nodes = {"/t1": _place("Mistvale", "/t2"), "/t2": _place("Mistvale")}
+        self.client.state.stats["level"] = 20
+        self.client.memory.record_lead("Sera", {"kind": "place", "subject": "Mistvale"}, cap=10)
+        client = self.client
+        for name in ("clear_actions", "set_combat", "clear_target"):
+            setattr(client, name, mock.AsyncMock())
+        task = autoplay.AutoplayTask(self.graph, target_level=115)
+        task._trip_hold = lambda client: ""
+        task._set_child = mock.AsyncMock()
+        judged = []
+        task._errand_path_usable = lambda client, path, crossed: (
+            judged.append((path, crossed)) or True)
+        ways = [PLANNING, ("/t2", frozenset({"/pass", "/t2"}))]
+        task._errand_way = lambda client, maps, xy: ways.pop(0)
+        with mock.patch.object(autoplay, "cure_funding_farm", return_value=False), \
+                mock.patch.object(autoplay, "cure_funding_farm_home", return_value=False), \
+                mock.patch.object(curiosity, "outing", mock.AsyncMock(return_value=None)):
+            self.assertFalse(asyncio.run(task._start_curious(client)))
+            task._set_child.assert_not_awaited()
+            self.now[0] += curiosity.ERRAND_WAIT_SECONDS
+            self.assertTrue(asyncio.run(task._start_curious(client)))
+        self.assertEqual(judged, [("/t2", frozenset({"/pass", "/t2"}))])
+        walk = task._set_child.call_args.args[2]
+        self.assertEqual(walk.navigation.destination, "/t2")
+
+    def test_a_look_that_waits_checks_no_more_ways_than_one_that_does_not(self):
+        from . import curiosity
+        from .navigation import PLANNING
+        names = [f"Hamlet {chr(65 + i)}" for i in range(8)]
+        self.graph.nodes = {f"/{i}": _place(name) for i, name in enumerate(names)}
+        self.client.state.stats["level"] = 20
+        for name in names:
+            self.client.memory.record_lead("Sera", {"kind": "place", "subject": name}, cap=20)
+        asked, answered = [], []
+
+        def enters(maps, xy):
+            asked.append(maps[0])
+            if len(asked) % 2:
+                return PLANNING
+            answered.append(maps[0])
+            return None
+
+        for _ in range(3 * len(names)):
+            self.assertIsNone(curiosity.next_errand(
+                self.client, self.graph, lambda path: True, enters))
+            self.now[0] += curiosity.ERRAND_WAIT_SECONDS
+        self.assertEqual(len(answered), curiosity.ERRAND_LOOK_ROUTES)
+        # Each answer was for the way the look had asked about.
+        self.assertEqual(asked[::2], asked[1::2])
+        self.assertEqual({row["status"] for row in self.client.memory.leads("Sera")}, {"open"})
 
     def test_a_walk_after_a_lead_ends_after_ten_minutes(self):
         # Live, on 2026-12-25: one lasted 102 minutes, until a restart.
@@ -1674,20 +1718,19 @@ class CuriosityTests(unittest.TestCase):
         self.client.state.stats["level"] = 20
         asked, enters = [], ["/t3"]
 
-        def nearest(source, destinations, *, access=None):
-            asked.append((source, tuple(destinations)))
+        def nearest(maps, xy):
+            asked.append(maps)
             return enters[0]
 
         def look():
             self.client.curiosity = curiosity.Curiosity(clock=lambda: self.now[0])
-            return curiosity.next_errand(self.client, self.graph, lambda path: True)
+            return curiosity.next_errand(self.client, self.graph, lambda path: True, nearest)
 
-        self.graph.nearest_map = nearest
         memory = self.client.memory
         memory.record_lead("Sera", {"kind": "place", "subject": "Mistvale"}, cap=10)
         _, path, xy = look()
         self.assertEqual((path, xy), ("/t3", None))
-        self.assertEqual(asked, [(self.client.state.map.path, ("/t1", "/t2", "/t3"))])
+        self.assertEqual(asked, [("/t1", "/t2", "/t3")])
         # Entered by a map above her level, or no way there: the lead waits.
         for enters[0] in ("/t1", None):
             self.assertIsNone(look())

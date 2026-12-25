@@ -8,6 +8,7 @@ import logging
 import re
 import sqlite3
 import time
+import weakref
 
 from . import (agenda, ailments, curiosity, guidance, lock_trials, reading, route_events,
                self_improvement, unlocks)
@@ -28,7 +29,7 @@ from .navigation import (ERRAND_HOME_ARRIVED, RECALL_REQUIRED_LEVEL,
                          farm_home_first, farm_home_walk, map_hops,
                          farming_unsafe_reason, food_reserve, hungry, note_key_hunt,
                          recall_first_start, recall_first_walk,
-                         PLANNING, TempleFoodPlanner)
+                         PLANNING, BackgroundPlans, TempleFoodPlanner, way_into)
 from .alerts import HUNGRY_FOOD
 from .hunger import food_obsolete
 from .quest_tasks import EscapingDesertedIslandTask
@@ -218,6 +219,9 @@ class AutoplayTask(BotTask):
         self._circuit_since = float("-inf")
         # Until when she may choose her next trip where the last one ended.
         self._next_choice_until = 0.0
+        # The way of a lead's errand, planned off the loop (_errand_way).
+        self._errand_plans = BackgroundPlans()
+        weakref.finalize(self, self._errand_plans.forget, "errand")
         # Whether an unreadable route-event database is already logged.
         self._route_events_warned = False
         self._retry_at = 0.0
@@ -677,25 +681,21 @@ class AutoplayTask(BotTask):
             return False
         return True
 
-    def _owner_hint_maps(self, client: AtrinikClient, path: str,
-                         start: str = "") -> set[str]:
-        """The hint's map and the maps on her fewest-transition way there,
-        from ``start`` or else from where she stands."""
+    def _owner_hint_maps(self, client: AtrinikClient, path: str) -> set[str]:
+        """The hint's map and the maps on her fewest-transition way there."""
         maps = {path}
         try:
             access = unlocks.unlock_state(client, self.graph).access
         except Exception:
             access = None
         try:
-            route = self.graph.route(start or client.state.map.path, path, access=access)
+            route = self.graph.route(client.state.map.path, path, access=access)
         except (ValueError, KeyError):
             route = []
         for edge in route:
             maps.update((edge.source, edge.destination))
         # Where she stands is hers already (usually her farm).
         maps.discard(client.state.map.path)
-        # Nor does the map every recall lands her on say anything of a hint.
-        maps.discard(start)
         maps.add(path)
         maps.discard("")
         return maps
@@ -747,21 +747,48 @@ class AutoplayTask(BotTask):
                      f"{self._owner_hint}: {detail}")
         self._owner_hint = ""
 
-    def _errand_path_usable(self, client: AtrinikClient, path: str) -> bool:
+    def _errand_walk(self, path: str, xy: tuple[int, int] | None) -> NavigateThenTask:
+        """A lead's walk. It defends and heals itself (NavigateThenTask)."""
+        walk = NavigateThenTask(self.graph, path, _ArriveTask("lead-errand"),
+                                destination_xy=xy, combat_approach=True,
+                                safety=self.safety)
+        walk.navigation.tolerance = 2 if xy else 0
+        return walk
+
+    def _errand_way(self, client: AtrinikClient, maps: tuple[str, ...],
+                    xy: tuple[int, int] | None):
+        """Which of ``maps`` an errand would enter first and the maps it
+        would cross, by its walk's own plans on the planner worker
+        (navigation.way_into): PLANNING until they are made, None without a
+        way. Live, on 2026-12-25: counted in map changes alone, the way to an
+        island town led over the sea to a map of nothing but water."""
+        home = recall_first_start(client, self.graph)
+        try:
+            return self._errand_plans.get(
+                "errand", self.graph, client,
+                lambda proxy: way_into(
+                    proxy, self.graph, maps,
+                    lambda path: self._errand_walk(path, xy).navigation, home),
+                key=(maps, xy, home))
+        except Exception:
+            log.warning("no way planned for an errand", exc_info=True)
+            return None
+
+    def _errand_path_usable(self, client: AtrinikClient, path: str,
+                            crossed: frozenset[str]) -> bool:
         """The owner hints' map checks (_owner_hint_usable) for a lead's
         errand: an authored map, not owner-blocked, its residents not all
-        out of her league, no recent death or pack failure there or on her
-        way, nor on her way from her savebed when a rod may take her there
-        first (_start_curious)."""
+        out of her league, no recent death or pack failure there or on the
+        maps it would cross (``crossed``, _errand_way)."""
         if path not in self.graph.nodes or map_subject(path) in active_subjects(client):
             return False
         if residents_out_of_league(self.graph, (path,), out_of_league_marks(client)):
             return False
-        maps = self._owner_hint_maps(client, path)
+        # Where she stands is hers already (usually her farm), and the map
+        # every recall lands her on says nothing of one lead.
         home = recall_first_start(client, self.graph)
-        if home:
-            maps |= self._owner_hint_maps(client, path, home)
-        return not self._trip_dangers(client, maps)
+        maps = set(crossed) - {client.state.map.path, home[0] if home else ""}
+        return not self._trip_dangers(client, maps | {path})
 
     async def _start_curious(self, client: AtrinikClient) -> bool:
         """An errand from a lead, else a short curious outing
@@ -770,18 +797,25 @@ class AutoplayTask(BotTask):
         if cure_funding_farm(client) or cure_funding_farm_home(client):
             return False
         if not self._trip_hold(client):
+            crossed: frozenset[str] = frozenset()
+
+            def enters(maps, xy):
+                nonlocal crossed
+                way = self._errand_way(client, maps, xy)
+                if not way:
+                    return way
+                path, crossed = way
+                return path
+
             found = curiosity.next_errand(
-                client, self.graph, lambda path: self._errand_path_usable(client, path))
+                client, self.graph,
+                lambda path: self._errand_path_usable(client, path, crossed), enters)
             if found is not None:
                 lead, path, xy = found
                 await client.clear_actions()
                 await client.set_combat(False)
                 await client.clear_target()
-                # The walk defends and heals itself (NavigateThenTask).
-                walk = NavigateThenTask(self.graph, path, _ArriveTask("lead-errand"),
-                                        destination_xy=xy, combat_approach=True,
-                                        safety=self.safety)
-                walk.navigation.tolerance = 2 if xy else 0
+                walk = self._errand_walk(path, xy)
                 # Home first by rod when that is the shorter walk, or the
                 # only one, as a farm's town trip: from the sewers nearly
                 # every errand found no route (live, on 2026-12-25).

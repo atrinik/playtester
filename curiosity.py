@@ -81,6 +81,8 @@ PAINTING_WAIT_SECONDS = 2.0
 ERRAND_SECONDS = 3600.0
 # After a look found no usable lead, the next look waits this long.
 ERRAND_LOOK_SECONDS = 600.0
+# How soon a look asks again for a way the planner worker is still finding.
+ERRAND_WAIT_SECONDS = 1.0
 ERRAND_KINDS = ("place", "quest", "npc_need")
 # Leads one look reads, and the walkable ones whose way it checks: a look
 # runs on the tick, so its work is bounded.
@@ -175,6 +177,10 @@ class Curiosity:
         self.tried: set[str] = set()
         self.last_errand = float("-inf")
         self.next_errand_look = float("-inf")
+        # The ways checked by the look under way, and whether it waits for
+        # the planner worker's answer about one (next_errand).
+        self.errand_routes = 0
+        self.errand_waiting = False
         self.errand_lead: int | None = None
         # Where it leads (resolve_lead).
         self.errand_to: tuple | None = None
@@ -743,10 +749,15 @@ def resolve_lead(graph: Any, lead: dict[str, Any], places: Places | None = None
     return places.find(name) if name else None
 
 
-def next_errand(client: Any, graph: Any, usable) -> tuple[dict, str, tuple | None] | None:
+def next_errand(client: Any, graph: Any, usable, enters=lambda maps, xy: maps[0]
+                ) -> tuple[dict, str, tuple | None] | None:
     """The next open lead she may walk to (``usable(path)`` applies the
     owner hints' safety rules), marking leads that name nothing walkable
-    unresolved; None when none, or one ran within ERRAND_SECONDS."""
+    unresolved; None when none, or one ran within ERRAND_SECONDS.
+    ``enters(maps, xy)`` answers which map of a place she would enter it by,
+    None without a way there, or PLANNING: the look then goes on with the
+    same lead a moment later."""
+    from .navigation import PLANNING
     if not enabled(client):
         return None
     cur = state(client)
@@ -754,6 +765,9 @@ def next_errand(client: Any, graph: Any, usable) -> tuple[dict, str, tuple | Non
     if now - cur.last_errand < ERRAND_SECONDS or now < cur.next_errand_look:
         return None
     cur.next_errand_look = now + ERRAND_LOOK_SECONDS
+    if not cur.errand_waiting:
+        cur.errand_routes = 0
+    cur.errand_waiting = False
     cur.checked = {lead: at for lead, at in cur.checked.items()
                    if now - at < ERRAND_RECHECK_SECONDS}
     character = getattr(client, "_memory_character", "")
@@ -792,7 +806,6 @@ def next_errand(client: Any, graph: Any, usable) -> tuple[dict, str, tuple | Non
     leads.sort(key=lambda lead: cur.errand_tried.get(int(lead["id"]), float("-inf")))
     here = client.state.map.path
     chosen = None
-    routes = 0
     for lead in leads:
         if lead.get("kind") not in ERRAND_KINDS:
             continue
@@ -810,15 +823,24 @@ def next_errand(client: Any, graph: Any, usable) -> tuple[dict, str, tuple | Non
             continue
         if not any(_within(graph, path, level) for path in maps):
             continue
-        if routes >= ERRAND_LOOK_ROUTES or \
+        if cur.errand_routes >= ERRAND_LOOK_ROUTES or \
                 now - cur.checked.get(int(lead["id"]), float("-inf")) < ERRAND_RECHECK_SECONDS:
             continue
-        routes += 1
-        cur.checked[int(lead["id"])] = cur.errand_tried[int(lead["id"])] = now
         # Of a place, the map she would enter it by: a farther one within her
         # level may lie behind those that are not.
-        path = maps[0] if len(maps) == 1 else _nearest(client, graph, maps)
-        if path is not None and _within(graph, path, level) and usable(path):
+        path = enters(maps, xy)
+        if path is PLANNING:
+            cur.errand_waiting = True
+            cur.next_errand_look = now + ERRAND_WAIT_SECONDS
+            break
+        cur.errand_routes += 1
+        cur.checked[int(lead["id"])] = cur.errand_tried[int(lead["id"])] = now
+        if path is None:
+            recorder = getattr(client, "record_action", None)
+            if recorder is not None:
+                recorder("lead-errand-later", f"{lead['id']}: no way to {lead['subject']}")
+            continue
+        if _within(graph, path, level) and usable(path):
             chosen = (lead, path, xy)
             break
     if updates or readings:
@@ -835,17 +857,6 @@ def next_errand(client: Any, graph: Any, usable) -> tuple[dict, str, tuple | Non
 def _within(graph: Any, path: str, level: int) -> bool:
     node = graph.nodes.get(path)
     return node is not None and not (node.difficulty and node.difficulty > level)
-
-
-def _nearest(client: Any, graph: Any, maps: tuple[str, ...]) -> str | None:
-    """The map of a place her way there reaches first, by the gates she can
-    open (as autoplay._owner_hint_maps judges that way)."""
-    from . import unlocks
-    try:
-        access = unlocks.unlock_state(client, graph).access
-    except Exception:
-        access = None
-    return graph.nearest_map(client.state.map.path, maps, access=access)
 
 
 def _set_status(client: Any, lead_id: int, status: str, note: str) -> None:
