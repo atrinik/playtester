@@ -72,7 +72,7 @@ class PictureTests(unittest.TestCase):
                                         "island:moss isle"])
         self.assertEqual([one["size"] for one in self.asked],
                          ["896x512", "512x512", "896x512", "896x512"])
-        self.assertTrue(all(one["prompt"] == pictures.STYLE + WORDS and one["n"] == 1
+        self.assertTrue(all(one["prompt"].startswith(pictures.STYLE + WORDS) and one["n"] == 1
                             for one in self.asked))
         for one in self.memory.pictures("Sera").values():
             self.assertEqual(pictures.read(self.maker.folder, one["file"]), PNG)
@@ -173,6 +173,61 @@ class PictureTests(unittest.TestCase):
         self.run_for(2)
         self.assertEqual((pictures.kept(self.maker.folder), len(self.asked)), ({name}, 2))
 
+    def test_a_new_recipe_draws_everything_once_more_after_the_new_ones(self):
+        self.memory.save_journals("Sera", [page("person", "Odo"), page("person", "Ada")])
+        with mock.patch.object(pictures, "RECIPE", pictures.RECIPE - 1):
+            self.run_for(4)
+            self.memory.save_journals("Sera", [page("person", "Bram", at=9.0)])
+            self.assertEqual(len(self.drawn()), 2)
+        self.now += pictures.BATCH_SECONDS
+        self.words = "A woman in a grey robe leans on a mossy wall and laughs at the rain."
+        self.maker.step()
+        self.assertEqual([p["words"] for p in self.memory.pictures("Sera").values()
+                          if p["key"] == "person:bram"], [self.words])
+        self.assertEqual(len(self.drawn()), 2)   # the old ones are still shown
+        self.run_for(6)
+        self.assertEqual(len(self.drawn()), 3)
+        self.assertEqual({p["words"] for p in self.memory.pictures("Sera").values()},
+                         {self.words})
+        self.now += 2 * pictures.BATCH_SECONDS
+        self.run_for(4)
+        self.assertEqual(len(self.asked), 5)
+
+    def test_old_words_are_not_drawn_while_new_ones_are_due(self):
+        self.memory.save_journals("Sera", [page("person", "Odo")])
+        self.memory.save_picture("Sera", {"key": "person:odo", "kind": "person", "at": 1,
+                                          "words": "old", "file": "f", "recipe": 1})
+        self.run_for(3)
+        self.assertEqual([WORDS in one["prompt"] for one in self.asked], [True])
+        # No usable new words: the old ones serve.
+        self.memory.save_picture("Sera", {"key": "person:odo", "kind": "person", "at": 1,
+                                          "words": "old", "file": "f", "recipe": 1})
+        self.words = ""
+        self.now += pictures.BATCH_SECONDS
+        self.run_for(pictures.TRIES + 2)
+        self.assertIn("old", self.asked[-1]["prompt"])
+
+    def test_she_and_the_clothes_are_told_the_painter(self):
+        self.memory.save_journals("Sera", [page("person", "Odo"), page("region", "The Fen")])
+        self.memory.add_diary("Sera", {"at": self.now, "since": 0, "kind": diary.DAY,
+                                       "title": "t", "mood": "", "text": "x", "model": "m"})
+        self.run_for(8)
+        prompts = {one["size"] + str("half-elf" in one["prompt"]): one["prompt"]
+                   for one in self.asked}
+        self.assertEqual(len(self.asked), 3)
+        self.assertIn(pictures.HERSELF, prompts["896x512True"])
+        self.assertIn(pictures.CLOTHES, prompts["512x512False"])
+        self.assertNotIn(pictures.CLOTHES, prompts["896x512False"])   # a land has no people
+
+    def test_a_memory_from_before_gets_the_column(self):
+        with sqlite3.connect(self.memory.path) as db:
+            db.execute("ALTER TABLE pictures DROP COLUMN recipe")
+            db.execute("""INSERT INTO pictures (server, account, character, key, kind, at,
+                                                words, file)
+                          VALUES ('s', 'a', 'sera', 'k', 'person', 1, 'w', 'f')""")
+        again = BotMemory(self.memory.path, server="s", account="a")
+        self.assertEqual(again.pictures("Sera")["k"]["recipe"], 1)
+
     def test_new_entries_come_before_many_lost_files(self):
         self.memory.save_journals("Sera", [page("person", f"Odo{n}") for n in range(20)])
         while len(self.drawn()) < 20:
@@ -190,7 +245,8 @@ class PictureTests(unittest.TestCase):
         self.memory.save_journals("Sera", [page("person", "Odo"), page("person", "Ada")])
         self.run_for(1)
         self.memory.save_picture("Sera", {"key": "person:odo", "kind": "person", "at": 1,
-                                          "words": "never", "file": "f"})
+                                          "words": "never", "file": "f",
+                                          "recipe": pictures.RECIPE})
         draw, never = self.maker.transport, []
 
         def picky(url, headers, body, timeout):
@@ -241,6 +297,8 @@ class PictureTests(unittest.TestCase):
             return pictures.validate(json.dumps({"picture": text}), taken)
         self.assertEqual(words("Odo Reed’s face is lined, and Odo, in a straw hat, holds a reed pipe."),
                          "face is lined, and, in a straw hat, holds a reed pipe.")
+        self.assertEqual(words("She stands in a wet corridor of the Black Bog, her torch lit."),
+                         "She stands in a wet corridor, her torch lit.")
         self.assertEqual(words("The mist hangs over Black Bog, where a Bog Toad sits on old wood."),
                          "The mist hangs over, where a Bog Toad sits on old wood.")
         for bad in ("Hm.", 3, None):
@@ -259,7 +317,7 @@ class PictureTests(unittest.TestCase):
                 ("diary:5", "diary", self.now, False)):
             name = pictures.file_name("Sera", key)
             self.memory.save_picture("Sera", {"key": key, "kind": kind, "at": at, "words": "w",
-                                              "file": name})
+                                              "file": name, "recipe": pictures.RECIPE})
             if drawn:
                 (folder / name).write_bytes(PNG)
                 self.memory.picture_drawn("Sera", key, 9.0, "m")

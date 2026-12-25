@@ -953,6 +953,7 @@ class BotMemory:
                        tries INTEGER NOT NULL DEFAULT 0,
                        PRIMARY KEY (server, account, character, key)
                    )""")
+            _add_column(db, "pictures", "recipe INTEGER NOT NULL DEFAULT 1")
         self._chat_appends = 0
         self._observation_inserts = 0
         self._knowledge_inserts = 0
@@ -1691,7 +1692,8 @@ class BotMemory:
                  max(1, min(int(limit), THOUGHT_ROWS)))).fetchall()
         return [dict(zip(self.THOUGHT_COLUMNS, row)) for row in rows]
 
-    PICTURE_COLUMNS = ("key", "kind", "at", "words", "file", "model", "drawn_at", "tries")
+    PICTURE_COLUMNS = ("key", "kind", "at", "words", "file", "model", "drawn_at", "tries",
+                       "recipe")
 
     def save_picture(self, character: str, picture: dict[str, Any], *,
                      timeout: float = 10.0) -> None:
@@ -1699,11 +1701,11 @@ class BotMemory:
         with self._connect(timeout) as db:
             db.execute(
                 """INSERT OR REPLACE INTO pictures (server, account, character, key, kind, at,
-                                                    words, file)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                                                    words, file, recipe)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (self.server, self.account, character.casefold(), str(picture["key"]),
                  str(picture["kind"]), float(picture["at"]), str(picture["words"]),
-                 str(picture["file"])))
+                 str(picture["file"]), int(picture["recipe"])))
 
     def pictures(self, character: str, *, timeout: float = 10.0) -> dict[str, dict[str, Any]]:
         """Her pictures by key, drawn or not, the oldest words first."""

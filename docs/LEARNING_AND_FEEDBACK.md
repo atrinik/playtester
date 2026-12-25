@@ -2308,7 +2308,11 @@ person and a view of each region and island she has an opinion of, and a moment
 of each day entry in her diary of the last 24 hours. Each once. The large
 model first says in one or two sentences what she pictures, from her own page;
 the names of her pages are taken out of it, since an image model writes them into the picture.
-Then an image model draws those words in one fixed style. The files (PNG, 0600)
+Then an image model draws those words in one fixed style: a medieval world,
+medieval clothes, and she herself always looks like her character in the game
+(`HERSELF`). When these words change (`RECIPE`), every page and the last day's
+entry are described and drawn once more, and a picture is gone from the
+dashboard from its new words until it is drawn. The files (PNG, 0600)
 lie in `pictures/` beside the memory; of diary pictures the newest 400 stay,
 and a page's picture goes with its page.
 
