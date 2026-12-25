@@ -4345,17 +4345,18 @@ She waited for things to leave. Where she is in no other danger she now acts.
   (`navigation-halo-yield`) rather than wait `HALO_YIELD_SECONDS`, if her
   live speed is `OUTRUN_MARGIN` (1.25) times its chase speed: four times the
   authored one (server `set_mobile_speed`). An unknown speed waits.
-- **On a walk, one a wall hides again** (`_recall_halos`). She goes on
-  avoiding a creature or pack for `HALO_MEMORY_SECONDS` (120) after it went
-  out of view, or until its square is seen without it. When those she
-  remembers close her way with the ones in view, she lets go of them
-  (`navigation-halo-yield`) after `HALO_YIELD_SECONDS`, and a pack fit to
-  fight is fought (`navigation-pack-in-way`). Live, on 2026-12-25, she forgot
-  each at once and stepped between two squares of a sewer for hours a day.
-- **A walk back and forth** (`_back_and_forth`, `navigation-back-and-forth`)
-  fails after `BACK_FORTH_SECONDS` (60) on four squares or fewer, with no
-  hit taken and no XP gained. A farm round then leaves that map for half an
-  hour and chooses again. Essential and critical trips go on.
+- **A walk back and forth** (`_back_and_forth`). A creature she walks round
+  can turn her into a square from which a wall hides it, and there the way
+  past it is the shorter again: live, on 2026-12-25, two squares of a sewer
+  held her for hours a day. On at most `BACK_FORTH_SQUARES` (8) squares,
+  each stepped on three times on average, with no hit taken and no XP
+  gained, the creatures avoided there count after `TURNED_SECONDS` (5) as
+  closing her way (`navigation-turned-round`) for `LET_GO_SECONDS` (30): a
+  lone one gets no halo, and a pack fit to fight, all of which turned her
+  round, is fought (`navigation-pack-in-way`). After `BACK_FORTH_SECONDS`
+  (60) the walk fails (`navigation-back-and-forth`), essential and critical
+  trips aside. A farm round then leaves that map for half an hour and
+  chooses again.
 - **On a walk, one that stands in her way** (`_hostile_in_way`,
   `navigation-hostile-in-way`). No way goes round it: she fights it, hit or
   not, as she does a passer-by in her way. Only one in her league (its

@@ -7198,15 +7198,16 @@ class NavigateThenTask(BotTask):
     # A pack avoidance replans once for a halo; its ticks this close
     # together are one avoidance, which replans only for new halo squares.
     PACK_AVOID_MEMORY_SECONDS = 2.0
-    # A creature her walk avoids is avoided this long after it went out of
-    # view (_recall_halos), and one let go of so counts as let go this long.
-    HALO_MEMORY_SECONDS = 120.0
-    HALO_LET_GO_SECONDS = 30.0
-    # A walk this long on at most BACK_FORTH_SQUARES squares, with at least
-    # BACK_FORTH_STEPS steps, no fight and no XP, goes nowhere: it fails.
+    # A walk on at most BACK_FORTH_SQUARES squares, each stepped on
+    # BACK_FORTH_VISITS times on average, goes back and forth
+    # (_back_and_forth). After TURNED_SECONDS the creatures it avoided there
+    # count as closing her way for LET_GO_SECONDS; after BACK_FORTH_SECONDS
+    # it fails.
+    BACK_FORTH_SQUARES = 8
+    BACK_FORTH_VISITS = 3
+    TURNED_SECONDS = 5.0
+    LET_GO_SECONDS = 30.0
     BACK_FORTH_SECONDS = 60.0
-    BACK_FORTH_STEPS = 10
-    BACK_FORTH_SQUARES = 4
     # A walk that has not moved her one square in this long has stalled,
     # whatever refreshed its own progress clock meanwhile: it fails, so
     # the task above moves on. Longer than any hold the walk makes on
@@ -7392,19 +7393,13 @@ class NavigateThenTask(BotTask):
         # since when avoiding packs has closed it and when that was last so.
         self._pack_way: frozenset[int] = frozenset()
         self._pack_way_closed = 0.0, 0.0
-        # The creatures she avoids: map, square, halo radius and when last
-        # avoided; of them, the squares avoided now for those out of view;
-        # since when these have closed her way; and those let go of, until
-        # when (_recall_halos, _let_go).
-        self._halo_seen: dict[int, tuple[str, tuple[int, int], int, float]] = {}
-        self._halo_recalled: set[tuple[int, int]] = set()
-        self._recall_closed_since = 0.0
-        self._halo_let_go: tuple[frozenset[int], float] = frozenset(), 0.0
-        # The squares she has been on, her steps and XP since when
-        # (_back_and_forth), her last square and tick.
-        self._pace: tuple[float, set, int, Any] | None = None
+        # Her walk on the same few squares: since when, those squares, her
+        # steps, her XP and the creatures avoided there (_back_and_forth);
+        # her last square and tick; and those let go of, until when.
+        self._pace: tuple[float, set, int, Any, set[int]] | None = None
         self._pace_at: tuple[str, int, int] | None = None
         self._pace_tick = 0.0
+        self._let_go: tuple[frozenset[int], float] = frozenset(), 0.0
         # Since when held-fire halos alone have closed the local route.
         self._halo_closed_since = 0.0
         self._halo_closed_for: frozenset[int] = frozenset()
@@ -7533,11 +7528,8 @@ class NavigateThenTask(BotTask):
         self._cone_split_noted = ((), "")
         self._cone_holding = False
         self._pack_avoided = None
-        self._halo_seen.clear()
-        self._halo_recalled = set()
-        self._recall_closed_since = 0.0
-        self._halo_let_go = frozenset(), 0.0
         self._pace = None
+        self._let_go = frozenset(), 0.0
         self._still_at = None
 
     def _no_step_stall(self, client: AtrinikClient) -> bool:
@@ -7577,38 +7569,63 @@ class NavigateThenTask(BotTask):
         return True
 
     def _back_and_forth(self, client: AtrinikClient) -> bool:
-        """Fail the walk once she has stepped about on the same few squares
-        for BACK_FORTH_SECONDS, whatever keeps turning her round. Never an
-        essential or critical trip, nor while she is hit or gains XP.
+        """Notice a walk that steps about on the same few squares, neither
+        hit nor gaining XP. The creatures it avoided there turned her round:
+        they are let go of (_let_go_now). Still at it after
+        BACK_FORTH_SECONDS, whatever the cause, the walk fails, unless it is
+        an essential or critical trip.
 
-        Live, on 2026-12-25: she stepped between two squares of a sewer for
-        102 minutes, and a step restarts _no_step_stall's count."""
+        Live, on 2026-12-25 in a sewer: from one square she saw the creature
+        on the way east and turned north, one step on a wall hid it and the
+        way east was the shorter again: 20,000 steps in 102 minutes, and
+        each restarted _no_step_stall's count."""
         m = client.state.map
         position = (m.path, m.world_x, m.world_y)
         now = time.monotonic()
         exp = client.state.stats.get("exp")
         last_tick, self._pace_tick = self._pace_tick, now
         moved, self._pace_at = position != self._pace_at, position
-        since, squares, steps, had = self._pace or (now, {position}, 0, exp)
+        since, squares, steps, had, avoided = self._pace or (now, {position}, 0, exp, set())
         squares = squares | {position}
         steps += moved
         if (self._pace is None or len(squares) > self.BACK_FORTH_SQUARES or
                 now - last_tick > self.NO_STEP_TICK_GAP_SECONDS or exp != had or
                 self.navigation.status == TaskStatus.COMPLETE or
-                self.navigation._urgent() or recent_hostile_contact(client, 5.0)):
-            self._pace = now, {position}, 0, exp
+                recent_hostile_contact(client, 5.0)):
+            self._pace = now, {position}, 0, exp, set()
             return False
-        self._pace = since, squares, steps, had
-        if now - since < self.BACK_FORTH_SECONDS or steps < self.BACK_FORTH_STEPS:
+        self._pace = since, squares, steps, had, avoided
+        if (len(squares) < 2 or now - since < self.TURNED_SECONDS or
+                steps < self.BACK_FORTH_VISITS * len(squares)):
             return False
         where = " ".join(f"{x},{y}" for _, x, y in sorted(squares))
         recorder = getattr(client, "record_action", None)
+        if avoided - self._let_go_now():
+            self._let_go = frozenset(avoided), now + self.LET_GO_SECONDS
+            if recorder is not None:
+                recorder("navigation-turned-round",
+                         f"{m.path} on {where}: "
+                         f"targets={','.join(map(str, sorted(avoided)))}")
+        if now - since < self.BACK_FORTH_SECONDS or self.navigation._urgent():
+            return False
         if recorder is not None:
             recorder("navigation-back-and-forth",
                      f"{m.path} on {where}: {steps} steps in {now - since:.0f}s")
         self.fail(f"back and forth on the way to {self.navigation.destination} for "
                   f"{now - since:.0f}s at {m.path} {where}")
         return True
+
+    def _let_go_now(self) -> frozenset[int]:
+        """The creatures that turned her round (_back_and_forth), for
+        LET_GO_SECONDS: a lone one gets no held-fire halo, a pack fit to
+        fight is fought (_pack_closes_way)."""
+        targets, until = self._let_go
+        return targets if time.monotonic() < until else frozenset()
+
+    def _note_avoided(self, threats) -> None:
+        """She walks round these now (_back_and_forth)."""
+        if self._pace is not None:
+            self._pace[4].update(threat[3].target_id for threat in threats)
 
     async def _bypass_pack_blocked_exit(
             self, client: AtrinikClient) -> bool:
@@ -8273,101 +8290,8 @@ class NavigateThenTask(BotTask):
             m.path, start, (edge.x, edge.y), allow_locked=allow_locked,
             excluded=base))
 
-    def _note_halos(self, client: AtrinikClient, threats, radius: int) -> None:
-        """Remember these creatures as avoided (_recall_halos)."""
-        m = client.state.map
-        now = time.monotonic()
-        for _, x, y, obj in threats:
-            self._halo_seen[obj.target_id] = (
-                m.path, (m.world_x + x - m.width // 2, m.world_y + y - m.height // 2),
-                radius, now)
-
-    def _recall_halos(self, client: AtrinikClient) -> None:
-        """Avoid the creatures avoided a moment ago that a wall now hides or
-        that are just out of reach, until their square is seen without them.
-        If they close her way for HALO_YIELD_SECONDS, she lets go of them.
-
-        Live, on 2026-12-25 in a sewer: from one square she saw the creature
-        on the way east and turned north, one step on it was out of view and
-        the way east the shorter again, for hours a day."""
-        self._halo_recalled = set()
-        if not self._halo_seen:
-            self._recall_closed_since = 0.0
-            return
-        m = client.state.map
-        now = time.monotonic()
-        cx, cy = m.width // 2, m.height // 2
-        here = m.world_x, m.world_y
-        node = getattr(self.navigation.graph, "nodes", {}).get(m.path)
-        in_view = {obj.target_id: (x, y) for x, y, obj in m.targets()}
-        fought = self._halo_yield | self._pack_way | self._let_go_now() | {
-            self._way_blocker_id, self._way_ahead_id, self._passer_blocker_id}
-        recalled = set()
-        pack = 0  # of those recalled, in view as near as a pack is judged
-        for target, (path, square, radius, at) in list(self._halo_seen.items()):
-            if now - at > self.HALO_MEMORY_SECONDS or target in fought:
-                del self._halo_seen[target]
-                continue
-            if path != m.path or node is None:
-                continue
-            seen = in_view.get(target)
-            if seen is not None:
-                if max(abs(seen[0] - cx), abs(seen[1] - cy)) <= 4:
-                    continue  # judged by the rules for those near her
-                square = here[0] + seen[0] - cx, here[1] + seen[1] - cy
-                self._halo_seen[target] = path, square, radius, at
-                pack += max(abs(seen[0] - cx), abs(seen[1] - cy)) <= 6
-            else:
-                tile = m.tiles.get((square[0] - here[0] + cx, square[1] - here[1] + cy))
-                if tile is not None and not tile.fogged:
-                    del self._halo_seen[target]  # it moved on or died
-                    continue
-            recalled.add(target)
-            for dx in range(-radius, radius + 1):
-                for dy in range(-radius, radius + 1):
-                    point = square[0] + dx, square[1] + dy
-                    if point != here and node.walkable(
-                            *point, allow_locked=self.navigation._allow_locked(client)):
-                        self._halo_recalled.add(point)
-        self.navigation._threat_blocked.update(self._halo_recalled)
-        # A pack in view is judged by its own rule (_pack_closes_way).
-        if (not recalled or pack >= 2 or
-                not self._halo_alone_closes_route(client, set())):
-            if self.navigation.route or not recalled or pack >= 2:
-                self._recall_closed_since = 0.0
-        elif not self._recall_closed_since:
-            self._recall_closed_since = now
-        elif now - self._recall_closed_since >= self.HALO_YIELD_SECONDS:
-            self.navigation._threat_blocked.clear()
-            self._let_go(client, recalled)
-
-    def _let_go_now(self) -> frozenset[int]:
-        """The creatures let go of within HALO_LET_GO_SECONDS."""
-        targets, until = self._halo_let_go
-        return targets if time.monotonic() < until else frozenset()
-
-    def _let_go(self, client: AtrinikClient, targets: set[int]) -> None:
-        """Avoid these no more: they close her way. With any out of view
-        among what closes it, all she remembers here is let go of for a
-        while: a lone one gets no halo, a pack fit to fight is fought."""
-        here = client.state.map.path
-        if self._halo_recalled:
-            targets = targets | {target for target, seen in self._halo_seen.items()
-                                 if seen[0] == here}
-            self._halo_let_go = (frozenset(targets),
-                                 time.monotonic() + self.HALO_LET_GO_SECONDS)
-        for target in targets:
-            self._halo_seen.pop(target, None)
-        self._halo_recalled = set()
-        self._recall_closed_since = 0.0
-        recorder = getattr(client, "record_action", None)
-        if recorder is not None:
-            recorder("navigation-halo-yield",
-                     f"targets={','.join(map(str, sorted(targets)))}")
-
     def _halo_threats(self, client: AtrinikClient, threats, *, radius: int) -> None:
         """Mark the walkable squares around threats as temporarily blocked."""
-        self._note_halos(client, threats, radius)
         m = client.state.map
         cx, cy = m.width // 2, m.height // 2
         node = getattr(self.navigation.graph, "nodes", {}).get(m.path)
@@ -8956,9 +8880,9 @@ class NavigateThenTask(BotTask):
             elif not since:
                 since = now
         self._pack_way_closed = since, now
-        # One of a pack she let go of closed her way with others out of view.
-        let_go = any(threat[3].target_id in self._let_go_now() for threat in pack)
-        if (not let_go and (not since or now - since < self.PACK_WAY_SECONDS) or
+        # All of them turned her round, with others a wall hides from here.
+        turned = {threat[3].target_id for threat in pack} <= self._let_go_now()
+        if (not turned and (not since or now - since < self.PACK_WAY_SECONDS) or
                 ratio <= self.safety.heal_below or
                 not self._pack_fit_to_fight(client, threats, pack)):
             return False
@@ -9600,7 +9524,6 @@ class NavigateThenTask(BotTask):
         # Threat halos describe this viewport, not permanent terrain. Rebuild
         # them every defensive tick so killing a road pack opens its corridor.
         self.navigation._threat_blocked.clear()
-        self._recall_halos(client)
         m = client.state.map
         position = (m.path, m.world_x, m.world_y)
         if position != self._last_position:
@@ -9997,7 +9920,6 @@ class NavigateThenTask(BotTask):
                                     allow_locked=self.navigation._allow_locked(
                                         client))):
                             self.navigation._threat_blocked.add(point)
-                            self._halo_recalled.discard(point)
             closest_danger = min(dangerous, key=lambda value: value[0])
             danger_id = closest_danger[3].target_id
             if danger_id != self._last_danger_target:
@@ -10189,13 +10111,12 @@ class NavigateThenTask(BotTask):
                                         *point, allow_locked=
                                         self.navigation._allow_locked(client))):
                                 halo.add(point)
-                hard = self.navigation._threat_blocked - self._halo_recalled
+                hard = set(self.navigation._threat_blocked)
                 self.navigation._threat_blocked.update(halo)
-                self._note_halos(client, pull_pack, 2)
+                self._note_avoided(pull_pack)
                 if self._pack_closes_way(client, threats, pull_pack, ratio, hard):
                     self.navigation._threat_blocked.clear()
                     self.navigation._threat_blocked.update(hard)
-                    self._halo_seen.clear()
                     self._pack_avoided = None
                     self._defending = False
                     return False
@@ -10364,15 +10285,17 @@ class NavigateThenTask(BotTask):
             # below Fort Sether held Sera for half an hour; it never hit her,
             # so the cornered rule never let her fight it either.
             # A group never yields; a small one she may fight (_pack_closes_way).
-            hard = self.navigation._threat_blocked - self._halo_recalled
+            hard = set(self.navigation._threat_blocked)
             # Passers-by get no halo: her plan goes round them only as the
             # occupants they are, so one that closes her way shows
             # (_blocking_passer).
-            passed = self._halo_yield | (
-                self._let_go_now() if len(pull_pack) < 2 else frozenset())
+            if len(pull_pack) < 2:
+                self._halo_yield |= self._let_go_now() & {
+                    threat[3].target_id for threat in fight_nearby}
             soft = [threat for threat in fight_nearby
-                    if threat[3].target_id not in passed]
+                    if threat[3].target_id not in self._halo_yield]
             self._halo_threats(client, soft, radius=1)
+            self._note_avoided(soft)
             now = time.monotonic()
             soft_ids = frozenset(threat[3].target_id for threat in soft)
             if not (soft and len(pull_pack) < 2 and
@@ -10385,12 +10308,16 @@ class NavigateThenTask(BotTask):
                 self._halo_closed_for = soft_ids
             elif (now - self._halo_closed_since >= self.HALO_YIELD_SECONDS or
                   self._slips_by(client, soft, threats, passers, ratio)):
+                yielded = {threat[3].target_id for threat in soft}
+                self._halo_yield |= yielded
                 self._halo_closed_since = 0.0
                 self.navigation._threat_blocked.clear()
                 self.navigation._threat_blocked.update(hard)
-                self._halo_yield |= soft_ids
-                self._let_go(client, set(soft_ids))
                 soft = []
+                recorder = getattr(client, "record_action", None)
+                if recorder is not None:
+                    recorder("navigation-halo-yield",
+                             f"targets={','.join(map(str, sorted(yielded)))}")
             if getattr(client.state, "combat", False) and not combat_released:
                 await client.set_combat(False)
             m = client.state.map
