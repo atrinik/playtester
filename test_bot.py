@@ -43646,7 +43646,7 @@ class MindViewTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("filter(id => tree.isGroup(id) && !kept().open.has(id))", section)
         self.assertIn('cy.edges().toggleClass("off", !all);', section)
         self.assertIn("m.hidden.clear(); m.links = true;", section)
-        self.assertIn("m.links = false; m.hidden = new Set(QUIET_KINDS);", section)
+        self.assertIn("m.links = false; m.hidden.clear(); for (const kind of QUIET_KINDS)", section)
         self.assertIn('data-group="topic"', html)
         self.assertIn("localStorage.setItem(GROUP_KEY, mode)", section)
         # If anything is left out, the page says so.

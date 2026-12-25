@@ -433,6 +433,15 @@ class JournalWriterTests(unittest.TestCase):
         self.assertNotIn("before", requests[0])
         self.assertIn(replies[0][1], requests[1])
 
+    def test_a_known_name_is_known_however_it_is_quoted(self):
+        for known in ("Odo sells Reeds. O'Malley fishes.", "Odo sells Reeds. O’Malley fishes."):
+            for text in ("I met ‘Odo’ there.", "I met 'Odo' there.", "I think Odo’ll come.",
+                         "I like the Reeds’ songs.", "I like old O’Malley.", "I like Odo's hat.",
+                         "Honestly, I'm glad.", "I'm glad Odo came."):
+                with self.subTest(text, known=known):
+                    self.assertEqual(journals.grounded(text, known), (text, 0))
+        self.assertEqual(journals.grounded("I'm no Mirabel.", "Odo"), ("", 1))
+
     def test_an_opinion_lost_to_the_check_leaves_the_one_before(self):
         texts = iter(["Odo is a bore, but I'm fond of him.", "He is no Mirabel."])
 

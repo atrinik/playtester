@@ -2671,7 +2671,7 @@ $("#m-graph-tidy").onclick = () => {
   mind.refit = true;
   renderGraph(); saveGraph();
 };
-$("#m-graph-collapse").onclick = () => { const m = kept(); m.open.clear(); m.links = false; m.hidden = new Set(QUIET_KINDS); mind.selected = ""; saveGraph(); renderGraph(); };
+$("#m-graph-collapse").onclick = () => { const m = kept(); m.open.clear(); m.links = false; m.hidden.clear(); for (const kind of QUIET_KINDS) m.hidden.add(kind); mind.selected = ""; saveGraph(); renderGraph(); };
 // Everything she knows: every group open, every kind and every link.
 $("#m-graph-expand").onclick = () => {
   if (!mind.tree) return;
@@ -2976,7 +2976,7 @@ function diaryHead(e) {
 function renderDiary() {
   if (!mind.journals) return;
   const all = diaryEntries(), days = all.filter(e => e.kind !== "game"), views = all.filter(e => e.kind === "game");
-  const sig = JSON.stringify([all.map(e => e.id), diaryOpen.most]);
+  const sig = JSON.stringify([all.map(e => e.id), diaryOpen.most, mind.journals.diary_total]);
   if (sig === mind.diarySig) return;
   mind.diarySig = sig;
   const count = Math.max(all.length, mind.journals.diary_total || 0);
@@ -2986,13 +2986,15 @@ function renderDiary() {
     entry.append(diaryHead(e), node("p", "", clean(e.text)));
     return entry;
   });
-  if (days.length > diaryOpen.most) {
+  const unloaded = (mind.journals.diary || []).length < (mind.journals.diary_total || 0);
+  if (days.length > diaryOpen.most || unloaded) {
     const more = node("button", "secondary small", "Show older entries");
     more.type = "button";
     more.onclick = () => {
       const from = diaryOpen.most;
       diaryOpen.most += 10;
       renderDiary();
+      if (unloaded) pollMind(true);
       // On to the first of the older ones, for the keyboard too.
       const next = $$("#m-diary .m-diary-entry")[from];
       if (next) { next.tabIndex = -1; next.focus({ preventScroll: true }); }

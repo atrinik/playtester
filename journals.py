@@ -152,6 +152,7 @@ _UNFILLED = re.compile(r"\{[a-z_.]+\}")
 _HER = re.compile(r"\bthe (?:character|player)\b", re.I)
 _SENTENCE_END = re.compile(r"(?<=[.!?])\s+")
 _NAME = re.compile(r"[A-Z][a-zA-Z']{2,}")
+_ENDING = re.compile(r"'(?:s|ll|d|ve|re)?$")
 
 
 @dataclass
@@ -563,12 +564,13 @@ def grounded(text: str, known: str) -> tuple[str, int]:
     """The text without the sentences that name something ``known`` does not
     (a capitalised word past a sentence's first, which may be any word), and
     how many went."""
-    known = known.casefold()
+    known = known.replace("’", "'").casefold()
     kept, dropped = [], 0
     for sentence in _SENTENCE_END.split(text):
-        first = _NAME.match(sentence.lstrip("\"'“‘(").replace("’", "'"))
-        words = [w.group().removesuffix("'s").casefold()
-                 for w in _NAME.finditer(sentence.replace("’", "'"))
+        plain = sentence.replace("’", "'")
+        first = _NAME.match(plain.lstrip("\"'“‘("))
+        # "I'm" is no name, and "Odo's", "Odo'll" and 'Odo' name Odo.
+        words = [_ENDING.sub("", w.group()).casefold() for w in _NAME.finditer(plain)
                  if not w.group().startswith("I'")]
         if first and words and not first.group().startswith("I'"):
             words = words[1:]
