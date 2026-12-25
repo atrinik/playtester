@@ -1277,6 +1277,40 @@ class CuriosityTests(unittest.TestCase):
         self.assertEqual(recovered, ["curiosity", "lead-errand"])
         self.assertEqual(Walk.ticks, 0)
 
+    def test_a_walk_after_a_lead_ends_after_ten_minutes(self):
+        # Live, on 2026-12-25: one lasted 102 minutes, until a restart.
+        import time
+        from . import autoplay as autoplay_module, curiosity
+        from .autoplay import AutoplayTask
+        from .client import AtrinikClient, ClientConfig
+        from .navigation import WorldGraph
+        from .tasks import BotTask
+
+        class Walk(BotTask):
+            ticks = 0
+
+            async def tick(self, client):
+                Walk.ticks += 1
+
+        client = AtrinikClient(ClientConfig())
+        client.state.phase = "playing"
+        task = AutoplayTask(WorldGraph(), target_level=115)
+        task.status = TaskStatus.RUNNING
+        task._needs_temple_food = lambda client: False
+        client.clear_actions = mock.AsyncMock()
+        ended = []
+        with mock.patch.object(autoplay_module, "farming_unsafe_reason", return_value=""), \
+                mock.patch.object(curiosity, "errand_ended",
+                                  lambda client, ok, detail: ended.append((ok, detail))):
+            for since, ticks in ((task.ERRAND_WALK_SECONDS - 60, 1),
+                                 (task.ERRAND_WALK_SECONDS + 1, 1)):
+                task.phase, task.child = "lead-errand", Walk("walk")
+                task.child.status = TaskStatus.RUNNING
+                task._errand_since = time.monotonic() - since
+                asyncio.run(task.tick(client))
+                self.assertEqual(Walk.ticks, ticks)
+        self.assertEqual(ended, [(False, "the walk took over 10 minutes")])
+
     def test_counts_say_how_often_she_looked_and_went(self):
         from . import curiosity
         cur = self.client.curiosity

@@ -2144,7 +2144,7 @@ those again, since a newer version or content may know the place). When no
 way an optional trip may take leads there from where she is, the lead stays
 open (`lead-errand-later`) and is looked at again after six hours, and leads
 that failed so before are opened again at a start. Any of her safety rules ends the
-walk as it ends any other.
+walk as it ends any other, and so do ten minutes (`ERRAND_WALK_SECONDS`).
 
 **Exploring on her own (`reading.ExploreTask`; owner decision,
 2026-12-22).** Between farming stretches autoplay picks a map she has not
