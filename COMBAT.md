@@ -4348,12 +4348,14 @@ She waited for things to leave. Where she is in no other danger she now acts.
 - **A walk back and forth** (`_back_and_forth`). A creature she walks round
   can turn her into a square from which a wall hides it, and there the way
   past it is the shorter again: live, on 2026-12-25, two squares of a sewer
-  held her for hours a day. On at most `BACK_FORTH_SQUARES` (8) squares,
+  held her for hours a day. On at most `BACK_FORTH_SQUARES` (12) squares,
   each stepped on three times on average, with no hit taken and no XP
   gained, the creatures avoided there count after `TURNED_SECONDS` (5) as
-  closing her way (`navigation-turned-round`) for `LET_GO_SECONDS` (30): a
-  lone one gets no halo, and a pack fit to fight, all of which turned her
-  round, is fought (`navigation-pack-in-way`). After `BACK_FORTH_SECONDS`
+  closing her way (`navigation-turned-round`) for `LET_GO_SECONDS` (30). One
+  that keeps no company gets no halo; a pack fit to fight is fought
+  (`navigation-pack-in-way`) when all of it is near. Creatures seen within
+  `COMPANY_SQUARES` (4) of each other keep company, also while a wall hides
+  some of them (`_company`). On a care crossing none are let go of. After `BACK_FORTH_SECONDS`
   (60) the walk fails (`navigation-back-and-forth`), essential and critical
   trips aside. A farm round then leaves that map for half an hour and
   chooses again.

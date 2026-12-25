@@ -14942,10 +14942,10 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         # way east and turned north, from the next those on the way north
         # and turned east, 20,000 steps in 102 minutes.
         east, north = ((9, 9), (10, 9)), ((3, 5), (4, 4))
-        for name, packs, care in (("packs", (east, north), False),
-                                  ("held fire", (east[:1], north[:1]), True)):
+        for name, packs in (("packs", (east, north)),
+                            ("lone", (east[:1], north[:1]))):
             with self.subTest(name):
-                task, client, walked, took = self._sewer_walk(*packs, care=care)
+                task, client, walked, took = self._sewer_walk(*packs)
                 self.assertEqual(task.status, TaskStatus.RUNNING, task.error)
                 self.assertGreater(walked[-1][1], 20, walked[-20:])
                 self.assertLess(took, 60)
@@ -14969,6 +14969,52 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
                 self.assertEqual(task.status, TaskStatus.FAILED)
                 self.assertIn("back and forth", task.error)
                 self.assertLess(took, 70)
+
+    def test_a_care_crossing_lets_go_of_none(self):
+        # A wall hides the second of a pair: on a care crossing she does not
+        # walk up to the first, also on an urgent trip, which does not end.
+        packs = ((7, 19), (8, 21)), ((11, 11), (10, 10))
+        for urgent in (False, True):
+            with self.subTest(urgent=urgent):
+                with patch.object(NavigateTask, "_urgent", lambda _: urgent):
+                    _, client, walked, _ = self._sewer_walk(*packs, care=True)
+                self.assertEqual(client.targets, [])
+                self.assertGreater(min(
+                    max(abs(x - at[0]), abs(y - at[1]))
+                    for x, y in walked for pack in packs for at in pack), 1)
+
+    def test_one_seen_in_company_is_not_let_pass_as_a_lone_one(self):
+        client, task, _ = self._standing_pack_trip()
+        task._let_go = frozenset({300, 301}), time.monotonic() + 30
+        path, now = client.state.map.path, time.monotonic()
+        lone = [(3, 12, 9, MapObject(3, 1, 0, 0, name="orc", target_id=300, target_hp=100))]
+        task._sighted = {300: (path, 12, 9, now)}
+        task._let_lone_pass(client, lone)
+        self.assertEqual(task._halo_yield, {300})
+        # Its companion shows, then a wall hides it again: the halo is back.
+        task._sighted[301] = path, 14, 9, now
+        task._let_lone_pass(client, lone)
+        self.assertEqual(task._halo_yield, set())
+        # Two that stand far apart keep no company.
+        task._sighted[301] = path, 20, 9, now
+        task._let_lone_pass(client, lone)
+        self.assertEqual(task._halo_yield, {300})
+
+    def test_a_pack_too_big_to_fight_is_not_fought_in_part(self):
+        client, task, _ = self._standing_pack_trip()
+        task.navigation.graph.monster_levels.update(
+            {"orc captain": 1, "orc warlord": 1})
+        task.navigation.route = [MapEdge("/test", "/bed", 12, 2)]
+        task._let_go = frozenset({300, 301, 302}), time.monotonic() + 30
+        asyncio.run(task._defend_while_navigating(client))
+        path, x, y, seen = task._sighted[300]
+        for hidden, fights in (((path, x + 3, y, seen), False),
+                               ((path, x + 9, y + 9, seen), True)):
+            with self.subTest(fights=fights):
+                task._pack_way = frozenset()
+                task._sighted[302] = hidden
+                asyncio.run(task._defend_while_navigating(client))
+                self.assertEqual(bool(task._pack_way), fights)
 
     def test_a_pack_that_did_not_turn_her_round_is_still_avoided(self):
         for turned, fights in (({300, 301}, True), ({300}, False), (set(), False)):
