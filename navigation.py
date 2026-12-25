@@ -7505,11 +7505,13 @@ class NavigateThenTask(BotTask):
         # A farm circuit's town trip that goes home first by rod when the
         # trip from her savebed is the shorter (recall_first_walk): the farm
         # task whose recall bookkeeping it uses, None once that is settled.
-        # Whether the circuit considered it; its stage ("compare", "recall",
+        # Whether the circuit considered it; whether it is an urgent trip
+        # that found no route (_cut_off); its stage ("compare", "recall",
         # "busy"); the map it was armed on; the comparison on the worker;
         # since when a recall it chose waits for her rod.
         self.recall_first: FarmTask | None = None
         self._recall_first_armed = False
+        self._recall_first_cut_off = False
         self._recall_first_stage = ""
         self._recall_first_map = ""
         self._recall_first_plans: BackgroundPlans | None = None
@@ -10708,7 +10710,8 @@ class NavigateThenTask(BotTask):
         apartment bed from her recorded return, none recorded: no
         comparison). She holds meanwhile, as for the trip's own first plan,
         and a path the trip had sent is stopped. An essential or critical
-        trip is never compared: it never waits behind the worker. When the trip
+        trip never waits behind the worker: it walks, and is compared only
+        once it has no route from where she stands (_cut_off). When the trip
         from her savebed is the shorter by more than the recall costs her,
         she recalls home (FarmTask.start_recall_home, recorded as
         errand-recall once it lands), as soon as her rod may fire and for
@@ -10728,15 +10731,14 @@ class NavigateThenTask(BotTask):
             # Landed, the trip plans again from her savebed; otherwise it
             # walks on from here.
             return False
+        if self.navigation._urgent() and not self._recall_first_cut_off:
+            return False
         here = client.state.map.path
         home = _savebed_of(client, self.navigation.graph)
         origin = _recall_first_origin(client, home)
         if (home is None or origin is None or here == home[0] or
                 here == self.navigation.destination or
                 (self._recall_first_map and here != self._recall_first_map) or
-                # An essential or critical trip (food, the cure) never
-                # waits behind the worker (_plan_off_loop): it walks.
-                self.navigation._urgent() or
                 FarmTask.home_recall_rod(client) is None):
             self._settle_recall_first()
             return False
@@ -10769,6 +10771,23 @@ class NavigateThenTask(BotTask):
             self._settle_recall_first()
             return False
         await self._hold_for_recall_home(client, farm)
+        return True
+
+    def _cut_off(self) -> bool:
+        """Whether an urgent trip that failed for want of a route from
+        where she stands is now compared with the trip from her savebed
+        (_tick_recall_first), once a trip. Live, on 2026-12-25, every way
+        out of the sewers she farmed crossed maps such a trip avoids: her
+        cure trips failed at once for over two hours, with a ready rod of
+        word of recall in her pack."""
+        error = self.navigation.error
+        if (self.recall_first is None or self._recall_first_cut_off or
+                not self.navigation._urgent() or not (
+                    error.startswith("no component route") or
+                    strict_route_refused(error))):
+            return False
+        self._recall_first_cut_off = True
+        FarmCircuitTask._start_again(self.navigation)
         return True
 
     async def _stop_sent_path(self, client: AtrinikClient) -> None:
@@ -10821,7 +10840,7 @@ class NavigateThenTask(BotTask):
         navigation = self.navigation
         key = (navigation._plan_key(client), navigation.destination,
                navigation.destination_xy, origin, navigation.strict_safety,
-               navigation.allow_ranged_hazard_fallback,
+               navigation.allow_ranged_hazard_fallback, navigation.essential,
                pack_fragile(client.state))
         verdicts = recall_first_verdicts(client)
         now = time.time()
@@ -10836,7 +10855,9 @@ class NavigateThenTask(BotTask):
             _recall_first_costs, navigation._planning_copy(),
             navigation._planning_copy(), home=origin)
         result = self._recall_first_plans.get(
-            "recall-first", navigation._graph, client, build, key=key)
+            "recall-first", navigation._graph, client, build, key=key,
+            priority=(planner.PRIORITY_FOOD if navigation._urgent()
+                      else planner.PRIORITY_OTHER))
         if result is PLANNING:
             return PLANNING
         if result is None:
@@ -10849,7 +10870,10 @@ class NavigateThenTask(BotTask):
                    home_steps + recall_steps < here_steps)
         if len(verdicts) > 256:
             verdicts.clear()
-        verdicts[key] = (verdict, now)
+        if verdict or not self._recall_first_cut_off:
+            # An urgent trip with no route from her savebed either asks
+            # again on its next try: a passing exclusion may have closed it.
+            verdicts[key] = (verdict, now)
         if verdict:
             recorder = getattr(client, "record_action", None)
             if recorder is not None:
@@ -11012,6 +11036,8 @@ class NavigateThenTask(BotTask):
                     # No route while something is hitting her: stay alive so
                     # the next defensive tick can fight back as a last resort;
                     # the failure surfaces once the contact ends.
+                    return
+                if self._cut_off():
                     return
                 self.fail(self.navigation.error)
             return
@@ -13344,6 +13370,15 @@ def _recall_first_origin(client: AtrinikClient,
     if not back:
         return None
     return back[0], (int(back[1][0]), int(back[1][1]))
+
+
+def recall_first_start(client: AtrinikClient, graph: "WorldGraph") -> str:
+    """The map a walk starts from if it goes home first by rod
+    (recall_first_walk), or "" when it cannot."""
+    origin = _recall_first_origin(client, _savebed_of(client, graph))
+    if origin is None or FarmTask.home_recall_rod(client) is None:
+        return ""
+    return origin[0]
 
 
 def _recall_first_costs(here: "NavigateTask", there: "NavigateTask",
@@ -23256,6 +23291,8 @@ class FarmCircuitTask(BotTask):
                     await client.clear_actions()
                     await client.set_combat(False)
                     self._cure = trip
+                    # Before its first tick, which may find no route.
+                    self._arm_recall_first()
                     await self._cure.tick(client)
                     return
             if self._queue_inventory_capability(
