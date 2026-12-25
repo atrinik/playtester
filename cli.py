@@ -910,7 +910,8 @@ def start_leads(client: Any, args: argparse.Namespace) -> None:
             url, model=str(getattr(args, "interpreter_model", "") or interpreter.DEFAULT_MODEL),
             key_file=getattr(args, "interpreter_key_file", None),
             store=client._memory_store,
-            character=lambda: getattr(client, "_memory_character", "") or "")
+            character=lambda: getattr(client, "_memory_character", "") or "",
+            graph=lambda: getattr(client, "world_graph", None))
     except (local_model.ConfigError, ValueError) as error:
         logging.getLogger(__name__).error("leads off: %s", error)
         return
@@ -944,6 +945,28 @@ def start_journals(client: Any, args: argparse.Namespace, graph: Any) -> None:
         return
     client.journals.start()
     logging.getLogger(__name__).info("journals on: %r", client.journals)
+
+
+def start_thoughts(client: Any, args: argparse.Namespace, graph: Any) -> None:
+    """Start her thoughts (thoughts.py) with the interpreter's endpoint, model
+    and key; off without the interpreter. A bad key file leaves them off with
+    an error, and the game goes on."""
+    from . import interpreter, local_model, thoughts
+
+    url = str(getattr(args, "interpreter_url", "") or "")
+    if not url.strip() or not getattr(getattr(client, "interpreter", None), "active", False):
+        return
+    try:
+        client.thoughts = thoughts.build(
+            url, model=str(getattr(args, "interpreter_model", "") or interpreter.DEFAULT_MODEL),
+            key_file=getattr(args, "interpreter_key_file", None), graph=graph,
+            store=client._memory_store,
+            character=lambda: getattr(client, "_memory_character", "") or "")
+    except (local_model.ConfigError, ValueError) as error:
+        logging.getLogger(__name__).error("thoughts off: %s", error)
+        return
+    client.thoughts.start()
+    logging.getLogger(__name__).info("thoughts on: %r", client.thoughts)
 
 
 def start_pictures(client: Any, args: argparse.Namespace) -> None:
@@ -1060,7 +1083,8 @@ def start_embeddings(client: Any, args: argparse.Namespace,
             key_file=getattr(args, "embed_key_file", None), store=client._memory_store,
             character=lambda: getattr(client, "_memory_character", "") or "",
             terms=embeddings.loop_terms(client, loop),
-            guidance=lambda: guidance.store(client))
+            guidance=lambda: guidance.store(client),
+            maps=lambda: getattr(getattr(client, "world_graph", None), "nodes", None) or ())
     except embeddings.EmbeddingConfigError as error:
         logging.getLogger(__name__).error("embeddings off: %s", error)
         return
@@ -1071,6 +1095,8 @@ def start_embeddings(client: Any, args: argparse.Namespace,
         user = getattr(client, name, None)
         if getattr(user, "active", False) and hasattr(user, "related"):
             user.related = service.related
+    if getattr(getattr(client, "leads", None), "active", False):
+        client.leads.nearest = service.nearest
     service.start()
     logging.getLogger(__name__).info("embeddings on: %s", service.model)
 
@@ -1292,6 +1318,7 @@ async def main_async(args: argparse.Namespace) -> None:
         start_interpreter(client, args)
         start_leads(client, args)
         start_journals(client, args, graph)
+        start_thoughts(client, args, graph)
         start_pictures(client, args)
         start_lessons(client, args)
         start_choices(client, args, engine)
@@ -1362,6 +1389,8 @@ async def main_async(args: argparse.Namespace) -> None:
             client.leads.stop()
         if hasattr(getattr(client, "journals", None), "stop"):
             client.journals.stop()
+        if hasattr(getattr(client, "thoughts", None), "stop"):
+            client.thoughts.stop()
         if hasattr(getattr(client, "pictures", None), "stop"):
             client.pictures.stop()
         if hasattr(getattr(client, "combat_lessons", None), "stop"):

@@ -141,7 +141,7 @@ Selling is `raw-flagged` like dropping: a sold item is gone.
 | `get_equipment` | read | the Equipment panel |
 | `get_quests` | read | formal quests, the journal, unlocks |
 | `get_knowledge` | read | observations, facts, the interpreter's hypotheses (labelled), world knowledge and leads |
-| `get_journal` | read | her own pages (`journals.py`) on a place, person, creature, region or island by name, or the world, its islands and her last diary entries (`diary.py`); her opinion, not confirmed fact |
+| `get_journal` | read | her own pages (`journals.py`) on a place, person, creature, region or island by name, or the world, its islands and her last diary entries (`diary.py`) and thoughts (`thoughts.py`); her opinion, not confirmed fact |
 | `get_reviews` | read | how her last half-days went (`review.py`): figures and the findings that cost most time; with `scene`, one stall in full |
 | `get_metrics` | read | the Prometheus exposition (optionally by name prefix), optionally the day's trends |
 | `get_recent_activity` | read | newest actions, decisions, system and game messages, post-mortems |

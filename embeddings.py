@@ -60,10 +60,11 @@ private-term set (client.feedback_private_terms: account, password,
 access code, host, certificate pin, character, party and every player she
 has seen; the persona's name kept, as sera_chat does), read on the event
 loop, before it is sent or stored. A text the screen cannot clean is not
-embedded. Long token-like runs (``SECRETISH``) and the endpoint's own key
-are replaced too. The key is read once from an owner-only file (the
-interpreter's rules: 0400 or 0600, at most 4 KiB) and sent only in the
-Authorization header (local_model.py: no proxy, no redirect).
+embedded. Long token-like runs (``SECRETISH``, unless the world's own map
+paths hold exactly that run) and the endpoint's own key are replaced too.
+The key is read once from an owner-only file (the interpreter's rules: 0400
+or 0600, at most 4 KiB) and sent only in the Authorization header
+(local_model.py: no proxy, no redirect).
 """
 
 from __future__ import annotations
@@ -84,7 +85,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Iterable, Sequence
+from typing import Any, Callable, Collection, Iterable, Sequence
 
 from . import local_model
 from .local_model import Refused, RetryableError, Transport, urllib_transport
@@ -196,15 +197,23 @@ def plain(text: Any) -> str:
     return _SPACE.sub(" ", _MARKUP.sub("", str(text or ""))).strip()
 
 
-def _secretish(match: re.Match) -> str:
+def map_runs(paths: Iterable[str]) -> frozenset[str]:
+    """The key-like runs the world's own map paths hold: no secrets."""
+    return frozenset(run for path in paths for run in SECRETISH.findall(path))
+
+
+def _secretish(match: re.Match, known: Collection[str] = ()) -> str:
     run = match.group()
+    if run in known:
+        return run
     digits = sum(ch.isdigit() for ch in run)
     letters = sum(ch.isalpha() for ch in run)
     return SECRET_MARK if digits >= 4 and letters >= 4 else run
 
 
-def scrub(text: str) -> str:
-    return SECRETISH.sub(_secretish, text)
+def scrub(text: str, known: Collection[str] = ()) -> str:
+    """``text`` without its key-like runs; one in ``known`` (map_runs) stays."""
+    return SECRETISH.sub(lambda match: _secretish(match, known), text)
 
 
 def chunks(text: str, size: int = TEXT_CHARS, limit: int = CHUNKS) -> list[str]:
@@ -294,15 +303,17 @@ class Screen:
     """Her private terms (and the endpoint key) out of a text, as
     sera_chat.screen_for does: controls.Screen, the persona's name kept.
     ``clean`` gives None for a text the screen cannot clean or too short
-    to mean anything."""
+    to mean anything. ``known``: the runs scrub leaves in (map_runs)."""
 
-    def __init__(self, terms: Iterable[str], extra: Iterable[str] = ()):
+    def __init__(self, terms: Iterable[str], extra: Iterable[str] = (),
+                 known: Collection[str] = ()):
         from .controls import Screen as ControlsScreen
         from .feedback import fold
 
         keep = PERSONA.casefold()
         names = [term for term in terms if term and fold(term) != keep]
         self.screen = ControlsScreen([*names, *(term for term in extra if term)])
+        self.known = known
 
     def clean(self, text: Any, limit: int = TEXT_CHARS) -> str | None:
         from .controls import WITHHELD
@@ -313,7 +324,7 @@ class Screen:
         screened = self.screen.text(value)
         if WITHHELD in screened:
             return None
-        screened = scrub(screened)[:limit].strip()
+        screened = scrub(screened, self.known)[:limit].strip()
         return screened if len(screened) >= MIN_TEXT else None
 
     def name(self, text: Any, limit: int = 120) -> str:
@@ -325,7 +336,7 @@ class Screen:
         if not value:
             return ""
         screened = self.screen.text(value)
-        return "" if WITHHELD in screened else scrub(screened)[:limit].strip()
+        return "" if WITHHELD in screened else scrub(screened, self.known)[:limit].strip()
 
 
 @dataclass(frozen=True)
@@ -567,6 +578,8 @@ class _Query:
     asked_at: float
     # After this (clock) its caller has stopped waiting: never sent.
     deadline: float = float("inf")
+    # Score these names instead of her stored items (``nearest``).
+    names: tuple[str, ...] = ()
 
 
 def _done(future: concurrent.futures.Future, value: Any) -> None:
@@ -588,6 +601,7 @@ class Embeddings:
                  character: Callable[[], str] = lambda: "",
                  terms: Callable[[], Iterable[str]] | None = None,
                  guidance: Callable[[], Any] = lambda: None,
+                 maps: Callable[[], Collection[str]] = tuple,
                  transport: Transport = urllib_transport,
                  clock: Callable[[], float] = time.time,
                  timeout: float = REQUEST_TIMEOUT, batch: int = BATCH,
@@ -598,6 +612,9 @@ class Embeddings:
         self.__key = key
         self.store, self.character, self.guidance = store, character, guidance
         self.terms = terms
+        # The world's map paths, and their runs (map_runs), by their number.
+        self.maps = maps
+        self._map_runs: tuple[int, frozenset[str]] = (0, frozenset())
         self.transport, self.clock, self.timeout = transport, clock, timeout
         self.batch = max(1, int(batch))
         self.sweep_seconds, self.sweep_budget = sweep_seconds, max(1, int(sweep_budget))
@@ -616,6 +633,7 @@ class Embeddings:
         self._verdicts: collections.OrderedDict[tuple, tuple] = collections.OrderedDict()
         self._asked: collections.OrderedDict[tuple, float] = collections.OrderedDict()
         self._query_cache: collections.OrderedDict[str, array.array] = collections.OrderedDict()
+        self._name_vectors: dict[str, array.array] = {}
         self._refused: set[str] = set()
         self._held: set[tuple[int, int]] = set()
         self._screen: tuple[float, Screen | None] = (float("-inf"), None)
@@ -687,14 +705,17 @@ class Embeddings:
     def submit(self, text: str, kinds: Iterable[str], *, limit: int = 8,
                role: str = "query", min_score: float = 0.0,
                exclude: Iterable[tuple[str, str]] = (),
-               timeout: float | None = None) -> concurrent.futures.Future:
+               timeout: float | None = None,
+               names: Iterable[str] = ()) -> concurrent.futures.Future:
         """Queue one search; its future gets the hits, or None (off, down,
         a full queue, a refused text or an endpoint error). After
         ``timeout`` the query is dropped unsent: its caller stopped
         waiting."""
         future: concurrent.futures.Future = concurrent.futures.Future()
         wanted = tuple(kind for kind in KINDS if kind in set(kinds))
-        if not self.active or not str(text or "").strip() or not wanted or self.down():
+        names = tuple(names)
+        if not self.active or not str(text or "").strip() or \
+                not (wanted or names) or self.down():
             _done(future, None)
             return future
         now = self.clock()
@@ -706,7 +727,7 @@ class Embeddings:
                 self.dropped += 1
             self._queries.append(_Query(str(text), wanted, max(1, min(int(limit), 50)),
                                         role, float(min_score), frozenset(exclude), future,
-                                        now, deadline))
+                                        now, deadline, names))
         for query in dropped:
             _done(query.future, None)
         self._wake.set()
@@ -735,6 +756,19 @@ class Embeddings:
             return None
         future = self.submit(text, kinds, limit=limit, role=role, min_score=min_score,
                              exclude=exclude, timeout=timeout)
+        try:
+            return future.result(timeout)
+        except (concurrent.futures.TimeoutError, concurrent.futures.CancelledError):
+            future.cancel()
+            return None
+
+    def nearest(self, text: str, names: Iterable[str], *, limit: int = 5,
+                timeout: float = REQUEST_TIMEOUT) -> list[str] | None:
+        """The ``limit`` of ``names`` (places and people of the world) closest
+        in meaning to ``text``; None when off or on any failure. Blocks its
+        thread as ``search`` does."""
+        _refuse_on_loop("nearest")
+        future = self.submit(text, (), limit=limit, timeout=timeout, names=names)
         try:
             return future.result(timeout)
         except (concurrent.futures.TimeoutError, concurrent.futures.CancelledError):
@@ -974,7 +1008,10 @@ class Embeddings:
         except Exception as error:
             raise Refused(f"her private terms are unreadable ({type(error).__name__})"
                           ) from None
-        found = Screen(terms, [self.__key])
+        maps = self.maps() or ()
+        if len(maps) != self._map_runs[0]:
+            self._map_runs = (len(maps), map_runs(list(maps)))
+        found = Screen(terms, [self.__key], self._map_runs[1])
         self._screen = (time.monotonic(), found)
         return found
 
@@ -1077,9 +1114,25 @@ class Embeddings:
         for index, vector in vectors.items():
             query = queries[index]
             self.searches += 1
+            if query.names:
+                _done(query.future, self._closest(vector, query.names, query.limit, screen))
+                continue
             hits = self._score(memory, character, vector, query.kinds, query.limit,
                                query.min_score, query.exclude)
             _done(query.future, self._rescreen(hits, screen))
+
+    def _closest(self, vector: array.array, names: Sequence[str], limit: int,
+                 screen: Screen) -> list[str]:
+        """The names closest to ``vector``. Their vectors stay in memory; a
+        name her screen changes (a player's too) is left out."""
+        names = [name for name in names if screen.name(name) == name]
+        fresh = [name for name in names if name not in self._name_vectors]
+        if fresh:
+            self._name_vectors.update(zip(fresh, self.embed(
+                [model_input(self.model, name) for name in fresh])))
+            self._ok()
+        return sorted(names, key=lambda name: (
+            -similarity(vector, self._name_vectors[name]), name))[:limit]
 
     @staticmethod
     def _rescreen(hits: list[dict[str, Any]], screen: Screen) -> list[dict[str, Any]]:
@@ -1398,7 +1451,8 @@ def build(url: str, *, model: str = DEFAULT_MODEL, key_file: Path | None = None,
           store: Callable[[], Any] | None = None,
           character: Callable[[], str] = lambda: "",
           terms: Callable[[], Iterable[str]] | None = None,
-          guidance: Callable[[], Any] = lambda: None) -> Embeddings:
+          guidance: Callable[[], Any] = lambda: None,
+          maps: Callable[[], Collection[str]] = tuple) -> Embeddings:
     """The service the configuration asks for: off with no URL. Raises
     EmbeddingConfigError for an unusable URL or key file."""
     if not str(url or "").strip():
@@ -1406,7 +1460,7 @@ def build(url: str, *, model: str = DEFAULT_MODEL, key_file: Path | None = None,
     key = (local_model.read_key_file(key_file, label="embedding", error=EmbeddingConfigError)
            if key_file is not None else "")
     return Embeddings(url, model=model, key=key, store=store, character=character,
-                      terms=terms, guidance=guidance)
+                      terms=terms, guidance=guidance, maps=maps)
 
 
 def service(client: Any) -> Embeddings:

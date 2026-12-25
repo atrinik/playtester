@@ -226,6 +226,15 @@ def _journal_status(client: Any) -> dict[str, Any]:
         return {"active": False}
 
 
+def _thought_status(client: Any) -> dict[str, Any]:
+    """The counters of her thoughts (thoughts.py), or off."""
+    thinker = getattr(client, "thoughts", None)
+    try:
+        return thinker.status() if thinker is not None else {"active": False}
+    except Exception:
+        return {"active": False}
+
+
 def _picture_status(client: Any) -> dict[str, Any]:
     """The picture maker's counters (pictures.py), or off."""
     maker = getattr(client, "pictures", None)
@@ -2047,18 +2056,22 @@ class WebControlServer:
             # ?name=TEXT (which may be empty)&limit=N, the few pages about
             # it and the names of the others (Sera's chat tool). With them
             # her diary (diary.py), newest first: &diary=N entries, or the
-            # last three with an empty name.
+            # last three with an empty name; and her newest thoughts
+            # (thoughts.py), as many as entries with an empty name.
             params = parse_qs(query, keep_blank_values=True)
             character = getattr(self.client, "_memory_character", "")
             memory = self.client._memory_store() if character else None
 
             def read() -> bytes:
                 pages, entries, total, drawn, busy = [], [], 0, {}, False
+                thoughts: list[dict[str, Any]] = []
                 try:
                     if memory is not None:
                         pages = memory.journals(character, timeout=KNOWLEDGE_READ_TIMEOUT)
                         entries = memory.diary(character, limit=_limit(params, "diary", 60),
                                                timeout=KNOWLEDGE_READ_TIMEOUT)
+                        thoughts = memory.thoughts(character, limit=30,
+                                                   timeout=KNOWLEDGE_READ_TIMEOUT)
                         total = memory.diary_count(character, timeout=KNOWLEDGE_READ_TIMEOUT)
                         files = pictures.kept(memory.path.parent / "pictures")
                         drawn = {key: one["file"] for key, one in memory.pictures(
@@ -2074,10 +2087,12 @@ class WebControlServer:
                     answer["diary"], answer["diary_total"] = entries, total
                     # Drawn from her imagination: a page's key, or diary:ID.
                     answer["pictures"] = drawn
+                    answer["thoughts"] = thoughts
                 elif not params["name"][0].strip():
-                    answer["diary"] = entries[:3]
+                    answer["diary"], answer["thoughts"] = entries[:3], thoughts[:3]
                 return _json_bytes({**answer, "busy": busy,
                                     "writer": _journal_status(self.client),
+                                    "thinker": _thought_status(self.client),
                                     "painter": _picture_status(self.client)})
 
             await self._reply(writer, 200, await asyncio.to_thread(read))

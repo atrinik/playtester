@@ -782,6 +782,181 @@ def _place(name, *ways, difficulty=1):
     return type("Node", (), {"name": name, "difficulty": difficulty, "edges": edges})()
 
 
+class LeadNameTests(unittest.TestCase):
+    """What a lead means: by rule (curiosity.Places), else asked once of the
+    model among the closest names (leads.LeadReader)."""
+
+    def setUp(self):
+        from . import curiosity, leads, local_model
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.client = _KnowledgeClient(directory.name)
+        self.client.config = type("Config", (), {"curiosity": True})()
+        self.client.state.stats["level"] = 20
+        self.now = [1_000_000.0]
+        self.client.curiosity = curiosity.Curiosity(clock=lambda: self.now[0])
+        here = self.client.state.map.path
+        self.graph = _Graph("", [
+            ("/fern", 3, 4, "Mira Holt", "/i.xml"), ("/fern", 9, 9, "Guard", "/i.xml"),
+            ("/ashby", 9, 9, "Guard", "/i.xml")], {
+            here: _place("Start", "/fern", "/ashby", "/cave", "/moss", "/peak"),
+            "/fern": _place("Fern"), "/ashby": _place("The City of Ashby"),
+            "/cave": _place("Lantern Cave"), "/sewer": _place("Fern Sewers"),
+            "/moss": _place("Moss Island"), "/peak": _place("Dragon Peak", difficulty=90),
+            "/w1": _place("World"), "/lost": _place("Unreached Vale")})
+        self.sent, self.replies, self.near = [], [], []
+
+        def transport(url, headers, body, timeout):
+            import json
+            self.sent.append(json.loads(body))
+            return 200, _completion(json.dumps({"name": self.replies.pop(0)}))
+
+        def nearest(text, names, *, limit):
+            self.near.append((text, dict(names)))
+            return list(names)[:limit]
+
+        self.reader = leads.LeadReader(
+            "http://models.lab:11434/v1", model="fast", store=lambda: self.client.memory,
+            character=lambda: "Sera", transport=transport, clock=lambda: self.now[0],
+            gate=local_model.BackgroundGate(clock=lambda: self.now[0]),
+            graph=lambda: self.graph)
+        self.reader.nearest = nearest
+
+    def lead(self, subject, detail="", kind="place", status="unresolved", **more):
+        memory = self.client.memory
+        lead_id, _ = memory.record_lead("Sera", {
+            "kind": kind, "subject": subject, "detail": detail, **more}, cap=50)
+        if status != "open":
+            memory.set_leads_status("Sera", [(lead_id, status, "names no map")])
+        return lead_id
+
+    def row(self, lead_id):
+        return next(row for row in self.client.memory.leads("Sera", limit=50)
+                    if row["id"] == lead_id)
+
+    def turn(self):
+        self.now[0] += self.reader.pace
+        return self.reader.step()
+
+    def test_a_longer_subject_names_the_one_name_it_holds(self):
+        from . import curiosity
+        places = curiosity.Places(self.graph)
+        for subject, name in (
+                ("Mira Holt the weaver", "Mira Holt"), ("see Mira Holt", "Mira Holt"),
+                ("Fern, The City of Ashby", "Fern"), ("The City of Ashby, Fern", "Ashby"),
+                ("Fern on Moss Island", "Fern"), ("sail to Fern", "Fern"),
+                ("a well below Fern Sewers", ""), ("Fern sewer system", ""),
+                ("north of Fern", ""), ("Fern's mayor", ""), ("Fernando", ""),
+                ("the fern in the pot", ""), ("Guard at the gate", ""),
+                ("World of wonders", ""), ("ready to go", "")):
+            self.assertEqual(places.name_in(subject), name, subject)
+            self.assertEqual(curiosity.read_lead(places, {"subject": subject}), name, subject)
+        # A name two people share is refused, whatever a model said.
+        self.assertEqual(curiosity.read_lead(
+            places, {"subject": "Guard", "read_as": "Fern"}), "")
+
+    def test_the_model_reads_an_unresolved_lead_once(self):
+        lead = self.lead("cave with the lanterns",
+                         "Beware the cave of Lanterns.", source_name="Guard")
+        self.replies = ["Lantern Cave"]
+        self.turn()
+        (text, names), = self.near
+        self.assertEqual(text, "cave with the lanterns. Beware the cave of Lanterns.")
+        self.assertEqual(names["Mira Holt"], "person")
+        self.assertEqual(names["Lantern Cave"], "place")
+        self.assertFalse({"Guard", "World"} & set(names))
+        schema = self.sent[0]["response_format"]["json_schema"]
+        self.assertTrue(schema["strict"])
+        enum = schema["schema"]["properties"]["name"]["enum"]
+        self.assertEqual((len(enum), enum[-1]), (6, "none"))
+        row = self.row(lead)
+        self.assertEqual((row["read_as"], row["status"], row["note"]),
+                         ("Lantern Cave", "open", ""))
+        self.assertEqual(self.reader.status()["named"], 1)
+        # Never asked about again.
+        self.turn()
+        self.assertEqual(len(self.sent), 1)
+
+    def test_a_phrase_and_a_name_the_text_does_not_hold_end_as_none(self):
+        leads = [self.lead("ready to go", "Tell me when you are ready to go.", "quest"),
+                 self.lead("the old tower", "The old tower fell long ago.")]
+        self.replies = ["none", "Lantern Cave"]
+        for _ in range(4):
+            self.turn()
+        self.assertEqual(len(self.sent), 2)
+        for lead in leads:
+            row = self.row(lead)
+            self.assertEqual((row["read_as"], row["status"]), ("", "unresolved"))
+
+    def test_a_rule_needs_no_model_and_an_item_is_never_asked_about(self):
+        ruled = self.lead("Mira Holt the weaver")
+        item = self.lead("silver lantern", kind="item")
+        self.turn()
+        self.turn()
+        self.assertEqual((self.sent, self.near), ([], []))
+        self.assertEqual((self.row(ruled)["read_as"], self.row(ruled)["status"]),
+                         ("Mira Holt", "open"))
+        self.assertIsNone(self.row(item)["read_as"])
+
+    def test_it_is_off_without_embeddings_and_asks_later_while_they_are_down(self):
+        lead = self.lead("cave with the lanterns", "The cave of Lanterns.")
+        nearest, self.reader.nearest = self.reader.nearest, None
+        self.turn()
+        self.reader.nearest = lambda *_, **__: None
+        self.turn()
+        self.assertEqual(self.sent, [])
+        self.assertIsNone(self.row(lead)["read_as"])
+        self.reader.nearest, self.replies = nearest, ["Lantern Cave"]
+        self.turn()
+        self.assertEqual(self.row(lead)["read_as"], "Lantern Cave")
+
+    def test_a_pick_counts_only_when_the_text_holds_the_name(self):
+        from . import leads
+        for subject, detail, name, kind, held in (
+                ("the weaver", "Ask Mira for thread.", "Mira Holt", "person", True),
+                ("the weaver", "Ask the weaver for thread.", "Mira Holt", "person", False),
+                ("Moss", "Sail to Moss.", "Moss Island", "place", True),
+                ("moss", "Moss grows on it; green moss.", "Lantern Cave", "place", False),
+                ("a lantern", "Bring a lantern.", "Lantern Cave", "place", False),
+                ("lanterns cave", "Find it.", "Lantern Cave", "place", True)):
+            self.assertIs(leads.holds_name({"subject": subject, "detail": detail}, name, kind),
+                          held, (subject, detail, name))
+
+    def test_an_errand_to_what_a_lead_means_passes_the_same_checks(self):
+        from . import curiosity
+        memory = self.client.memory
+        peak, cave = self.lead("the high place"), self.lead("the lit hole")
+        memory.set_leads_read_as("Sera", [(peak, "Dragon Peak"), (cave, "Lantern Cave")])
+        refused = []
+
+        def usable(path):
+            refused.append(path)
+            return False
+        # The peak is above her level: the owner's rules are not even asked.
+        self.assertIsNone(curiosity.next_errand(self.client, self.graph, usable))
+        self.assertEqual(refused, ["/cave"])
+        self.now[0] += curiosity.ERRAND_RECHECK_SECONDS
+        lead, path, _ = curiosity.next_errand(self.client, self.graph, lambda path: True)
+        self.assertEqual((lead["id"], path), (cave, "/cave"))
+
+    def test_an_errand_keeps_what_a_rule_read(self):
+        from . import curiosity
+        lead = self.lead("Mira Holt the weaver", status="open")
+        _, path, xy = curiosity.next_errand(self.client, self.graph, lambda path: True)
+        self.assertEqual((path, xy), ("/fern", (3, 4)))
+        self.assertEqual(self.row(lead)["read_as"], "Mira Holt")
+
+    def test_a_memory_from_before_gets_the_column(self):
+        from .memory import BotMemory
+        lead = self.lead("Old Mill")
+        path = self.client.memory.path
+        with sqlite3.connect(path) as db:
+            db.execute("ALTER TABLE knowledge_leads DROP COLUMN read_as")
+        self.client.memory = BotMemory(path, server=self.client.memory.server,
+                                       account=self.client.memory.account)
+        self.assertIsNone(self.row(lead)["read_as"])
+
+
 class CuriosityTests(unittest.TestCase):
     """Short outings to learn the world, within limits (curiosity.py)."""
 

@@ -87,8 +87,8 @@ TOWN_PAUSE_SECONDS = 30.0
 TRIP_MONEY_SECONDS = 120.0
 MODELS_SECONDS = 600.0
 # The clients' model users, and the counters each one's status() may have.
-MODEL_USERS = ("interpreter", "leads", "journals", "pictures", "combat_lessons",
-               "choices", "embeddings", "owner_chat", "reviewer")
+MODEL_USERS = ("interpreter", "leads", "journals", "thoughts", "pictures",
+               "combat_lessons", "choices", "embeddings", "owner_chat", "reviewer")
 MODEL_COUNTERS = ("sent", "answered", "no_answer", "errors")
 
 # Writing.

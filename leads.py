@@ -32,6 +32,13 @@ the text's own words about it as the detail.
   are suggestions: the dashboard and the Sera chat show them under "leads",
   choices see them as related text, and an errand (curiosity.py) may take
   one up only within her safety rules.
+- **What a lead means.** Between texts, a lead whose subject names no map or
+  NPC as the game writes it (``unresolved``, curiosity.next_errand) is asked
+  about once: embeddings.py finds the ``NEAREST_NAMES`` closest names, and
+  the model picks one or "none". The pick counts only when the text itself
+  holds that name (``holds_name``), and is kept with the lead
+  (``read_as``); an errand to it passes every rule any errand does. Off
+  without embeddings.
 - **Private.** Leads stay in her memory, like the knowledge they come from; nothing on the public feedback path reads them.
 """
 
@@ -80,6 +87,9 @@ DETAIL_CHARACTERS = 300
 # (diary.py) took their place on 2026-12-24; the diary still shows them.
 DIGEST_CAP = 90
 ERROR_LIMIT = 160
+# The names of maps and NPCs the model picks from for one lead.
+NEAREST_NAMES = 5
+NO_NAME = "none"
 
 SYSTEM_PROMPT = (
     "You read one text from a fantasy role-playing game, as a player's notes: what "
@@ -117,6 +127,14 @@ RESPONSE_SCHEMA = {
                 "kind": {"type": "string", "enum": list(LEAD_KINDS)},
                 "subject": {"type": "string"}}}}},
 }
+NAME_PROMPT = (
+    "A player of a fantasy role-playing game noted something from a text she heard or "
+    "read. Decide which one of the listed places and people of the game the note itself "
+    "is about: the same place or person under another wording, or the person the text "
+    "tells her to go to. Answer \"none\" when no listed name is that place or person. "
+    "Most notes are about a thing, a task, a creature or an unnamed spot: then the "
+    "answer is \"none\". A name that is only alike, or only in the same area, is "
+    "\"none\". Answer with JSON only: {\"name\": \"<one listed name, or none>\"}.")
 _SPACE = re.compile(r"\s+")
 # Texts that never hold a lead, by the words the server itself writes: a
 # book's list of creatures or of a path's spells (classic readable.c), and
@@ -248,6 +266,64 @@ def build_request(model: str, row: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def name_request(model: str, lead: dict[str, Any], names: dict[str, str],
+                 heard_on: str = "") -> dict[str, Any]:
+    """Which of ``names`` (each "place" or "person") a lead is about."""
+    note = {"note": str(lead.get("subject") or ""), "text": str(lead.get("detail") or ""),
+            "from": str(lead.get("source_name") or ""), "read_at": heard_on,
+            "names": [{"name": name, "is": kind} for name, kind in names.items()]}
+    return {
+        "model": model,
+        "messages": [{"role": "system", "content": NAME_PROMPT},
+                     {"role": "user", "content": json.dumps(note, ensure_ascii=False)}],
+        "temperature": 0,
+        "max_tokens": MAX_TOKENS,
+        "stream": False,
+        "response_format": {"type": "json_schema", "json_schema": {
+            "name": "name", "strict": True, "schema": {
+                "type": "object", "additionalProperties": False, "required": ["name"],
+                "properties": {"name": {"type": "string",
+                                        "enum": [*names, NO_NAME]}}}}},
+    }
+
+
+_NAME_WORD = re.compile(r"\w+(?:'(?!s\b)\w+)*(?:'s\b)?")
+# Words of a name that name nothing, and those a text may leave out.
+_SMALL_WORDS = frozenset("the of in an a under below on at".split())
+_PLACE_WORDS = frozenset("island city town village".split())
+
+
+def _name_words(text: str) -> list[str]:
+    """The words of a text without "'s" and a plural's "s"."""
+    words = (word.removesuffix("'s")
+             for word in _NAME_WORD.findall(text.replace("\u2019", "'")))
+    return [word[:-1] if len(word) > 3 and word.endswith("s") and not word.endswith("ss")
+            else word for word in words]
+
+
+def holds_name(lead: dict[str, Any], name: str, kind: str) -> bool:
+    """Whether a lead's own words hold the name the model picked: a small
+    model picks a name that is only alike far too often. Of a person, the
+    first or the last name; of a place, every word ("mushrooms cave",
+    "Moss" for Moss Island), one of them written as a name when only
+    one is there. Who said it counts for a place ("my cellar")."""
+    text = f"{lead.get('subject') or ''} . {lead.get('detail') or ''}"
+    if kind == "place" and lead.get("source_kind") == knowledge.NPC:
+        text += f" . {lead.get('source_name') or ''}"
+    words = _name_words(text)
+    said = {word.casefold() for word in words}
+    written = {word.casefold() for word in words if word[:1].isupper()}
+    mine = [word.casefold() for word in _name_words(name)
+            if word.casefold() not in _SMALL_WORDS]
+    if not mine:
+        return False
+    if kind == "person":
+        return mine[0] in written or mine[-1] in written
+    there = [word for word in mine if word in said]
+    return (set(mine) - said <= _PLACE_WORDS and
+            (len(there) > 1 or any(word in written for word in there)))
+
+
 def validate(answer: str, row: dict[str, Any]) -> tuple[str, list[dict[str, str]], int]:
     """The summary and the leads an answer gives that pass, and how many
     leads it gave that did not.
@@ -316,7 +392,8 @@ class LeadReader:
                  transport: Transport = urllib_transport,
                  clock: Callable[[], float] = time.time,
                  pace: float = PACE_SECONDS, timeout: float = REQUEST_TIMEOUT,
-                 gate: BackgroundGate = BACKGROUND_GATE):
+                 gate: BackgroundGate = BACKGROUND_GATE,
+                 graph: Callable[[], Any] = lambda: None):
         self.url = endpoint_url(url)
         self.model = model.strip()
         self.tag = f"leads/{self.model}/{PROMPT_VERSION}"
@@ -325,6 +402,11 @@ class LeadReader:
         self.transport, self.clock = transport, clock
         self.pace, self.timeout = pace, timeout
         self.gate = gate
+        # The world graph, and the names closest to a text
+        # (embeddings.Embeddings.nearest, set when embeddings are on).
+        self.graph = graph
+        self.nearest: Callable[..., list[str] | None] | None = None
+        self._places: Any = None
         self._wake = threading.Event()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -332,8 +414,9 @@ class LeadReader:
         self.next_at = 0.0
         self.backoff_until: float | None = None
         self._failures = 0
-        self._refusals: dict[int, int] = {}
-        self.sent = self.read = self.leads = self.discarded = 0
+        # By knowledge row, or ("lead", id).
+        self._refusals: dict[Any, int] = {}
+        self.sent = self.read = self.leads = self.discarded = self.named = 0
         self.no_answer = self.errors = 0
         self.last_error, self.last_error_at = "", None
         if public_host(self.url):
@@ -353,7 +436,8 @@ class LeadReader:
         with self._lock:
             return {"active": True, "model": self.model, "tag": self.tag,
                     "sent": self.sent, "read": self.read, "leads": self.leads,
-                    "discarded": self.discarded, "no_answer": self.no_answer,
+                    "discarded": self.discarded, "named": self.named,
+                    "no_answer": self.no_answer,
                     "errors": self.errors,
                     "last_error": self.last_error, "last_error_at": self.last_error_at,
                     "backoff_until": self.backoff_until}
@@ -381,7 +465,8 @@ class LeadReader:
             self._wake.clear()
 
     def step(self) -> float:
-        """One paced turn: the newest unread knowledge row. Returns the seconds until the next turn."""
+        """One paced turn: the newest unread knowledge row, else a lead that
+        names nothing she knows. Returns the seconds until the next turn."""
         now = self.clock()
         if self.backoff_until is not None and now < self.backoff_until:
             return self.backoff_until - now
@@ -394,7 +479,7 @@ class LeadReader:
         rows = memory.knowledge(character, kinds=knowledge.KINDS, unread_by=self.tag,
                                 limit=1, timeout=5.0)
         if not rows:
-            return IDLE_SECONDS
+            return self._name_a_lead(memory, character)
         # The medium node is shared with the lesson reader
         # (local_model.BackgroundGate).
         wait = self.gate.acquire()
@@ -411,6 +496,84 @@ class LeadReader:
         wait = background_wait(self.pace, self.clock() - began)
         self.next_at = self.clock() + wait
         return wait
+
+    def _name_a_lead(self, memory: Any, character: str) -> float:
+        """Ask once what an unresolved lead means (module docstring); the
+        seconds until the next turn."""
+        from . import curiosity
+        graph = self.graph()
+        if self.nearest is None or graph is None:
+            return IDLE_SECONDS
+        lead = next((lead for lead in memory.leads(character, status="unresolved",
+                                                   limit=LEAD_CAP, timeout=5.0)
+                     if lead["read_as"] is None and
+                     lead["kind"] in curiosity.ERRAND_KINDS), None)
+        if lead is None:
+            return IDLE_SECONDS
+        if self._places is None or self._places.graph is not graph or \
+                self._places.size != len(graph.nodes):
+            self._places = curiosity.Places(graph)
+        places = self._places
+        name = curiosity.read_lead(places, lead)
+        names = {} if name or places.shared(lead["subject"]) else \
+            places.names(lead["map"], leave_out=lead["source_name"] or "")
+        if names:
+            near = self.nearest(f"{lead['subject']}. {lead['detail']}", names,
+                                limit=NEAREST_NAMES)
+            if near is None:
+                return IDLE_SECONDS
+            names = {known: names[known] for known in near}
+        if names:
+            wait = self.gate.acquire()
+            if wait:
+                return wait
+            began = self.clock()
+            node = graph.nodes.get(lead["map"])
+            asked = self._ask_name(lead, names, str(getattr(node, "name", "") or ""))
+            self._paced(began)
+            if asked is None:
+                return self.next_at - self.clock()
+            name = asked
+        memory.set_leads_read_as(character, [(lead["id"], name)], timeout=5.0)
+        if name:
+            with self._lock:
+                self.named += 1
+            log.info("leads: a lead is read as %s", name)
+        return max(0.0, self.next_at - self.clock())
+
+    def _ask_name(self, lead: dict[str, Any], names: dict[str, str],
+                  heard_on: str) -> str | None:
+        """The model's pick when the lead's words hold it, "" for none; None
+        to ask again later. Releases the gate (held by the caller)."""
+        key = ("lead", lead["id"])
+        try:
+            with self._lock:
+                self.sent += 1
+            answer = send(self.transport, self.url, self.__key,
+                          name_request(self.model, lead, names, heard_on), self.timeout,
+                          label="leads")
+        except NoAnswer:
+            with self._lock:
+                self.no_answer += 1
+            answer = ""
+        except RetryableError as error:
+            self._error(str(error), backoff=True)
+            return None
+        except Refused as error:
+            self._refusals[key] = self._refusals.get(key, 0) + 1
+            self._error(str(error), backoff=True)
+            if self._refusals[key] < REFUSALS_PER_TEXT:
+                return None
+            del self._refusals[key]
+            return ""
+        finally:
+            self.gate.release()
+        self._ok()
+        try:
+            name = json.loads(answer)["name"]
+        except (ValueError, TypeError, KeyError, RecursionError):
+            return ""
+        return name if name in names and holds_name(lead, name, names[name]) else ""
 
     def _read(self, memory: Any, character: str, row: dict[str, Any]) -> None:
         """Read one row; the gate (held by the caller) is released as soon
@@ -482,10 +645,12 @@ class LeadReader:
 
 
 def build(url: str, *, model: str, key_file: Path | None, store: Callable[[], Any],
-          character: Callable[[], str]) -> "LeadReader | NullLeads":
+          character: Callable[[], str],
+          graph: Callable[[], Any] = lambda: None) -> "LeadReader | NullLeads":
     """The reader the configuration asks for: ``NullLeads`` with no URL.
     Raises local_model.ConfigError for an unusable URL or key file."""
     if not url.strip():
         return NullLeads()
     key = read_key_file(key_file, label="leads") if key_file is not None else ""
-    return LeadReader(url, model=model, key=key, store=store, character=character)
+    return LeadReader(url, model=model, key=key, store=store, character=character,
+                      graph=graph)

@@ -1859,7 +1859,8 @@ worker turns her text into vectors through a local OpenAI-compatible
 endpoint (`POST {url}/v1/embeddings`, default model
 `nomic-embed-text:v1.5`). It uses the same HTTP client as the interpreter
 and the choices (`local_model.post`: no proxy, no redirect, the key only
-in the `Authorization` header). Four features read the vectors. **Without
+in the `Authorization` header). Four features read the vectors, and the lead
+reader asks for the names closest to a lead (`nearest`, 4.17). **Without
 a URL each of them behaves exactly as it did before**: no thread starts,
 nothing is sent, no request changes, and every draft is queued as before.
 
@@ -1914,8 +1915,10 @@ certificate pin, character, party and every player she has seen; read
 again every 5 s). Each term becomes `<player>`, as in `controls.Screen`,
 but the persona "Sera" is kept. The endpoint key is screened too. Any run
 of 32 or more key-like characters with 4 digits and 4 letters becomes
-`<secret>`. A text the screen cannot clean, or one shorter than 12
-characters, is never embedded. A stored name (a book's title, an NPC's
+`<secret>`, unless a map path of the world graph holds exactly that run
+(until 2026-12-24 nearly half of the situation texts said `<secret>` for their
+map; they are embedded again by themselves, within the sweep's budget). A
+text the screen cannot clean, or one shorter than 12 characters, is never embedded. A stored name (a book's title, an NPC's
 name) is screened in the same way. When the terms cannot be read,
 nothing is sent. Every hit (recall, `related` for the interpreter and the
 choices, and `/api/search`) is screened again with her current terms
@@ -2078,6 +2081,24 @@ tick loop, so no model call blocks movement or combat. Without
 `--interpreter-url` there are no leads.
 It uses the existing keys, so it needs no new gateway key.
 
+**What a lead means.** A text seldom names a place as the game does. First a
+rule reads the subject (`curiosity.Places.name_in`): it may hold one known
+name with a title or where it lies ("Mira the weaver", "Fern, Moss Island",
+"a letter for Mira"). A name that is only part of another thing ("Fern sewer
+system"), beside the place ("north of Fern") or shared by several people or
+places apart is refused. What stays `unresolved` the lead reader asks about
+once, when no text waits: embeddings (4.16) give the 5 names closest to the
+subject and its sentence, among the maps and NPCs that can be walked to from
+where she read it, and the model picks one or "none" under a strict JSON
+schema. A small model picks too eagerly, so the pick counts only when the
+lead's own words hold the name (`leads.holds_name`): a person's first or last
+name, or every word of a place's. The result is kept with the lead (`read_as`;
+empty for none) and the dashboard shows it. The lead is then open again, and
+its errand passes every check below. Without embeddings or the lead reader
+only the rule runs. A replay of her 126 unresolved leads on 2026-12-24: the
+rule read 11, all right; the model 14, one wrong; 101 ended as none, most of
+them things, tasks and phrases, about 17 of them arguably a place she knows.
+
 **Curiosity (`curiosity.py`).** At the safe point between pulls where
 owner hints may run, between tasks, and where a town trip of her farm
 circuit (a bank, a shop, a smith) just ended before she walks back, at
@@ -2105,7 +2126,7 @@ An outing gives up after 90 seconds and never retries a target in the
 same process. `/api/knowledge` `curiosity` counts how often she looked,
 found nothing new near, went, finished and failed (with the reasons).
 
-**Errands.** A lead of kind place or quest (or an older NPC need) whose subject names
+**Errands.** A lead of kind place or quest (or an older NPC need) that names or means
 one map of her world graph, one place or one NPC with an interface, may
 become one walk there, at most one an hour, under the owner hints' trip
 rules and only to a map whose difficulty is at most her level. A town or a
@@ -2263,6 +2284,19 @@ dropped too.
 **Who reads them.** The dashboard's Mind page ("Her diary",
 "People she has met", "Her journal"; docs/DASHBOARD.md), `/api/journals`, and Sera's chat and MCP `get_journal`.
 Nothing that decides what she does, and nothing on the feedback path.
+
+**Her thoughts (`thoughts.py`, memory table `thoughts`).** A line or two on what
+just happened (owner request, 2026-12-24). A rule takes the weightiest event of
+the last 20 minutes: a death, a narrow escape, a new level or a quest trip
+that worked, a trip that failed or an errand that went wrong, someone she met,
+then a book. Signs, ordinary errands and walks that went well get none, and nothing is told twice in a day.
+There is at most one thought every 10 minutes. The interpreter's small model
+gets that one note and says how she feels about it; the same checks drop a
+name or a figure the note does not have. Given all notes of the last hour and
+her earlier thoughts, it spun theories from its own words in a trial on her
+records; with one note alone it did not. It runs wherever the interpreter does,
+needs no key of its own, and shares the background readers' gate. The Mind page
+shows the newest above her diary, and Sera's chat gets the last three.
 
 ### 4.19 Her pictures
 

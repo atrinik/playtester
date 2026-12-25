@@ -524,6 +524,12 @@ body.view-mind .layout, body:not(.view-mind) .mind { display: none; }
 }
 
 /* Her diary and the people she has met (Mind). */
+.m-thoughts { display: grid; gap: .5rem; margin: .2rem 0 1rem; }
+.m-thoughts[hidden] { display: none; }
+.m-thought { margin: 0; border-left: 2px solid var(--gold); padding-left: .6rem; overflow-wrap: anywhere; }
+.mind .m-thought p { margin: 0; font-size: 15px; line-height: 1.5; font-style: italic; max-width: 72ch; }
+.m-thought footer { display: flex; flex-wrap: wrap; align-items: baseline; gap: .2rem .6rem; margin-top: .15rem; font-size: 12px; color: var(--muted); }
+.m-thoughts details .m-thought { margin-top: .7rem; }
 .m-diary-cols { display: grid; gap: 1.2rem; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); }
 .m-diary-list { display: grid; gap: 1rem; align-content: start; justify-items: start; }
 .m-diary-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: .2rem .6rem; }

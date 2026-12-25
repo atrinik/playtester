@@ -36,19 +36,20 @@ and finished.
 **Errands** (``lead_errand``). A lead (leads.py) of kind place, quest or
 NPC need whose subject names a map of her world graph, a place (``Places``:
 a town is many maps with one name) or an NPC with an interface, may become
-one walk there, at most one every
-``ERRAND_SECONDS``, under the owner hints' rules (autoplay: prepared for
-trips, not funding a cure, a ready recall, the map not owner-blocked, its
-residents not out of her league, no recent death or pack failure on the
+one walk there, at most one every ``ERRAND_SECONDS``. The subject may hold
+the name with a title or where it lies ("Mira the weaver", "Fern on Moss
+Island", ``Places.name_in``), or the lead reader may have read it as one
+(``read_as``). The walk is under the owner hints' rules (autoplay: prepared
+for trips, not funding a cure, a ready recall, the map not owner-blocked,
+its residents not out of her league, no recent death or pack failure on the
 way) and only to a map whose difficulty is at most her level: of a place,
 the map she would enter it by. Being anywhere in a place is a visit, for
-every lead that names it. A lead is
-tried once (its status: errand, then visited or failed; open again when no
-safe way leads there from where she is; unresolved when it
-names nothing she can walk to, looked at once more each time the bot
-starts). Her curiosity looks around when she
-arrives. Her rules overrule both: any unsafe state ends the walk as it
-ends any other.
+every lead that names it. A lead is tried once (its status: errand, then
+visited or failed; open again when no safe way leads there from where she
+is; unresolved when it names nothing she can walk to, looked at once more
+each time the bot starts). Her curiosity looks around when she arrives.
+Her rules overrule both: any unsafe state ends the walk as it ends any
+other.
 """
 
 from __future__ import annotations
@@ -94,6 +95,18 @@ ATTACKS_PER_TARGET = 2
 ERRAND_LOOK_ROUTES = 5
 # What map names put before a place's own name ("The City of Greyton").
 _PLACE_PREFIX = re.compile(r"^(?:the )?(?:(?:city|town|village) of )?")
+# The same as a text writes it, inside a subject ("Fern, The City of Ashby").
+_WRITTEN_PREFIX = re.compile(r"^(?:The )?(?:(?:City|Town|Village) of )?")
+# Map names that are no place's own name.
+_NO_NAMES = frozenset({"", "world", "<unnamed>"})
+# What may follow a name a subject holds: its end, a mark, or a word that
+# starts a title or says where it is ("Mira the weaver", "Fern on Moss
+# Island"). Any other word makes another thing of it ("Fern sewer system").
+_AFTER_NAME = re.compile(r"\s*(?:$|[,;:.!?()]|(?:the|of|on|in|at|by|from|near|north|south|east|"
+                         r"west)\b)", re.IGNORECASE)
+# Before a name, these point beside the place, not at it.
+_BESIDE_NAME = re.compile(r"\b(?:(?:north|south|east|west) of|near|outside|beyond|around|past|"
+                          r"behind|above|below|beneath|under)\s+(?:the\s+)?$", re.IGNORECASE)
 _PLAIN_TAGS = frozenset({"message", "response"})
 
 
@@ -607,6 +620,63 @@ class Places:
                 self.named.setdefault(name, []).append(path)
                 self.short.setdefault(_PLACE_PREFIX.sub("", name), set()).add(name)
         self._one: dict[str, bool] = {}
+        # Where the NPCs with an interface stand, by name.
+        self.npcs: dict[str, set[tuple[str, int, int]]] = {}
+        written = {_WRITTEN_PREFIX.sub("", " ".join(str(node.name or "").split()))
+                   for node in graph.nodes.values()}
+        for source, x, y, name, _ in getattr(graph, "dialogue_npcs", ()):
+            self.npcs.setdefault(name.casefold(), set()).add((source, x, y))
+            written.add(name)
+        # Every proper name, the longest first: "Fern Sewers" is not "Fern".
+        names = sorted((name for name in written if name.casefold() not in _NO_NAMES and
+                        name != name.casefold()), key=lambda name: (-len(name), name))
+        self._written = (re.compile(rf"(?<!\w)(?:{'|'.join(map(re.escape, names))})(?!\w|'s)")
+                         if names else None)
+
+    def find(self, subject: str) -> tuple[tuple[str, ...], tuple[int, int] | None] | None:
+        """Where a name is: the one NPC of that name (its map and square),
+        else the maps of the place."""
+        npcs = self.npcs.get(" ".join(subject.split()).casefold(), ())
+        if len(npcs) == 1:
+            source, x, y = next(iter(npcs))
+            return (source,), (x, y)
+        maps = () if npcs else self.maps(subject)
+        return (maps, None) if maps else None
+
+    def shared(self, subject: str) -> bool:
+        """Whether this is a name of several people, or of places apart: no
+        part of it, and no model, can tell which."""
+        name = " ".join(subject.split())
+        folded = name.casefold()
+        return (len(self.npcs.get(folded, ())) > 1 or
+                name != folded and folded in self.named and not self.maps(name))
+
+    def name_in(self, subject: str) -> str:
+        """The one known name a longer subject holds, written as the game
+        writes it, or "": the first, when what follows is its title or where
+        it lies ("Fern, The City of Ashby" is Fern)."""
+        text = " ".join(subject.replace("\u2019", "'").split())
+        match = self._written.search(text) if self._written is not None else None
+        if (match is None or not _AFTER_NAME.match(text, match.end()) or
+                _BESIDE_NAME.search(text[:match.start()]) or
+                self.find(match.group()) is None):
+            return ""
+        return match.group()
+
+    def names(self, heard_on: str, leave_out: str = "") -> dict[str, str]:
+        """The names a text read on the map ``heard_on`` may mean, as the game
+        writes them, to "person" or "place": each says where to go, and the
+        ways from there lead to it. ``leave_out``: who said it."""
+        from .navigation import map_hops
+        near = map_hops(self.graph, heard_on) or self.graph.nodes
+        people = {name: "person" for source, _, _, name, _ in
+                  getattr(self.graph, "dialogue_npcs", ()) if source in near}
+        places = {" ".join(str(self.graph.nodes[path].name or "").split()): "place"
+                  for path in near}
+        people.pop(leave_out, None)
+        return {name: kind for name, kind in sorted({**places, **people}.items())
+                if name.casefold() not in _NO_NAMES and name != name.casefold() and
+                self.find(name) is not None}
 
     def maps(self, subject: str) -> tuple[str, ...]:
         """The maps of the place ``subject`` names, or (): one map of that
@@ -647,24 +717,28 @@ class Places:
         return len(seen) == len(beside)
 
 
+def read_lead(places: Places, lead: dict[str, Any]) -> str:
+    """The name of the map or NPC a lead is about, or "": its subject as
+    written, a known name in it, or what the lead reader read it as
+    (``read_as``, leads.LeadReader)."""
+    subject = " ".join(str(lead.get("subject") or "").split())
+    if not subject:
+        return ""
+    if places.find(subject) is not None:
+        return subject
+    if places.shared(subject):
+        return ""
+    read_as = str(lead.get("read_as") or "")
+    return places.name_in(subject) or (read_as if places.find(read_as) is not None else "")
+
+
 def resolve_lead(graph: Any, lead: dict[str, Any], places: Places | None = None
                  ) -> tuple[tuple[str, ...], tuple[int, int] | None] | None:
-    """Where a lead's subject is: an NPC with an interface (its map and
-    square), else the maps of the place it names; None when ambiguous or
-    unknown."""
-    written = str(lead.get("subject") or "")
-    subject = " ".join(written.split()).casefold()
-    if not subject:
-        return None
-    npcs = {(source, x, y) for source, x, y, name, _ in getattr(graph, "dialogue_npcs", ())
-            if name.casefold() == subject}
-    if len(npcs) == 1:
-        source, x, y = next(iter(npcs))
-        return (source,), (x, y)
-    if npcs:
-        return None
-    maps = (places or Places(graph)).maps(written)
-    return (maps, None) if maps else None
+    """Where the map or NPC a lead is about is (``Places.find``); None when
+    ambiguous or unknown."""
+    places = places or Places(graph)
+    name = read_lead(places, lead)
+    return places.find(name) if name else None
 
 
 def next_errand(client: Any, graph: Any, usable) -> tuple[dict, str, tuple | None] | None:
@@ -696,6 +770,7 @@ def next_errand(client: Any, graph: Any, usable) -> tuple[dict, str, tuple | Non
         cur.places = Places(graph)
     level = int(client.state.stats.get("level", 0) or 0)
     updates: list[tuple[int, str, str]] = []
+    readings: list[tuple[int, str]] = []
     if not cur.reviewed:
         # Leads given up for want of a way, before such ones stayed open.
         try:
@@ -724,6 +799,10 @@ def next_errand(client: Any, graph: Any, usable) -> tuple[dict, str, tuple | Non
             updates.append((lead["id"], "unresolved", "names no map or NPC she knows"))
             continue
         maps, xy = found
+        name = read_lead(cur.places, lead)
+        if name.casefold() != " ".join(str(lead["subject"]).split()).casefold() and \
+                name != lead.get("read_as"):
+            readings.append((lead["id"], name))
         if here in maps:
             updates.append((lead["id"], "visited", f"already on {here}"))
             continue
@@ -740,9 +819,10 @@ def next_errand(client: Any, graph: Any, usable) -> tuple[dict, str, tuple | Non
         if path is not None and _within(graph, path, level) and usable(path):
             chosen = (lead, path, xy)
             break
-    if updates:
+    if updates or readings:
         try:
             memory.set_leads_status(character, updates, timeout=0.25)
+            memory.set_leads_read_as(character, readings, timeout=0.25)
         except Exception:
             log.debug("lead statuses not kept", exc_info=True)
             return chosen

@@ -1886,14 +1886,15 @@ function renderMindCombat() {
 
 // ----- Model calls -----
 function renderMindModels() {
-  const k = mind.knowledge || {}, i = slow.interpreter, c = slow.choices, lead = k.lead_reader, lessons = ((slow.internals || {}).combat || {}).lessons, pages = (mind.journals || {}).writer, art = (mind.journals || {}).painter, chat = mind.sera && mind.sera.status, emb = slow.embeddings, rev = review.writer;
+  const k = mind.knowledge || {}, i = slow.interpreter, c = slow.choices, lead = k.lead_reader, lessons = ((slow.internals || {}).combat || {}).lessons, pages = (mind.journals || {}).writer, art = (mind.journals || {}).painter, mull = (mind.journals || {}).thinker, chat = mind.sera && mind.sera.status, emb = slow.embeddings, rev = review.writer;
   // [who, what it does, its counters]: sent, answered, no answer, errors.
   const users = [
     ["Interpreter", "reads books and signs for facts", i && { active: i.active, model: i.model, sent: i.sent, answered: i.answered, none: i.no_answer, errors: i.errors, errorAt: i.last_error_at, last: i.last_error, extra: i.rejected ? `${i.rejected} turned down` : "" }],
     ["Choices", "picks within her safe bounds", c && { active: c.active, model: c.model, sent: c.sent, answered: c.answered, none: c.dropped, errors: c.errors, errorAt: c.last_error_at, last: c.last_error }],
-    ["Leads", "reads NPC talk and lore for leads", lead && { active: lead.active, model: lead.model, sent: lead.sent, answered: lead.read, none: lead.no_answer, errors: lead.errors, errorAt: lead.last_error_at, last: lead.last_error, extra: `${lead.leads || 0} leads` }],
+    ["Leads", "reads NPC talk and lore for leads", lead && { active: lead.active, model: lead.model, sent: lead.sent, answered: lead.read, none: lead.no_answer, errors: lead.errors, errorAt: lead.last_error_at, last: lead.last_error, extra: `${lead.leads || 0} leads, ${lead.named || 0} read as a place or person` }],
     ["Lessons", "learns from her fights", lessons && { active: lessons.active, model: lessons.model, sent: lessons.sent, answered: Math.max(0, (lessons.sent || 0) - (lessons.no_answer || 0) - (lessons.errors || 0)), none: lessons.no_answer, errors: lessons.errors, errorAt: lessons.last_error_at, last: lessons.last_error, extra: `${lessons.applied || 0} applied` }],
     ["Journal", "writes her diary and pages", pages && { active: pages.active, model: pages.model, sent: pages.sent, answered: pages.written + pages.rejected, none: pages.no_answer, errors: pages.errors, errorAt: pages.last_error_at, last: pages.last_error, extra: `${pages.written || 0} pages, ${pages.entries || 0} diary entries written` }],
+    ["Thoughts", "what she makes of what just happened", mull && { active: mull.active, model: mull.model, sent: mull.sent, answered: mull.answered, none: mull.no_answer, errors: mull.errors, errorAt: mull.last_error_at, last: mull.last_error }],
     ["Pictures", "draws people, lands and days", art && { active: art.active, model: art.model, sent: art.sent, answered: art.answered, none: 0, errors: art.errors, errorAt: art.last_error_at, last: art.last_error, extra: [art.waiting && `${art.waiting} to draw`, art.busy && `painter busy ${art.busy} times`].filter(Boolean).join(", ") }],
     ["Review", "words her half-day reviews", rev && { active: rev.active, model: rev.model, sent: rev.sent, answered: rev.answered, none: rev.no_answer, errors: rev.errors, errorAt: rev.last_error_at, last: rev.last_error, extra: rev.dropped ? `${rev.dropped} sentences dropped` : "" }],
     ["Chat", "answers you in the Sera tab", chat && { active: chat.active, model: chat.model, sent: chat.sent, answered: chat.answered, none: 0, errors: chat.errors, last: chat.last_error }],
@@ -2084,7 +2085,7 @@ function knowledgeModel() {
     const id = `lead:${l.id}`;
     const n = add(id, "lead", l.subject, { status: l.status, leadKind: l.kind });
     n.texts.push({ text: l.detail !== l.subject ? l.detail : "", at: l.updated_at, by: l.model });
-    n.meta.push(`${LEAD_KINDS[l.kind] || l.kind} · ${l.status}${l.note ? ` · ${l.note}` : ""}`);
+    n.meta.push(`${LEAD_KINDS[l.kind] || l.kind} · ${l.status}${l.note ? ` · ${l.note}` : ""}${l.read_as ? ` · read as ${l.read_as}` : ""}`);
     n.at = l.updated_at; n.map = l.map;
     const from = byWorld.get(l.knowledge_id), teller = from && nodes.get(from).kind === "npc";
     readOn(n, l);
@@ -2992,7 +2993,34 @@ function diaryHead(e) {
   if (e.mood) head.append(node("span", `flag ${GOOD_MOODS.includes(e.mood) ? "good" : BAD_MOODS.includes(e.mood) ? "warn" : ""}`.trim(), e.mood));
   return head;
 }
+// ----- Her thoughts (thoughts.py): the last one, the others on request -----
+function renderThoughts() {
+  if (!mind.journals) return;
+  const all = mind.journals.thoughts || [], box = $("#m-thoughts"), sig = JSON.stringify(all.map(t => t.id));
+  if (sig === mind.thoughtSig) return;
+  mind.thoughtSig = sig;
+  box.hidden = !all.length;
+  if (!all.length) return;
+  const wasOpen = !!$("#m-thoughts details[open]");
+  const line = t => {
+    const quote = node("blockquote", "m-thought"), foot = node("footer"), about = clean(t.about);
+    foot.append(node("time", "", when(t.at)));
+    if (t.mood) foot.append(node("span", `flag ${GOOD_MOODS.includes(t.mood) ? "good" : BAD_MOODS.includes(t.mood) ? "warn" : ""}`.trim(), t.mood));
+    foot.append(node("span", "", about.length > 140 ? `${about.slice(0, 139)}…` : about));
+    quote.append(node("p", "", clean(t.text)), foot);
+    return quote;
+  };
+  const parts = [node("small", "muted", "On her mind"), line(all[0])];
+  if (all.length > 1) {
+    const old = node("details", "m-group");
+    old.open = wasOpen;
+    old.append(node("summary", "", `Earlier thoughts (${all.length - 1})`), ...all.slice(1).map(line));
+    parts.push(old);
+  }
+  box.replaceChildren(...parts);
+}
 function renderDiary() {
+  renderThoughts();
   if (!mind.journals) return;
   const all = diaryEntries(), days = all.filter(e => e.kind !== "game"), views = all.filter(e => e.kind === "game");
   const drawn = mind.journals.pictures || {}, sig = JSON.stringify([all.map(e => [e.id, drawn[`diary:${e.id}`]]), diaryOpen.most, mind.journals.diary_total]);

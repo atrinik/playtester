@@ -203,6 +203,55 @@ class EmbeddingUnitTests(unittest.TestCase):
         self.assertEqual(quiet.transport.requests, [])
         self.assertIn("private terms", quiet.last_error)
 
+    LONG_MAP = "/shores/moss_island/fern_hollow_caves/cave_0102_0304"
+
+    def test_only_a_run_of_a_known_map_path_is_no_secret(self):
+        known = embeddings.map_runs([self.LONG_MAP, "/town"])
+        self.assertEqual(len(known), 1)
+        (run,) = known
+        text = f"She stands on {self.LONG_MAP}."
+        self.assertEqual(embeddings.scrub(text, known), text)
+        self.assertIn("<secret>", embeddings.scrub(text))
+        # Any other run, also one that only holds or extends a path.
+        for other in ("AbCdEf0123456789AbCdEf0123456789xyZ", run + "Zq81", "x9" + run):
+            self.assertIn("<secret>", embeddings.scrub(f"token {other} here", known), other)
+
+    def test_texts_that_lost_their_map_are_embedded_again_within_the_budget(self):
+        memory = BotMemory(self.path, server="test", account="seraacct")
+        for number in range(6):
+            book(memory, f"Fight number {number} on {self.LONG_MAP}: won.", title=f"F{number}")
+        before = service(self.path, self.endpoint)
+        before.sweep()
+        self.assertEqual(sum("<secret>" in text for text in self.endpoint.inputs()), 6)
+        fresh = FakeEndpoint()
+        after = service(self.path, fresh)
+        after.maps, after.sweep_budget = lambda: [self.LONG_MAP], 4
+        after.sweep()
+        self.assertEqual(len(fresh.inputs()), 4)
+        after.sweep()
+        after.sweep()
+        self.assertEqual(len(fresh.inputs()), 6)
+        self.assertTrue(all(self.LONG_MAP in text for text in fresh.inputs()))
+        stored = memory.embedding_candidates("Sera", after.model, [embeddings.LORE], limit=10)
+        self.assertEqual(len(stored), 6)
+        self.assertFalse([row for row in stored if "<secret>" in row["text"]])
+
+    def test_nearest_ranks_names_and_sends_each_once(self):
+        found = service(self.path, self.endpoint)
+        found.start()
+        self.addCleanup(found.stop)
+        names = ["Fernhold", "Lantern Cave", "Mallory", "Mill Pond"]
+        near = found.nearest("The cave of lanterns lies north.", names, limit=2)
+        self.assertEqual(near[0], "Lantern Cave")
+        self.assertEqual(len(near), 2)
+        sent = len(self.endpoint.inputs())
+        self.assertFalse([text for text in self.endpoint.inputs() if "Mallory" in text])
+        found.nearest("A pond beside the mill.", names, limit=2)
+        self.assertEqual(len(self.endpoint.inputs()), sent + 1)
+        self.endpoint.status = 503
+        self.assertIsNone(found.nearest("Another text about a tower.", names))
+        self.assertIsNone(embeddings.OFF.nearest("A pond.", names))
+
     def test_caps_hold_and_a_full_kind_never_churns(self):
         memory = BotMemory(self.path, server="test", account="seraacct")
         for index in range(12):

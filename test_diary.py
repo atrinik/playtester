@@ -273,10 +273,14 @@ class DiaryWriterTests(unittest.TestCase):
             "text_hash": "h", "text": "Buy my reeds, stranger."}, caps={})
         self.play(2)
         writer = self.writer()
-        found = diary.records(self.memory, "Sera", diary.DAY, self.now + 1, place=writer._place)
+
+        def place(path: str) -> str:
+            return journals.place_name(writer.graph, path)
+
+        found = diary.records(self.memory, "Sera", diary.DAY, self.now + 1, place=place)
         self.assertIn("- Odo: Buy my reeds", diary.day_notes(found))
-        self.assertEqual(writer._place("/moss/bog"), "Black Bog, The Fen")
-        self.assertEqual(writer._place("/nowhere"), "")
+        self.assertEqual(place("/moss/bog"), "Black Bog, The Fen")
+        self.assertEqual(place("/nowhere"), "")
 
     def test_the_slot_is_given_back_whatever_goes_wrong(self):
         self.play(6)

@@ -301,6 +301,18 @@ def _same(one: str, other: str) -> bool:
     return (one.casefold().removeprefix("the ") == other.casefold().removeprefix("the "))
 
 
+def place_name(graph: Any, path: str) -> str:
+    """A map as she would call it: its place, and the region around it."""
+    places = atlas(graph)
+    if not path.startswith("/") and path.startswith("maps/"):
+        path = path.removeprefix("maps")
+    if path not in places.places:
+        return ""
+    _, name, region = places.place(path)
+    around = places.regions[region].name if region in places.regions else ""
+    return name if not around or _same(name, around) else f"{name}, {around}"
+
+
 def _region_chain(places: Atlas, region: str) -> list[str]:
     """The region and the named regions around it, the innermost first."""
     chain: list[str] = []
@@ -894,17 +906,6 @@ class JournalWriter:
         self._save(memory, character, [(one, page)], f"journals/{self.model}/{PROMPT_VERSION}")
         log.info("journals: wrote the page of a %s (%d sentence(s) dropped)", one.kind, dropped)
 
-    def _place(self, path: str) -> str:
-        """A map as she would call it: its place, and the region around it."""
-        places = atlas(self.graph)
-        if not path.startswith("/") and path.startswith("maps/"):
-            path = path.removeprefix("maps")
-        if path not in places.places:
-            return ""
-        _, name, region = places.place(path)
-        around = places.regions[region].name if region in places.regions else ""
-        return name if not around or _same(name, around) else f"{name}, {around}"
-
     def _entry_due(self, memory: Any, character: str,
                    now: float) -> tuple[str, "diary.Records", str] | None:
         """The diary entry to write now: its kind, records and notes."""
@@ -917,7 +918,8 @@ class JournalWriter:
                 self._diary_at[kind] = now + wait
                 continue
             self._diary_at[kind] = now + diary.RETRY_SECONDS
-            found = diary.records(memory, character, kind, now, place=self._place)
+            found = diary.records(memory, character, kind, now,
+                                  place=lambda path: place_name(self.graph, path))
             text = diary.notes(kind, found) if found.played >= diary.LEAST_PLAY[kind] else ""
             if text:
                 return kind, found, text

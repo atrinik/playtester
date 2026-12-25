@@ -115,12 +115,13 @@
 - World knowledge (docs/LEARNING_AND_FEEDBACK.md 4.17, `knowledge.py`,
   `leads.py`, `curiosity.py`; owner decisions, 2026-12-20) is private:
   the feedback filer and its producers never read the `knowledge`,
-  `knowledge_leads`, `journals`, `diary` or `pictures` tables. Her journal (`journals.py`,
-  owner request, 2026-12-23) and diary (`diary.py`, 2026-12-24), opinions
-  included, are a local model's writing for the dashboard and the chat, and
+  `knowledge_leads`, `journals`, `diary`, `thoughts` or `pictures` tables. Her
+  journal (`journals.py`, owner request, 2026-12-23), diary (`diary.py`) and
+  thoughts (`thoughts.py`, both 2026-12-24), opinions included, are a local model's writing for the dashboard and the chat, and
   her pictures (`pictures.py`) an image model's drawing of it: nothing that
   decides what she does may read them. Leads are a model's reading, labelled as
-  such, and only ever become a walk under the owner hints' trip rules; a
+  such, and only ever become a walk under the owner hints' trip rules, also
+  when a model read which known map or NPC the lead means; a
   curious talk follows only plain dialog pages (no action, code, check or
   inheritance), so it never changes her quests, items or position. An
   owner's reading trip (`reading.py`, owner request 2026-12-21) talks by
@@ -173,7 +174,8 @@
   Never embed a credential, a `password` fact or a report body. The tick
   loop only queues work and reads results that are ready, and the
   blocking calls refuse a loop thread. Similar situations read and inform
-  only: no task, route, fight or safety code may read embeddings. The
+  only: no task, route, fight or safety code may read embeddings. The lead
+  reader alone asks them which known names are closest to a lead. The
   meaning dedupe matches only open public issues (filed, with a URL) of
   another producer (`feedback.producer_key`, never subject prefixes). It
   only holds one of her drafts, reversibly, with the matched id in its

@@ -122,7 +122,9 @@ it on, wherever she examined it. Books, paintings and every other item
 belong to none: they sit in the groups Books, Paintings and Items, and
 reach places, creatures, quests and items only by what their text names. A
 lead or a fact belongs where its source does. The details of such a node
-say "Read at" and the place; that is never a link. The rule and its
+say "Read at" and the place; that is never a link. A lead's details also say
+"read as" and the map or NPC its words mean, when they do not name it as the
+game does. The rule and its
 reasons are in [LEARNING_AND_FEEDBACK.md](LEARNING_AND_FEEDBACK.md), 4.17.
 
 A halo marks where she is, and the line above the graph names it. Walking
@@ -213,6 +215,8 @@ browser without a graphics card. Her own graph that day had 319 nodes and
 ## Her diary and the people she has met (owner request, 2026-12-24)
 
 They stand at the top of the page (docs/LEARNING_AND_FEEDBACK.md 4.18).
+"On her mind" is her latest thought on something that just happened, with what it
+was about; the earlier ones are folded below it.
 **Her diary** shows her newest dated entries, each with a title and a mood;
 "Show older entries" goes back, down to the daily digests kept before she had
 a diary. Beside them is what she thinks of the game: a score, what she enjoys,
