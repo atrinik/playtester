@@ -43677,7 +43677,7 @@ class MindViewTests(unittest.IsolatedAsyncioTestCase):
             name = pictures.file_name("Sera", "person:odo")
             for key in ("person:odo", "person:ada"):
                 store.save_picture("Sera", {"key": key, "kind": "person", "at": 1, "words": "w",
-                                            "file": pictures.file_name("Sera", key)})
+                                            "file": pictures.file_name("Sera", key), "recipe": 1})
             self.assertEqual((await self.request("GET", f"/api/pictures/{name}"))[0], 404)
             (store.path.parent / "pictures").mkdir()
             (store.path.parent / "pictures" / name).write_bytes(pictures.PNG)
