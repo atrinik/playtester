@@ -34461,7 +34461,9 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
         task = AutoplayTask(graph, target_level=115)
         path, crossed = task._errand_way(client, incuna, None)
         self.assertEqual(path, harbour)
-        self.assertLessEqual({self.HOME[0], "/shattered_islands/world_0_70",
+        # Less the map she starts on, which says nothing of one lead.
+        self.assertNotIn(self.HOME[0], crossed)
+        self.assertLessEqual({"/shattered_islands/world_0_70",
                               "/shattered_islands/world_2_87", harbour}, crossed)
         # Without the voyages no walk reaches the island.
         client.config = dataclasses.replace(client.config, dialogue_edges=False)
@@ -34488,8 +34490,33 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
             self.assertEqual(way is not None, known)
             if known:
                 self.assertEqual(way[0], self.SHOP[0])
-                self.assertIn(self.HOME[0], way[1])
-                self.assertNotIn(self.TREES, way[1])
+                self.assertIn(self.SHOP[0], way[1])
+                self.assertFalse({self.HOME[0], self.TREES} & way[1])
+
+    def test_an_errand_to_an_npc_ends_beside_it(self):
+        # Behind a counter: no walk reaches her own square.
+        graph = built_graph()
+        client, _ = self.client(recall=False)
+        shop = "/shattered_islands/world_7_45"
+        way = AutoplayTask(graph, target_level=115)._errand_way(client, (shop,), (5, 15))
+        self.assertIsNotNone(way)
+        self.assertEqual(way[0], shop)
+
+    def test_an_errands_way_keeps_between_two_long_pulls(self):
+        import concurrent.futures
+
+        graph = built_graph()
+        client, _ = self.client(recall=False)
+        task = AutoplayTask(graph, target_level=115)
+        now = [1_000.0]
+        task._errand_plans.clock = lambda: now[0]
+        answer = concurrent.futures.Future()
+        with patch("atrinik_bot.planner.submit", return_value=answer) as submit:
+            self.assertFalse(task._errand_way(client, ("/x",), None))
+            answer.set_result(("/x", frozenset()))
+            now[0] += 300.0
+            self.assertEqual(task._errand_way(client, ("/x",), None), ("/x", frozenset()))
+        self.assertEqual(submit.call_count, 1)
 
     def cut_off_cure(self, client, errors):
         """A farm circuit at the Trees whose cure trip's walk fails with

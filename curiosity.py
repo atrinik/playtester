@@ -838,7 +838,7 @@ def next_errand(client: Any, graph: Any, usable, enters=lambda maps, xy: maps[0]
         if path is None:
             recorder = getattr(client, "record_action", None)
             if recorder is not None:
-                recorder("lead-errand-later", f"{lead['id']}: no way to {lead['subject']}")
+                recorder("lead-errand-later", f"{lead['id']}: no way found to {lead['subject']}")
             continue
         if _within(graph, path, level) and usable(path):
             chosen = (lead, path, xy)

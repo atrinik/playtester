@@ -2570,16 +2570,18 @@ class WorldGraph:
 
     def first_reached(self, source: str, source_xy: tuple[int, int],
                       destinations: Iterable[str], *, allow_locked=False,
+                      walls: OwnerWalls | None = None,
                       offer: dialogue_edges.DialogueOffer | None = None
                       ) -> str | None:
         """The one of ``destinations`` a walk from ``source_xy`` enters
         first, by the fewest transitions over ground she can walk and with
-        ``offer``'s voyages; None when it reaches none. A whole-world search
+        ``offer``'s voyages, behind the owner's ``walls``; None when it
+        reaches none. A whole-world search
         when there is none: call it on the planner worker."""
         goals = set(destinations)
         states = self._component_states(
-            source, source_xy, None, allow_locked=allow_locked, offer=offer,
-            stop_maps=goals)[0]
+            source, source_xy, None, allow_locked=allow_locked, walls=walls,
+            offer=offer, stop_maps=goals)[0]
         return next((path for path, _ in states if path in goals), None)
 
     ROUTE_OPEN_CACHE_SIZE = 256
@@ -13407,7 +13409,8 @@ def way_into(proxy: Any, graph: "WorldGraph", maps: Iterable[str],
     """On the planner worker: the one of ``maps`` a walk enters first
     (WorldGraph.first_reached), and every map that ``walk(path)`` would
     cross to it from where she stands and, with ``home``
-    (recall_first_start), from there; None when neither has a route."""
+    (recall_first_start), from there, less the map each way starts on;
+    None when neither has a route."""
     view = graph.planner_view(planner.worker_generation())
     inputs = _plan_inputs_of(proxy)
     offer = dialogue_edges.settled(inputs.offer)
@@ -13419,7 +13422,7 @@ def way_into(proxy: Any, graph: "WorldGraph", maps: Iterable[str],
             continue
         try:
             path = view.first_reached(start, xy, maps, allow_locked=inputs.access,
-                                      offer=offer)
+                                      walls=inputs.walls, offer=offer)
         except ValueError:      # she stands on no ground the graph knows
             continue
         if path is not None:
@@ -13429,13 +13432,19 @@ def way_into(proxy: Any, graph: "WorldGraph", maps: Iterable[str],
     crossed: set[str] = set()
     found = False
     for at in (None, home) if home is not None else (None,):
+        trip = walk(path)
+        if trip.destination_xy is not None:
+            # As its start does: beside an NPC, whose own square may be
+            # behind a counter.
+            trip._approach = trip._approach_candidates()
         try:
-            route = walk(path)._plan(_twin_of(proxy, at))
+            route = trip._plan(_twin_of(proxy, at))
         except ValueError:
             continue
         found = True
-        for edge in route:
-            crossed.update((edge.source, edge.destination))
+        crossed |= ({edge.source for edge in route} |
+                    {edge.destination for edge in route}) - {
+                        here.path if at is None else at[0]}
     return (path, frozenset(crossed)) if found else None
 
 

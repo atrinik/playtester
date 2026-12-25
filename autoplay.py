@@ -154,6 +154,8 @@ class AutoplayTask(BotTask):
     TRIP_SECONDS = 90 * 60.0
     # A walk after something she read, as an exploring trip's walk to a map
     # (reading.EXPLORE_WALK_SECONDS). Live, one took 102 minutes.
+    # How long the way planned for a lead's errand holds (_errand_way).
+    ERRAND_WAY_SECONDS = 600.0
     ERRAND_WALK_SECONDS = 10 * 60.0
     # The farm circuit runs at least this long between them, so she sells,
     # banks and restocks; the agenda is asked at most this often.
@@ -220,7 +222,11 @@ class AutoplayTask(BotTask):
         # Until when she may choose her next trip where the last one ended.
         self._next_choice_until = 0.0
         # The way of a lead's errand, planned off the loop (_errand_way).
+        # Asked for only between pulls, and from about the same place: an
+        # answer keeps longer than one a tick waits for, or a lead whose
+        # answer is never collected in time would hold up all the others.
         self._errand_plans = BackgroundPlans()
+        self._errand_plans.RESULT_SECONDS = self.ERRAND_WAY_SECONDS
         weakref.finalize(self, self._errand_plans.forget, "errand")
         # Whether an unreadable route-event database is already logged.
         self._route_events_warned = False
@@ -747,11 +753,13 @@ class AutoplayTask(BotTask):
                      f"{self._owner_hint}: {detail}")
         self._owner_hint = ""
 
-    def _errand_walk(self, path: str, xy: tuple[int, int] | None) -> NavigateThenTask:
+    @staticmethod
+    def _errand_walk(graph: WorldGraph, safety, path: str,
+                     xy: tuple[int, int] | None) -> NavigateThenTask:
         """A lead's walk. It defends and heals itself (NavigateThenTask)."""
-        walk = NavigateThenTask(self.graph, path, _ArriveTask("lead-errand"),
+        walk = NavigateThenTask(graph, path, _ArriveTask("lead-errand"),
                                 destination_xy=xy, combat_approach=True,
-                                safety=self.safety)
+                                safety=safety)
         walk.navigation.tolerance = 2 if xy else 0
         return walk
 
@@ -762,13 +770,16 @@ class AutoplayTask(BotTask):
         (navigation.way_into): PLANNING until they are made, None without a
         way. Live, on 2026-12-25: counted in map changes alone, the way to an
         island town led over the sea to a map of nothing but water."""
-        home = recall_first_start(client, self.graph)
+        # No reference to this task: the worker would keep it, and its plan
+        # would outlive it.
+        graph, safety, build = self.graph, self.safety, self._errand_walk
+        home = recall_first_start(client, graph)
         try:
             return self._errand_plans.get(
-                "errand", self.graph, client,
+                "errand", graph, client,
                 lambda proxy: way_into(
-                    proxy, self.graph, maps,
-                    lambda path: self._errand_walk(path, xy).navigation, home),
+                    proxy, graph, maps,
+                    lambda path: build(graph, safety, path, xy).navigation, home),
                 key=(maps, xy, home))
         except Exception:
             log.warning("no way planned for an errand", exc_info=True)
@@ -784,11 +795,9 @@ class AutoplayTask(BotTask):
             return False
         if residents_out_of_league(self.graph, (path,), out_of_league_marks(client)):
             return False
-        # Where she stands is hers already (usually her farm), and the map
-        # every recall lands her on says nothing of one lead.
-        home = recall_first_start(client, self.graph)
-        maps = set(crossed) - {client.state.map.path, home[0] if home else ""}
-        return not self._trip_dangers(client, maps | {path})
+        # Where she stands is hers already (usually her farm).
+        return not self._trip_dangers(
+            client, (crossed - {client.state.map.path}) | {path})
 
     async def _start_curious(self, client: AtrinikClient) -> bool:
         """An errand from a lead, else a short curious outing
@@ -815,7 +824,7 @@ class AutoplayTask(BotTask):
                 await client.clear_actions()
                 await client.set_combat(False)
                 await client.clear_target()
-                walk = self._errand_walk(path, xy)
+                walk = self._errand_walk(self.graph, self.safety, path, xy)
                 # Home first by rod when that is the shorter walk, or the
                 # only one, as a farm's town trip: from the sewers nearly
                 # every errand found no route (live, on 2026-12-25).

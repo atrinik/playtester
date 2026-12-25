@@ -1309,15 +1309,13 @@ class CuriosityTests(unittest.TestCase):
         graph = SimpleNamespace(nodes={"/town": SimpleNamespace(path="/town")})
         client = SimpleNamespace(state=SimpleNamespace(map=SimpleNamespace(path="/sewers")))
         task = autoplay.AutoplayTask(graph, target_level=115)
-        crossed = frozenset({"/sewers", "/tunnel", "/bed", "/crypt", "/town"})
+        crossed = frozenset({"/sewers", "/tunnel", "/crypt", "/town"})
         with mock.patch.object(autoplay, "active_subjects", return_value=()), \
                 mock.patch.object(autoplay, "out_of_league_marks", return_value=()), \
-                mock.patch.object(autoplay, "residents_out_of_league", return_value=False), \
-                mock.patch.object(autoplay, "recall_first_start",
-                                  return_value=("/bed", (1, 1))):
-            # A death where she stands or on her savebed's own map blocks no
-            # errand; one on the way or there does.
-            for danger, usable in (("/crypt", False), ("/town", False), ("/bed", True),
+                mock.patch.object(autoplay, "residents_out_of_league", return_value=False):
+            # A death where she stands blocks no errand; one on the way or
+            # there does.
+            for danger, usable in (("/crypt", False), ("/town", False),
                                    ("/sewers", True), ("/elsewhere", True)):
                 task._trip_dangers = lambda client, maps: maps & {danger}
                 self.assertEqual(
