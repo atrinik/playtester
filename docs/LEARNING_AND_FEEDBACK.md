@@ -2264,6 +2264,40 @@ dropped too.
 "People she has met", "Her journal"; docs/DASHBOARD.md), `/api/journals`, and Sera's chat and MCP `get_journal`.
 Nothing that decides what she does, and nothing on the feedback path.
 
+### 4.19 Her pictures
+
+Owner request, 2026-12-24: "could we use the image generation capabilities we
+now have for anything at all in her mind?"
+
+**What is drawn (`pictures.py`, memory table `pictures`).** A portrait of each
+person and a view of each region and island she has an opinion of, and a moment
+of each day entry in her diary of the last 24 hours. Each once. The large
+model first says in one or two sentences what she pictures, from her own page;
+the names of her pages are taken out of it, since an image model writes them into the picture.
+Then an image model draws those words in one fixed style. The files (PNG, 0600)
+lie in `pictures/` beside the memory; of diary pictures the newest 400 stay,
+and a page's picture goes with its page.
+
+**It is her imagination.** The dashboard says so beside the pictures. Nothing
+that decides what she does, and no feedback, reads the words or the files.
+
+**It asks little.** The descriptions share the chat's one place on the large
+model and give way to the chat. Up to 12 are gathered, then drawn one after
+another; the next batch comes 2 hours later. An endpoint that is busy
+(503, 429) ends the batch, which goes on 10 minutes later. Any other failure
+shows in the model calls, waits an hour, and puts that subject behind the
+others. A picture refused three times is left.
+
+| Option | Environment | Default |
+|---|---|---|
+| `--pictures-url` | `ATRINIK_BOT_PICTURES_URL` | empty: off |
+| `--pictures-model` | `ATRINIK_BOT_PICTURES_MODEL` | `flux2-klein-4b` |
+| `--pictures-key-file` | `ATRINIK_BOT_PICTURES_KEY_FILE` | none |
+
+It needs `--chat-url` and her journal. The endpoint must answer
+`POST {URL}/v1/images/generations` with a PNG as `b64_json`. Use a local one:
+the words come from her private journal.
+
 ## 5. Concrete examples from the content
 
 All from the content maps (see "How the evidence was gathered").

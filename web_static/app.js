@@ -1886,7 +1886,7 @@ function renderMindCombat() {
 
 // ----- Model calls -----
 function renderMindModels() {
-  const k = mind.knowledge || {}, i = slow.interpreter, c = slow.choices, lead = k.lead_reader, lessons = ((slow.internals || {}).combat || {}).lessons, pages = (mind.journals || {}).writer, chat = mind.sera && mind.sera.status, emb = slow.embeddings, rev = review.writer;
+  const k = mind.knowledge || {}, i = slow.interpreter, c = slow.choices, lead = k.lead_reader, lessons = ((slow.internals || {}).combat || {}).lessons, pages = (mind.journals || {}).writer, art = (mind.journals || {}).painter, chat = mind.sera && mind.sera.status, emb = slow.embeddings, rev = review.writer;
   // [who, what it does, its counters]: sent, answered, no answer, errors.
   const users = [
     ["Interpreter", "reads books and signs for facts", i && { active: i.active, model: i.model, sent: i.sent, answered: i.answered, none: i.no_answer, errors: i.errors, errorAt: i.last_error_at, last: i.last_error, extra: i.rejected ? `${i.rejected} turned down` : "" }],
@@ -1894,6 +1894,7 @@ function renderMindModels() {
     ["Leads", "reads NPC talk and lore for leads", lead && { active: lead.active, model: lead.model, sent: lead.sent, answered: lead.read, none: lead.no_answer, errors: lead.errors, errorAt: lead.last_error_at, last: lead.last_error, extra: `${lead.leads || 0} leads` }],
     ["Lessons", "learns from her fights", lessons && { active: lessons.active, model: lessons.model, sent: lessons.sent, answered: Math.max(0, (lessons.sent || 0) - (lessons.no_answer || 0) - (lessons.errors || 0)), none: lessons.no_answer, errors: lessons.errors, errorAt: lessons.last_error_at, last: lessons.last_error, extra: `${lessons.applied || 0} applied` }],
     ["Journal", "writes her diary and pages", pages && { active: pages.active, model: pages.model, sent: pages.sent, answered: pages.written + pages.rejected, none: pages.no_answer, errors: pages.errors, errorAt: pages.last_error_at, last: pages.last_error, extra: `${pages.written || 0} pages, ${pages.entries || 0} diary entries written` }],
+    ["Pictures", "draws people, lands and days", art && { active: art.active, model: art.model, sent: art.sent, answered: art.answered, none: 0, errors: art.errors, errorAt: art.last_error_at, last: art.last_error, extra: [art.waiting && `${art.waiting} to draw`, art.busy && `painter busy ${art.busy} times`].filter(Boolean).join(", ") }],
     ["Review", "words her half-day reviews", rev && { active: rev.active, model: rev.model, sent: rev.sent, answered: rev.answered, none: rev.no_answer, errors: rev.errors, errorAt: rev.last_error_at, last: rev.last_error, extra: rev.dropped ? `${rev.dropped} sentences dropped` : "" }],
     ["Chat", "answers you in the Sera tab", chat && { active: chat.active, model: chat.model, sent: chat.sent, answered: chat.answered, none: 0, errors: chat.errors, last: chat.last_error }],
     ["Embeddings", "files texts by meaning", emb && { active: emb.active, model: emb.model, sent: emb.sent, answered: emb.embedded, none: emb.dropped, errors: emb.errors, errorAt: emb.last_error_at, last: emb.last_error }],
@@ -2901,6 +2902,24 @@ $("#m-lore-search").oninput = renderLore;
 // ----- Her journal: her own pages (journals.py), one open at a time -----
 const JOURNAL_KINDS = { island: "Islands and lands", region: "Regions", place: "Places", person: "People", creature: "Creatures" };
 const JOURNAL_VIEWS = { deadly: "bad", evil: "bad", shady: "warn", risky: "warn", tough: "warn", safe: "good", kind: "good", helpful: "good", easy: "good", fond: "good", trust: "good", admire: "good", amused: "good", wary: "warn", dislike: "bad" };
+// ----- Pictures from her imagination (pictures.py) -----
+const IMAGINED = "Drawn by an image model from her own words: how she imagines it, not how it looks in the game";
+function picture(key, kind, alt, instead) {
+  const file = ((mind.journals || {}).pictures || {})[key];
+  if (!file) return null;
+  const img = node("img", kind);
+  img.src = `/api/pictures/${encodeURIComponent(file)}`; img.alt = alt; img.title = IMAGINED;
+  img.loading = "lazy"; img.decoding = "async";
+  img.onerror = () => { if (instead) img.replaceWith(instead); else (img.closest("figure") || img).remove(); };
+  return img;
+}
+function captioned(key, alt) {
+  const img = picture(key, `m-picture${key.startsWith("person:") ? " portrait" : ""}`, alt);
+  if (!img) return [];
+  const figure = node("figure", "m-figure");
+  figure.append(img, node("figcaption", "muted", "As she imagines it"));
+  return [figure];
+}
 function journalPages() { return ((mind.journals || {}).pages) || []; }
 // The page on a node of the graph: places and regions share its ids, a
 // person goes by name.
@@ -2931,7 +2950,7 @@ function renderJournal() {
   // The world, until it is written: what no written page holds.
   const page = by.get(mind.journalKey) || by.get("world:");
   const below = pages.filter(p => p !== page && (page ? p.parent === page.key || (page.kind === "world" && !by.has(p.parent)) : !by.has(p.parent)));
-  const sig = JSON.stringify([page && [page.key, page.updated_at], below.map(p => [p.key, p.view])]);
+  const sig = JSON.stringify([page && [page.key, page.updated_at, (mind.journals.pictures || {})[page.key]], below.map(p => [p.key, p.view])]);
   if (box.dataset.sig === sig) return;
   box.dataset.sig = sig;
   const parts = [], chip = p => {
@@ -2944,7 +2963,7 @@ function renderJournal() {
     const up = [], seen = new Set([page.key]);
     for (let p = by.get(page.parent) || (page.kind !== "world" && by.get("world:")); p && !seen.has(p.key); p = by.get(p.parent) || (p.kind !== "world" && by.get("world:"))) { seen.add(p.key); up.unshift(p); }
     if (up.length) parts.push(row("Part of", up));
-    parts.push(journalHead(page));
+    parts.push(journalHead(page), ...captioned(page.key, `${page.name}, as she imagines it`));
     if (page.opinion) parts.push(node("blockquote", "m-opinion", page.opinion));
     parts.push(node("p", "m-journal-text", page.text));
     for (const old of page.was || []) parts.push(node("small", "muted", `Before, on ${when(old.at)}, ${old.view}: “${old.opinion}”`));
@@ -2976,14 +2995,14 @@ function diaryHead(e) {
 function renderDiary() {
   if (!mind.journals) return;
   const all = diaryEntries(), days = all.filter(e => e.kind !== "game"), views = all.filter(e => e.kind === "game");
-  const sig = JSON.stringify([all.map(e => e.id), diaryOpen.most, mind.journals.diary_total]);
+  const drawn = mind.journals.pictures || {}, sig = JSON.stringify([all.map(e => [e.id, drawn[`diary:${e.id}`]]), diaryOpen.most, mind.journals.diary_total]);
   if (sig === mind.diarySig) return;
   mind.diarySig = sig;
   const count = Math.max(all.length, mind.journals.diary_total || 0);
   $("#m-diary-count").textContent = count ? `${count} entr${count === 1 ? "y" : "ies"}` : "";
   const rows = days.slice(0, diaryOpen.most).map(e => {
     const entry = node("article", "m-diary-entry");
-    entry.append(diaryHead(e), node("p", "", clean(e.text)));
+    entry.append(diaryHead(e), ...captioned(`diary:${e.id}`, `A moment of “${e.title}”, as she imagines it`), node("p", "", clean(e.text)));
     return entry;
   });
   const unloaded = (mind.journals.diary || []).length < (mind.journals.diary_total || 0);
@@ -3040,10 +3059,11 @@ function renderPeople() {
   const counts = {};
   for (const p of met) if (p.opinion) counts[p.view] = (counts[p.view] || 0) + 1;
   if (people.view && !counts[people.view]) people.view = "";
-  const sig = JSON.stringify([met.map(p => [p.key, p.updated_at, p.parent]), people]);
+  const sig = JSON.stringify([met.map(p => [p.key, p.updated_at, p.parent, (mind.journals.pictures || {})[p.key]]), people]);
   if (sig === mind.peopleSig) return;
   mind.peopleSig = sig;
-  $("#m-people-count").textContent = met.length ? `${met.length} people` : "";
+  const painted = met.some(p => (mind.journals.pictures || {})[p.key]);
+  $("#m-people-count").textContent = met.length ? `${met.length} people${painted ? " · portraits as she imagines them" : ""}` : "";
   $("#m-people-views").replaceChildren(...Object.entries(counts).sort((a, b) => b[1] - a[1]).map(([view, n]) => {
     const b = node("button", "chip", `${view} ${n}`);
     b.type = "button"; b.dataset.feeling = view;
@@ -3062,7 +3082,9 @@ function renderPeople() {
     if (by.get(p.parent) && p.parent !== "world:") words.append(node("small", "muted", by.get(p.parent).name));
     words.append(node("span", p.opinion ? "m-opinion" : "", p.opinion || p.summary));
     if ((p.was || []).length) words.append(node("small", "muted", `She used to feel ${p.was[0].view} about them.`));
-    card.append(node("span", "m-face", p.name.slice(0, 1)), words);
+    // The name stands beside it, so a screen reader needs no more.
+    const letter = node("span", "m-face", p.name.slice(0, 1));
+    card.append(picture(p.key, "m-face", "", letter) || letter, words);
     return card;
   });
   if (wanted.length > cards.length) {

@@ -48,7 +48,7 @@ from .navigation import (analyzer_farm_choice, analyzer_spot_legs, effective_far
                          ShopUpgradeSweepTask, WorldGraph, key_hunt_retry_at)
 from . import route_blocks
 from . import terrain
-from . import (embeddings, internals, journals, knowledge, knowledge_links, review,
+from . import (embeddings, internals, journals, knowledge, knowledge_links, pictures, review,
                route_events, route_shadow, sera_chat, storage)
 from .choices import ChoiceBroker
 from .interpreter import NullInterpreter
@@ -222,6 +222,15 @@ def _journal_status(client: Any) -> dict[str, Any]:
     writer = getattr(client, "journals", None)
     try:
         return writer.status() if writer is not None else {"active": False}
+    except Exception:
+        return {"active": False}
+
+
+def _picture_status(client: Any) -> dict[str, Any]:
+    """The picture maker's counters (pictures.py), or off."""
+    maker = getattr(client, "pictures", None)
+    try:
+        return maker.status() if maker is not None else {"active": False}
     except Exception:
         return {"active": False}
 
@@ -2044,14 +2053,18 @@ class WebControlServer:
             memory = self.client._memory_store() if character else None
 
             def read() -> bytes:
-                pages, entries, total, busy = [], [], 0, False
+                pages, entries, total, drawn, busy = [], [], 0, {}, False
                 try:
                     if memory is not None:
                         pages = memory.journals(character, timeout=KNOWLEDGE_READ_TIMEOUT)
                         entries = memory.diary(character, limit=_limit(params, "diary", 60),
                                                timeout=KNOWLEDGE_READ_TIMEOUT)
                         total = memory.diary_count(character, timeout=KNOWLEDGE_READ_TIMEOUT)
-                except sqlite3.OperationalError:
+                        files = pictures.kept(memory.path.parent / "pictures")
+                        drawn = {key: one["file"] for key, one in memory.pictures(
+                            character, timeout=KNOWLEDGE_READ_TIMEOUT).items()
+                            if one["drawn_at"] and one["file"] in files}
+                except (sqlite3.OperationalError, OSError):
                     busy = True
                 answer = (journals.select(pages, params["name"][0], _limit(params, "limit", 5))
                           if "name" in params else
@@ -2059,10 +2072,13 @@ class WebControlServer:
                                      for page in pages]})
                 if "name" not in params:
                     answer["diary"], answer["diary_total"] = entries, total
+                    # Drawn from her imagination: a page's key, or diary:ID.
+                    answer["pictures"] = drawn
                 elif not params["name"][0].strip():
                     answer["diary"] = entries[:3]
                 return _json_bytes({**answer, "busy": busy,
-                                    "writer": _journal_status(self.client)})
+                                    "writer": _journal_status(self.client),
+                                    "painter": _picture_status(self.client)})
 
             await self._reply(writer, 200, await asyncio.to_thread(read))
             return
@@ -2210,6 +2226,17 @@ class WebControlServer:
             # listener (which the lab proxy reaches) answers 404.
             status, result = self._private_terms()
             await self._reply(writer, status, _json_bytes(result))
+            return
+        if method == "GET" and path.startswith("/api/pictures/"):
+            memory = self.client._memory_store() if getattr(
+                self.client, "_memory_character", "") else None
+            image = None if memory is None else await asyncio.to_thread(
+                pictures.read, memory.path.parent / "pictures", path[len("/api/pictures/"):])
+            if image is None:
+                await self._reply(writer, 404, _json_bytes({"error": "unknown picture"}))
+            else:
+                await self._reply(writer, 200, image, "image/png",
+                                  cache="private, max-age=86400")
             return
         if method == "GET" and path.startswith("/api/face/"):
             image = self.face_images.png(path[len("/api/face/"):])
