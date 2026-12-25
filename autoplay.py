@@ -694,6 +694,8 @@ class AutoplayTask(BotTask):
             maps.update((edge.source, edge.destination))
         # Where she stands is hers already (usually her farm).
         maps.discard(client.state.map.path)
+        # Nor does the map every recall lands her on say anything of a hint.
+        maps.discard(start)
         maps.add(path)
         maps.discard("")
         return maps

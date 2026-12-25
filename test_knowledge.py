@@ -1328,6 +1328,10 @@ class CuriosityTests(unittest.TestCase):
             for home, usable in (("", True), ("/bed", False)):
                 with mock.patch.object(autoplay, "recall_first_start", return_value=home):
                     self.assertEqual(task._errand_path_usable(client, "/town"), usable)
+            # A death on her savebed's own map blocks no errand.
+            task._trip_dangers = lambda client, maps: maps & {"/bed"}
+            with mock.patch.object(autoplay, "recall_first_start", return_value="/bed"):
+                self.assertTrue(task._errand_path_usable(client, "/town"))
 
     def test_a_walk_after_a_lead_ends_after_ten_minutes(self):
         # Live, on 2026-12-25: one lasted 102 minutes, until a restart.
