@@ -17,6 +17,7 @@ from unittest import mock
 from . import diary, journals, knowledge
 from .local_model import BackgroundGate, LargeSlot
 from .memory import BotMemory
+from .observations import AuthoredContent
 from .test_journals import LARGE, SMALL, graph
 
 PLACES = {"/moss/bog": "Black Bog, The Fen", "/moss/inn": "Reed Inn, Fenton"}
@@ -280,6 +281,13 @@ class DiaryWriterTests(unittest.TestCase):
         found = diary.records(self.memory, "Sera", diary.DAY, self.now + 1, place=place)
         self.assertIn("- Odo: Buy my reeds", diary.day_notes(found))
         self.assertEqual(place("/moss/bog"), "Black Bog, The Fen")
+        # A window under a title of its own was no one's words.
+        found = diary.records(self.memory, "Sera", diary.DAY, self.now + 1, place=place,
+                              content=AuthoredContent(window_titles={"odo"}))
+        did, _, heard = diary.day_notes(found).partition("Whom you spoke to")
+        self.assertIn("- Odo at Fenton: Buy my reeds", did)
+        self.assertEqual(heard, "")
+        self.assertNotIn("What you read", did)
         self.assertEqual(place("/nowhere"), "")
 
     def test_the_slot_is_given_back_whatever_goes_wrong(self):

@@ -376,6 +376,28 @@ class KnowledgeCaptureTests(unittest.TestCase):
                      "worn key", "unheard of", ""):
             self.assertEqual(content.item_home(name), "", name)
 
+    def test_the_content_says_which_windows_show_no_speaker(self):
+        from . import knowledge
+        from .observations import AuthoredContent
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "arch").mkdir()
+            (root / "arch" / "all.arc").write_text("")
+            (root / "maps").mkdir()
+            (root / "maps" / "raft.xml").write_text(
+                '<interfaces><interface npc="Odo"><dialog name="hello"/>\n'
+                '<dialog icon="player" name="go" title="Mending &amp; Rowing"/></interface>\n'
+                '<interface npc="Ada"><dialog name="x" title="Odo"/></interface></interfaces>')
+            (root / "maps" / "hatch.py").write_text(
+                'inf.set_title("Old Hatch")\ninf.set_title(npc.name)\n')
+            content = AuthoredContent.scan(root)
+        self.assertEqual(content.window_titles, {"mending & rowing", "old hatch"})
+        rows = [{"kind": kind, "name": name} for kind, name in (
+            ("npc", "Mending & Rowing"), ("npc", "Odo"), ("sign", "Old Hatch"))]
+        self.assertEqual([row["kind"] for row in knowledge.told(rows, content)],
+                         ["scene", "npc", "sign"])
+        self.assertEqual(knowledge.told(rows, None), rows)
+
     def test_each_kind_is_kept_to_its_cap(self):
         from . import knowledge
         from unittest.mock import patch

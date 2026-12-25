@@ -73,7 +73,7 @@ class Moment(NamedTuple):
 
 
 def moments(memory: Any, character: str, since: float, place: Callable[[str], str], *,
-            timeout: float = 5.0) -> list[Moment]:
+            content: Any = None, timeout: float = 5.0) -> list[Moment]:
     """What happened since then that is worth a thought."""
     found = []
 
@@ -111,8 +111,8 @@ def moments(memory: Any, character: str, since: float, place: Callable[[str], st
                                            f"{f': {why}' if why else ''}."))
             elif label and data.get("kind") == "quest":
                 found.append(Moment(4, at, f"Your quest trip \"{label}\" worked out."))
-    for row in memory.knowledge(character, kinds=(knowledge.NPC, knowledge.BOOK), limit=100,
-                                timeout=timeout):
+    for row in knowledge.told(memory.knowledge(
+            character, kinds=(knowledge.NPC, knowledge.BOOK), limit=100, timeout=timeout), content):
         if float(row.get("first_at") or 0) < since:
             continue
         said = diary._cut(row.get("text"), SAID_CHARACTERS)
@@ -122,6 +122,9 @@ def moments(memory: Any, character: str, since: float, place: Callable[[str], st
         if row["kind"] == knowledge.BOOK:
             found.append(Moment(1, float(row["first_at"]),
                                 f"You read a book{at_place(row.get('map'))}: {said}"))
+        elif row["kind"] == "scene":
+            found.append(Moment(2, float(row["first_at"]),
+                                f"This happened{at_place(row.get('map'))}: {said}"))
         elif name[:1].isupper():
             found.append(Moment(2, float(row["first_at"]),
                                 f"You spoke to {name}{at_place(row.get('map'))}, who said: {said}"))
@@ -176,11 +179,13 @@ class Thinker:
     def __init__(self, url: str, *, model: str, key: str = "",
                  store: Callable[[], Any], character: Callable[[], str],
                  place: Callable[[str], str] = lambda path: "",
+                 content: Callable[[], Any] = lambda: None,
                  transport: Transport = urllib_transport,
                  clock: Callable[[], float] = time.time,
                  gate: BackgroundGate = BACKGROUND_GATE):
         self.url, self.model, self.__key = endpoint_url(url), model.strip(), key
         self.store, self.character, self.place = store, character, place
+        self.content = content
         self.transport, self.clock, self.gate = transport, clock, gate
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -237,7 +242,8 @@ class Thinker:
             self.next_at = last[0]["at"] + PACE_SECONDS
             return self.next_at - now
         told = {one["about"] for one in last if now - one["at"] < AGAIN_SECONDS}
-        moment = choose(moments(memory, character, now - WINDOW, self.place),
+        moment = choose(moments(memory, character, now - WINDOW, self.place,
+                                content=self.content()),
                         told | self._given_up)
         if moment is None:
             return LOOK_SECONDS
@@ -280,8 +286,9 @@ class Thinker:
 
 
 def build(url: str, *, model: str, key_file: Path | None, graph: Any,
-          store: Callable[[], Any], character: Callable[[], str]) -> Thinker:
+          store: Callable[[], Any], character: Callable[[], str],
+          content: Callable[[], Any] = lambda: None) -> Thinker:
     """Raises local_model.ConfigError for an unusable URL or key file."""
-    return Thinker(url, model=model, store=store, character=character,
+    return Thinker(url, model=model, store=store, character=character, content=content,
                    key=read_key_file(key_file, label="thoughts") if key_file is not None else "",
                    place=lambda path: journals.place_name(graph, path))

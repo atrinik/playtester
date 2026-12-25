@@ -2224,7 +2224,11 @@ whole world, kept up to date by the local models.
 
 **The pages (`journals.py`, memory table `journals`).** One for each person
 whose words fill a page, each creature on maps she fought on, each place with
-enough texts or fights, each region, each island and the world. A town whose
+enough texts or fights, each region, each island and the world. A few dialogue
+windows have a title of their own instead of a speaker's name; the content
+says which (`AuthoredContent.window_titles`), and their text goes to the page
+of the place, as a scene; her diary and thoughts tell it as something that
+happened (`knowledge.told`). A town whose
 region has its name is one page. Each belongs to the one around it, and a
 page is written from her own notes on it plus the summaries of the pages
 under it: the pages grow from the bottom up and each request stays small.
@@ -2309,7 +2313,7 @@ of each day entry in her diary of the last 24 hours. Each once. The large
 model first says in one or two sentences what she pictures, from her own page;
 the names of her pages are taken out of it, since an image model writes them into the picture.
 Then an image model draws those words in one fixed style: a medieval world,
-medieval clothes, and she herself always looks like her character in the game
+medieval clothes, one person alone in a portrait, and she herself always looks like her character in the game
 (`HERSELF`). When these words change (`RECIPE`), every page and the last day's
 entry are described and drawn once more, those without a picture first. The old
 picture is shown until then. The files (PNG, 0600)

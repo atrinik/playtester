@@ -20,6 +20,7 @@ from . import journals, knowledge
 from .knowledge_links import Atlas, Region
 from .local_model import BackgroundGate, LargeSlot
 from .memory import BotMemory
+from .observations import AuthoredContent
 
 REGIONS = {"isle": Region("isle", "Moss Isle"),
            "fen": Region("fen", "The Fen", "isle"),
@@ -516,6 +517,21 @@ class JournalWriterTests(unittest.TestCase):
         self.assertIn("person:odo", self.pages())
         self.assertIn("world:", self.pages())
         self.assertEqual(self.memory.journals("Someone"), [])
+
+    def test_a_window_with_its_own_title_is_no_person(self):
+        self.memory.record_knowledge("Sera", {
+            "kind": knowledge.NPC, "source_key": "npc:/moss/bog:mending the raft",
+            "name": "Mending the Raft", "origin": "live", "map": "/moss/bog", "x": 1, "y": 1,
+            "at": 1.0, "text_hash": "h",
+            "text": "You hand over the saw and mend the raft together. " * 4}, caps={})
+        writer = self.writer(content=lambda: AuthoredContent(
+            window_titles={"mending the raft"}))
+        del writer.memories
+        found = {one.key: one for one in journals.subjects(
+            graph(), writer.memories(self.memory, "Sera"))}
+        self.assertNotIn("person:mending the raft", found)
+        self.assertTrue(any("scene at Black Bog (Mending the Raft)" in line
+                            for one in found.values() for line in one.lines))
 
     def test_fights_are_counted_by_map_and_outcome(self):
         self.assertEqual(self.memory.fights_by_map("Sera"), {})

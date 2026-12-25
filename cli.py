@@ -961,7 +961,8 @@ def start_thoughts(client: Any, args: argparse.Namespace, graph: Any) -> None:
             url, model=str(getattr(args, "interpreter_model", "") or interpreter.DEFAULT_MODEL),
             key_file=getattr(args, "interpreter_key_file", None), graph=graph,
             store=client._memory_store,
-            character=lambda: getattr(client, "_memory_character", "") or "")
+            character=lambda: getattr(client, "_memory_character", "") or "",
+            content=lambda: getattr(client, "authored_content", None))
     except (local_model.ConfigError, ValueError) as error:
         logging.getLogger(__name__).error("thoughts off: %s", error)
         return

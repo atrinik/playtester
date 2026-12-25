@@ -34,6 +34,7 @@ import time
 from collections import deque
 from dataclasses import dataclass, field
 from functools import lru_cache
+from html import unescape
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
@@ -65,6 +66,10 @@ TYPE_EVENT_OBJECT = 118
 # The treasure list a library bookcase is filled from (arch/treasures.trs:
 # random books; readable.c writes their text).
 RANDOM_BOOKS = "random_read"
+# A dialogue window under a title of its own instead of the speaker's name.
+WINDOW_TITLE = re.compile(r"""<(?:dialog|interface)\s[^>]*?\btitle="([^"]+)"|"""
+                          r"""\bset_title\(\s*(["'])(.+?)\2\s*\)""")
+SPEAKER = re.compile(r"""<interface\s[^>]*?\bnpc="([^"]+)\"""")
 # An archetype a treasure list drops (arch/**/*.trs).
 TREASURE_ARCH = re.compile(r"^\s*arch (\S+)", re.M)
 
@@ -250,7 +255,9 @@ class AuthoredContent:
     ``item_home``, ``stock`` the names among them any archetype has,
     ``item_maps`` the maps that place an object of each name (at most two:
     more say no more), ``special`` the names of placed keys and quest
-    items, and ``loose`` those a treasure list drops or a script holds.
+    items, and ``loose`` those a treasure list drops or a script holds;
+    ``window_titles`` the titles, case folded, that dialogue windows show
+    in place of a speaker's name (a scene, a gate).
     """
     texts: set[str] = field(default_factory=set)
     sources: dict[tuple[str, int, int], list[AuthoredSource]] = field(default_factory=dict)
@@ -265,6 +272,7 @@ class AuthoredContent:
     item_maps: dict[str, set[str]] = field(default_factory=dict)
     special: set[str] = field(default_factory=set)
     loose: set[str] = field(default_factory=set)
+    window_titles: set[str] = field(default_factory=set)
 
     def at(self, map_path: str, x: int, y: int) -> list[AuthoredSource]:
         return self.sources.get((map_path, x, y), [])
@@ -280,6 +288,7 @@ class AuthoredContent:
                 content.loose.add(_item_key(defaults.get(arch, {}).get("name") or
                                             arch.replace("_", " ")))
         map_root = root / "maps"
+        speakers: set[str] = set()
         for path in (sorted(map_root.rglob("*")) if maps is None else maps):
             try:
                 if not path.is_file():
@@ -287,10 +296,18 @@ class AuthoredContent:
                 data = path.read_bytes()
             except OSError:
                 continue
+            if path.suffix in (".xml", ".py"):
+                text = data.decode("utf-8", "replace")
+                content.window_titles.update(
+                    unescape(plain or quoted).casefold()
+                    for plain, _, quoted in WINDOW_TITLE.findall(text))
+                speakers.update(unescape(name).casefold() for name in SPEAKER.findall(text))
+                continue
             if not data.startswith(b"arch map\n"):
                 continue
             key = "/" + path.relative_to(map_root).as_posix()
             content._scan_map(key, data.decode("utf-8", "replace"), defaults)
+        content.window_titles -= speakers
         return content
 
     def book_title(self, digest: str) -> str:

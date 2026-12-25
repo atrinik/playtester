@@ -250,6 +250,9 @@ def day_notes(r: Records) -> str:
         said = _cut(row.get("text"), 260)
         if row.get("kind") == "npc" and name[:1].isupper():
             people[name].append(said)
+        elif said and row.get("kind") == "scene":   # knowledge.told
+            where = r.place(str(row.get("map") or ""))
+            lines.append(f"- {name}{f' at {where}' if where else ''}: {said}")
         elif said:
             where = r.place(str(row.get("map") or ""))
             read.append(f"- a {row.get('kind') or 'text'}{f' at {where}' if where else ''}"
@@ -373,7 +376,8 @@ def validate(kind: str, answer: str, text: str) -> tuple[dict[str, Any] | None, 
 
 
 def records(memory: Any, character: str, kind: str, now: float, *,
-            place: Callable[[str], str], timeout: float = 5.0) -> Records:
+            place: Callable[[str], str], content: Any = None,
+            timeout: float = 5.0) -> Records:
     """What the next entry of a kind is written from."""
     from . import knowledge
 
@@ -392,8 +396,8 @@ def records(memory: Any, character: str, kind: str, now: float, *,
         deaths=[d for d in deaths if isinstance(d, dict) and float(d.get("time") or 0) >= since]
         if isinstance(deaths, list) else [],
         learned=[] if kind == GAME else sorted(
-            (row for row in memory.knowledge(character, kinds=knowledge.KINDS, limit=200,
-                                             timeout=timeout)
+            (row for row in knowledge.told(memory.knowledge(
+                character, kinds=knowledge.KINDS, limit=200, timeout=timeout), content)
              if float(row.get("first_at") or 0.0) >= since),
             key=lambda row: float(row["first_at"])),
         pages=memory.journals(character, timeout=timeout) if kind == GAME else [],

@@ -351,6 +351,15 @@ def placed(rows: list[dict[str, Any]], content: Any) -> list[dict[str, Any]]:
             place(row, row.get("kind"), row.get("name"), content) for row in rows]
 
 
+def told(rows: list[dict[str, Any]], content: Any) -> list[dict[str, Any]]:
+    """The rows with what no one said as a "scene": every dialogue window is
+    kept as a person's words, and a few have a title of their own instead of
+    a speaker (``AuthoredContent.window_titles``)."""
+    titles = getattr(content, "window_titles", None) or ()
+    return [{**row, "kind": "scene"} if row.get("kind") == NPC and
+            str(row.get("name") or "").casefold() in titles else row for row in rows]
+
+
 def recent(client: Any, *, kinds: tuple[str, ...] = (), limit: int = 20,
            timeout: float = 1.0) -> list[dict[str, Any]]:
     """Her newest knowledge rows, for the dashboard."""
