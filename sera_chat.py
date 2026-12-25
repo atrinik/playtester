@@ -811,7 +811,8 @@ MENU_DESCRIPTIONS = {
                      "a hypothesis as true. 'map' is where a thing belongs; 'read_on' "
                      "is only where she read it.",
     "get_journal": "Her own journal: how she sees each place, person, creature, "
-                   "region and island, and the whole world. Give name for one of them. "
+                   "region and island, and the whole world. Give name for one of them; "
+                   "without it also her last diary entries. "
                    "Her opinion, not confirmed fact.",
     "get_reviews": "How her last half-days went: play time, XP an hour, farms, trips, "
                    "deaths, stalls and the findings that cost most time. Give scene (a "

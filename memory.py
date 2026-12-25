@@ -44,6 +44,8 @@ ACTIVITY_PRUNE_ROWS = 500
 ACTIVITY_READ_LIMIT = 50_000
 # Her reviews (review.py): the newest kept, about two months.
 REVIEW_ROWS = 120
+# Her diary (diary.py): over a year of about five entries a day.
+DIARY_ROWS = 2000
 
 # Observations (docs/LEARNING_AND_FEEDBACK.md 4.2): at most this many rows a
 # character, the least recently seen unreferenced ones evicted first,
@@ -889,8 +891,31 @@ class BotMemory:
                        created_at REAL NOT NULL,
                        updated_at REAL NOT NULL,
                        revision INTEGER NOT NULL DEFAULT 1,
+                       opinion TEXT NOT NULL DEFAULT '',
+                       was_json TEXT NOT NULL DEFAULT '[]',
                        PRIMARY KEY (server, account, character, key)
                    )""")
+            # What she thinks of it, and her earlier views (2026-12-24).
+            _add_column(db, "journals", "opinion TEXT NOT NULL DEFAULT ''")
+            _add_column(db, "journals", "was_json TEXT NOT NULL DEFAULT '[]'")
+            # Her diary (diary.py): dated entries, only ever added. Private too.
+            db.execute(
+                """CREATE TABLE IF NOT EXISTS diary (
+                       id INTEGER PRIMARY KEY,
+                       server TEXT NOT NULL,
+                       account TEXT NOT NULL,
+                       character TEXT NOT NULL,
+                       at REAL NOT NULL,
+                       since REAL NOT NULL,
+                       kind TEXT NOT NULL,
+                       title TEXT NOT NULL,
+                       mood TEXT NOT NULL,
+                       text TEXT NOT NULL,
+                       data_json TEXT NOT NULL,
+                       model TEXT NOT NULL
+                   )""")
+            db.execute("""CREATE INDEX IF NOT EXISTS diary_by_time
+                          ON diary (server, account, character, at)""")
         self._chat_appends = 0
         self._observation_inserts = 0
         self._knowledge_inserts = 0
@@ -1509,27 +1534,32 @@ class BotMemory:
                     [(reader, str(summary)[:600], *scope, i) for i in marked])
 
     JOURNAL_COLUMNS = ("key", "kind", "name", "parent", "view", "summary", "text",
-                       "model", "notes_hash", "created_at", "updated_at", "revision")
+                       "model", "notes_hash", "created_at", "updated_at", "revision", "opinion")
 
     def save_journals(self, character: str, pages: list[dict[str, Any]], *,
                       timeout: float = 10.0) -> None:
         """Write journal pages (journals.py), or write them again: a page's
-        first date is kept and its revision goes up."""
+        first date is kept and its revision goes up. ``was`` is her earlier
+        views of it (journals.changed)."""
         with self._connect(timeout) as db:
             db.executemany(
                 """INSERT INTO journals
                        (server, account, character, key, kind, name, parent, view,
-                        summary, text, model, notes_hash, created_at, updated_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        summary, text, model, notes_hash, opinion, was_json,
+                        created_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                    ON CONFLICT(server, account, character, key) DO UPDATE SET
                        kind = excluded.kind, name = excluded.name,
                        parent = excluded.parent, view = excluded.view,
                        summary = excluded.summary, text = excluded.text,
                        model = excluded.model, notes_hash = excluded.notes_hash,
+                       opinion = excluded.opinion, was_json = excluded.was_json,
                        updated_at = excluded.updated_at, revision = revision + 1""",
                 [(self.server, self.account, character.casefold(),
                   *(str(page[k]) for k in ("key", "kind", "name", "parent", "view",
                                            "summary", "text", "model", "notes_hash")),
+                  str(page.get("opinion") or ""),
+                  json.dumps(page.get("was") or [], ensure_ascii=False),
                   float(page["at"]), float(page["at"])) for page in pages])
 
     def tidy_journals(self, character: str, drop: Iterable[str], parents: dict[str, str], *,
@@ -1550,11 +1580,50 @@ class BotMemory:
         """Every journal page, by kind and name."""
         with self._connect(timeout) as db:
             rows = db.execute(
-                f"""SELECT {", ".join(self.JOURNAL_COLUMNS)} FROM journals
+                f"""SELECT {", ".join(self.JOURNAL_COLUMNS)}, was_json FROM journals
                     WHERE server = ? AND account = ? AND character = ?
                     ORDER BY kind, name, key""",
                 (self.server, self.account, character.casefold())).fetchall()
-        return [dict(zip(self.JOURNAL_COLUMNS, row)) for row in rows]
+        return [{**dict(zip(self.JOURNAL_COLUMNS, row)), "was": json.loads(row[-1])}
+                for row in rows]
+
+    DIARY_COLUMNS = ("id", "at", "since", "kind", "title", "mood", "text", "model")
+
+    def add_diary(self, character: str, entry: dict[str, Any], *,
+                  timeout: float = 10.0) -> int:
+        """Add an entry to her diary (diary.py); the newest DIARY_ROWS stay."""
+        owner = self.server, self.account, character.casefold()
+        with self._connect(timeout) as db:
+            added = db.execute(
+                """INSERT INTO diary (server, account, character, at, since, kind, title,
+                                      mood, text, model, data_json)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (*owner, float(entry["at"]), float(entry["since"]),
+                 *(str(entry[k]) for k in ("kind", "title", "mood", "text", "model")),
+                 json.dumps(entry.get("data") or {}, ensure_ascii=False))).lastrowid
+            db.execute(
+                """DELETE FROM diary WHERE id IN (
+                       SELECT id FROM diary WHERE server = ? AND account = ? AND character = ?
+                       ORDER BY at DESC, id DESC LIMIT -1 OFFSET ?)""", (*owner, DIARY_ROWS))
+        return int(added or 0)
+
+    def diary_count(self, character: str, *, timeout: float = 10.0) -> int:
+        with self._connect(timeout) as db:
+            return int(db.execute(
+                "SELECT count(*) FROM diary WHERE server = ? AND account = ? AND character = ?",
+                (self.server, self.account, character.casefold())).fetchone()[0])
+
+    def diary(self, character: str, *, kind: str = "", limit: int = 100,
+              timeout: float = 10.0) -> list[dict[str, Any]]:
+        """Her diary's entries, the newest first; ``kind`` for one kind."""
+        with self._connect(timeout) as db:
+            rows = db.execute(
+                f"""SELECT {", ".join(self.DIARY_COLUMNS)}, data_json FROM diary
+                    WHERE server = ? AND account = ? AND character = ? AND (? = '' OR kind = ?)
+                    ORDER BY at DESC, id DESC LIMIT ?""",
+                (self.server, self.account, character.casefold(), kind, kind,
+                 max(1, min(int(limit), DIARY_ROWS)))).fetchall()
+        return [{**json.loads(row[-1]), **dict(zip(self.DIARY_COLUMNS, row))} for row in rows]
 
     LEAD_COLUMNS = ("id", "kind", "subject", "detail", "map", "knowledge_id", "model",
                     "created_at", "updated_at", "status", "note")

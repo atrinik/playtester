@@ -8,6 +8,7 @@ cases, so the parallel runner (which loads only test_bot) runs them too.
 from __future__ import annotations
 
 import json
+import sqlite3
 import tempfile
 import unittest
 from unittest import mock
@@ -53,7 +54,7 @@ def memories(**more) -> journals.Memories:
         "fights": {"/moss/bog": {"fights": 60, "won": 57, "retreated": 3}}, **more})
 
 
-def answer(text: str, view: str = "kind", summary: str = "Odo greets me."):
+def answer(text: str, view: str = "fond", summary: str = "Odo greets me."):
     return json.dumps({"text": text, "view": view, "summary": summary})
 
 
@@ -157,7 +158,7 @@ class JournalPageTests(unittest.TestCase):
         self.assertEqual(dropped, 1)
         self.assertNotIn("Brell", page["text"])
         self.assertIn("I liked that.", page["text"])
-        self.assertEqual(page["view"], "kind")
+        self.assertEqual(page["view"], "fond")
 
     def test_no_usable_answer_is_no_page_and_an_odd_view_is_unsure(self):
         one = self.found()["person:odo"]
@@ -225,13 +226,12 @@ class JournalWriterTests(unittest.TestCase):
     def pages(self) -> dict[str, dict]:
         return {p["key"]: p for p in self.memory.journals("Sera")}
 
-    def test_each_page_is_written_once_by_the_model_for_its_kind(self):
+    def test_each_page_is_written_once_by_the_large_model(self):
         writer = self.writer()
         self.run_for(writer)
         by = {key: page["model"] for key, page in self.pages().items()}
         self.assertEqual(by.pop("creature:bog toad"), journals.BY_RULE)
-        self.assertIn("/small/", by.pop("person:odo"))
-        self.assertEqual(len(by), 5)
+        self.assertEqual(len(by), 6)
         self.assertTrue(all("/large/" in model for model in by.values()), by)
         # The world last, and nothing again while her notes stay the same.
         self.assertEqual(self.asked[-1][0], LARGE)
@@ -265,33 +265,21 @@ class JournalWriterTests(unittest.TestCase):
         self.assertEqual((again["revision"], again["created_at"]), (2, first["created_at"]))
         self.assertGreater(again["updated_at"], first["updated_at"])
 
-    def test_the_small_pages_go_on_without_the_large_model(self):
+    def test_nothing_is_lost_while_the_large_model_is_away(self):
         self.down.add(LARGE)
         writer = self.writer()
         self.run_for(writer)
-        self.assertEqual(set(self.pages()), {"person:odo", "creature:bog toad"})
+        self.assertEqual(set(self.pages()), {"creature:bog toad"})
         status = writer.status()
         self.assertGreater(status["errors"], 0)
         self.assertTrue(status["last_error"])
-        # Asked less and less often.
-        self.assertLess(sum(host == LARGE for host, _ in self.asked), 10)
+        # Asked less and less often, and the small one never in its place.
+        self.assertLess(len(self.asked), 10)
+        self.assertEqual({host for host, _ in self.asked}, {LARGE})
         self.down.clear()
-        self.now += journals.BACKOFF_MAX
+        self.now += journals.RETRY_SECONDS
         self.run_for(writer)
         self.assertEqual(len(self.pages()), 7)
-
-    def test_the_large_pages_go_on_without_the_small_model(self):
-        self.down.add(SMALL)
-        self.run_for(self.writer())
-        self.assertEqual(set(self.found_keys()) - set(self.pages()), {"person:odo"})
-
-    def test_one_address_may_serve_both_models(self):
-        self.run_for(self.writer(big_url=SMALL))
-        by = {key: page["model"].split("/")[1] for key, page in self.pages().items()
-              if page["model"].startswith("journals/")}
-        self.assertEqual({key for key, model in by.items() if model == "small"},
-                         {"person:odo"})
-        self.assertEqual(by[journals.WORLD_KEY], "large")
 
     def test_a_page_that_always_fails_holds_up_no_other(self):
         self.fail_on = "Black Bog"
@@ -325,7 +313,7 @@ class JournalWriterTests(unittest.TestCase):
 
     def test_a_busy_gate_costs_no_second_look_at_her_memory(self):
         gate = BackgroundGate(clock=lambda: 0.0)
-        writer = self.writer(gate=gate)
+        writer = self.writer(gate=gate, big_url="", big_model="")
         looks = []
         look = writer.memories
         writer.memories = lambda *args: looks.append(1) or look(*args)
@@ -373,14 +361,14 @@ class JournalWriterTests(unittest.TestCase):
         self.assertFalse(client.journals.slot.chatting())  # the chat is built later
         client.owner_chat = SimpleNamespace(in_use=lambda: True)
         self.assertTrue(client.journals.slot.chatting())
-        self.assertEqual((client.journals.model, client.journals.big_model, client.journals.level()),
-                         ("small", "large", 66))
+        self.assertEqual((client.journals.model, client.journals.large, client.journals.level()),
+                         ("large", True, 66))
 
     def test_large_pages_wait_while_the_owner_chats(self):
         chatting = [True]
         writer = self.writer(slot=LargeSlot(lambda: chatting[0]))
         self.run_for(writer)
-        self.assertEqual({host for host, _ in self.asked}, {SMALL})
+        self.assertEqual(self.asked, [])
         self.assertLessEqual(writer.step(), journals.CHAT_WAIT_SECONDS)
         chatting[0] = False
         self.run_for(writer)
@@ -391,7 +379,7 @@ class JournalWriterTests(unittest.TestCase):
         self.assertTrue(slot.take())
         writer = self.writer(slot=slot)
         self.run_for(writer)
-        self.assertEqual({host for host, _ in self.asked}, {SMALL})
+        self.assertEqual(self.asked, [])
         slot.release()
         # Taken between her look and the request: no page waits for that one.
         with mock.patch.object(slot, "free", return_value=True):
@@ -413,8 +401,96 @@ class JournalWriterTests(unittest.TestCase):
         writer = self.writer(transport=transport)
         self.run_for(writer)
         self.assertTrue(all(large == running for large, running in seen), seen)
-        self.assertEqual({large for large, _ in seen}, {True, False})
+        self.assertEqual({large for large, _ in seen}, {True})
         self.assertFalse(writer.slot.running)
+
+    def test_her_view_and_opinion_are_kept_when_they_change(self):
+        replies = [("wary", "I do not trust Odo."), ("wary", "Odo still talks too much."),
+                   ("fond", "Odo grew on me.")]
+        requests = []
+
+        def transport(url, headers, body, timeout):
+            request = json.loads(body)
+            words = request["messages"][-1]["content"]
+            view, opinion = "unsure", ""
+            if "Subject: Odo" in words:
+                requests.append(words)
+                view, opinion = replies[len(requests) - 1]
+            return 200, json.dumps({"choices": [{"finish_reason": "stop", "message": {
+                "content": json.dumps({"text": "I know this place and its people well. " * 3,
+                                       "summary": "I know it.", "opinion": opinion,
+                                       "view": view})}}]}).encode()
+
+        writer = self.writer(transport=transport)
+        for turn in range(3):
+            self.found.rows[0]["text"] = f"Welcome to Fenton, stranger {turn}. " * 8
+            self.now += journals.REWRITE_SECONDS
+            self.run_for(writer, 12)
+        page = self.pages()["person:odo"]
+        self.assertEqual((page["view"], page["opinion"]), replies[2])
+        # The same feeling in new words is no change of mind.
+        self.assertEqual([(w["view"], w["opinion"]) for w in page["was"]], [replies[1]])
+        self.assertNotIn("before", requests[0])
+        self.assertIn(replies[0][1], requests[1])
+
+    def test_a_known_name_is_known_however_it_is_quoted(self):
+        for known in ("Odo sells Reeds. O'Malley fishes.", "Odo sells Reeds. O’Malley fishes."):
+            for text in ("I met ‘Odo’ there.", "I met 'Odo' there.", "I think Odo’ll come.",
+                         "I like the Reeds’ songs.", "I like old O’Malley.", "I like Odo's hat.",
+                         "Honestly, I'm glad.", "I'm glad Odo came."):
+                with self.subTest(text, known=known):
+                    self.assertEqual(journals.grounded(text, known), (text, 0))
+        self.assertEqual(journals.grounded("I'm no Mirabel.", "Odo"), ("", 1))
+
+    def test_an_opinion_lost_to_the_check_leaves_the_one_before(self):
+        texts = iter(["Odo is a bore, but I'm fond of him.", "He is no Mirabel."])
+
+        def transport(url, headers, body, timeout):
+            of_him = "Subject: Odo" in json.loads(body)["messages"][-1]["content"]
+            return 200, json.dumps({"choices": [{"finish_reason": "stop", "message": {
+                "content": json.dumps({"text": "I know this place and its people well. " * 3,
+                                       "summary": "I know it.", "view": "fond",
+                                       "opinion": next(texts) if of_him else ""})}}]}).encode()
+
+        writer = self.writer(transport=transport)
+        self.run_for(writer, 12)
+        self.found.rows[0]["text"] = "Welcome to Fenton, stranger. " * 8
+        self.now += journals.REWRITE_SECONDS
+        self.run_for(writer, 12)
+        self.assertEqual(self.pages()["person:odo"]["opinion"], "Odo is a bore, but I'm fond of him.")
+
+    def test_the_slot_is_given_back_whatever_goes_wrong(self):
+        writer = self.writer()
+        with mock.patch("atrinik_bot.journals.build_request", side_effect=RuntimeError):
+            with self.assertRaises(RuntimeError):
+                self.run_for(writer, 12)
+        self.assertFalse(writer.slot.running)
+
+    def test_a_memory_from_before_opinions_is_kept(self):
+        with sqlite3.connect(self.memory.path) as db:
+            db.execute("DROP TABLE journals")
+            db.execute("DROP TABLE diary")
+            db.execute("""CREATE TABLE journals (
+                server TEXT NOT NULL, account TEXT NOT NULL, character TEXT NOT NULL,
+                key TEXT NOT NULL, kind TEXT NOT NULL, name TEXT NOT NULL, parent TEXT NOT NULL,
+                view TEXT NOT NULL, summary TEXT NOT NULL, text TEXT NOT NULL,
+                notes_hash TEXT NOT NULL, model TEXT NOT NULL, created_at REAL NOT NULL,
+                updated_at REAL NOT NULL, revision INTEGER NOT NULL DEFAULT 1,
+                PRIMARY KEY (server, account, character, key))""")
+            db.execute("INSERT INTO journals VALUES ('s','a','sera','person:odo','person','Odo','',"
+                       "'kind','He sells.','He sells reeds.','h','m',1,2,1)")
+        db.close()
+        memory = BotMemory(self.memory.path, server="s", account="a")
+        page, = memory.journals("Sera")
+        self.assertEqual((page["text"], page["opinion"], page["was"]), ("He sells reeds.", "", []))
+        self.assertEqual(memory.diary("Sera"), [])
+
+    def test_an_opinion_names_nobody_she_does_not_know(self):
+        one = journals.Subject("person:odo", "person", "Odo", lines=["Odo sells reeds."])
+        page, _ = journals.validate(json.dumps({
+            "text": "Odo sells reeds, and he sells them all day long.", "summary": "Odo.",
+            "opinion": "I like him. He is no Mirabel, though.", "view": "fond"}), one)
+        self.assertEqual((page["opinion"], page["view"]), ("I like him.", "fond"))
 
     def test_without_a_chat_model_the_interpreters_writes_every_page(self):
         self.run_for(self.writer(big_url="", big_model=""))

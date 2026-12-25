@@ -22,16 +22,20 @@ stays small, and the big picture follows from the small ones.
   from. When they change it is written again, at most every
   ``REWRITE_SECONDS`` (``BIG_REWRITE_SECONDS`` for an island and the world);
   counts are rounded (``roughly``), so one more fight changes nothing.
-- **The local models she has.** The interpreter's endpoint and model
-  (``--interpreter-url``) write the pages of people, the chat's
-  (``--chat-url``, the large model) all others; without a chat the
-  interpreter's writes them too. No new endpoint, key or flag, and nothing
-  runs without the interpreter.
+- **Her own opinion, apart from the facts.** ``opinion`` is what she thinks
+  of the subject and ``view`` how she feels about it. The reasons must be in
+  her notes, the verdict is hers. When her view changes, the earlier one is
+  kept in ``was`` (owner request, 2026-12-24).
+- **Her diary.** The same thread asks for the dated entries (diary.py).
+- **The local model she has.** The chat's endpoint and model (``--chat-url``,
+  the large model) write everything; without a chat the interpreter's
+  (``--interpreter-url``) writes the pages, and there is no diary. No new
+  endpoint, key or flag, and nothing runs without the interpreter.
 - **Off the event loop.** One daemon thread (``sera-journals``) does every
   request and database call, one request at a time and at least
-  ``PACE_SECONDS`` apart; the large ones share one slot with the chat and
-  other background work (local_model.LargeSlot); the small pages share the background readers' gate
-  (local_model.BackgroundGate).
+  ``PACE_SECONDS`` apart. The large model's one slot is shared with the chat
+  and other background work (local_model.LargeSlot), the interpreter's with
+  the background readers (local_model.BackgroundGate).
 - **An opinion, never a rule.** The dashboard and the Sera chat show the
   pages; nothing that decides what she does reads them. They stay in her
   private memory, and nothing on the public feedback path reads them.
@@ -50,7 +54,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
-from . import knowledge
+from . import diary, knowledge
 from .knowledge_links import Atlas, atlas
 from .local_model import (BACKGROUND_GATE, BACKGROUND_MAX_TOKENS,
                           BACKGROUND_TIMEOUT,
@@ -60,20 +64,18 @@ from .local_model import (BACKGROUND_GATE, BACKGROUND_MAX_TOKENS,
 
 log = logging.getLogger(__name__)
 
-PROMPT_VERSION = "j1"
+PROMPT_VERSION = "j2"
 # Who wrote a page no model did.
 BY_RULE = "journals/rules"
 PERSON, CREATURE, PLACE, REGION, ISLAND, WORLD = (
     "person", "creature", "place", "region", "island", "world")
 BIG = (ISLAND, WORLD)
-# The pages the large model writes: from many notes a small one draws wrong
-# sums ("no victory is possible" of a forest where she wins most fights).
-LARGE = (PLACE, REGION, *BIG)
 WORLD_KEY = "world:"
 # How she may see each kind of page's subject.
 PLACE_VIEWS = ("safe", "mixed", "risky", "deadly", "unsure")
 VIEWS = {
-    PERSON: ("kind", "helpful", "neutral", "shady", "evil", "unsure"),
+    PERSON: ("fond", "trust", "admire", "amused", "pity", "indifferent", "wary",
+             "dislike"),
     CREATURE: ("easy", "tough", "deadly"),
     PLACE: PLACE_VIEWS, REGION: PLACE_VIEWS, ISLAND: PLACE_VIEWS, WORLD: PLACE_VIEWS,
 }
@@ -88,12 +90,15 @@ NOTES_CHARACTERS = 6000
 EXCERPT = 500
 LINE = 260
 LISTED = 25
-# Low: a page tells her notes, and a warmer model embroiders them.
-TEMPERATURE = 0.3
+# A page tells her notes, and a much warmer model embroiders them.
+TEMPERATURE = 0.5
 MAX_TOKENS = BACKGROUND_MAX_TOKENS
 # The large model reasons and answers within 8k tokens, notes included.
 BIG_MAX_TOKENS = 3072
 SUMMARY_CHARACTERS = 240
+OPINION_CHARACTERS = 400
+# Earlier views kept with a page.
+WAS = 5
 TEXT_CHARACTERS = 2400
 MIN_CHARACTERS = 40
 PACE_SECONDS = 60.0
@@ -117,11 +122,17 @@ SYSTEM_PROMPT = (
     "private journal in the first person. You get your own notes on one subject. "
     "Answer with JSON only:\n"
     "- text: the journal page about it, in plain prose, {words}. Say what matters "
-    "about it, how the things in the notes hang together, what you think of it, "
+    "about it, how the things in the notes hang together, "
     "and what is left to do there if the notes name something.\n"
     "- summary: the same in one sentence of at most 30 words that names the subject.\n"
-    "- view: how you see it, one of: {views}.\n"
-    "Use only the notes. Never add a name, a place, an event, a reason, a look, a "
+    "- opinion: what you honestly think of it, in one to three short, frank "
+    "sentences, as you would tell a friend: that you like it or do not, and the one "
+    "thing about it that made you feel so. Take a side; never 'seems', 'intriguing', "
+    "'makes me wonder' or 'mixed feelings'. Do not repeat the text. If all you know "
+    "is a sale or a paid service, a few dry words will do.\n"
+    "- view: {asked}, one of: {views}.\n"
+    "In text and summary use only the notes. In the opinion the feeling is yours, "
+    "but its reasons are in the notes. Never add a name, a place, an event, a reason, a look, a "
     "sound or a mood they do not give. Short notes make a short page: no questions, "
     "nothing you wonder about, and no remark that would fit any place, such as that "
     "caution is needed, that secrets may lie there or that the way ahead is uncertain. "
@@ -141,6 +152,7 @@ _UNFILLED = re.compile(r"\{[a-z_.]+\}")
 _HER = re.compile(r"\bthe (?:character|player)\b", re.I)
 _SENTENCE_END = re.compile(r"(?<=[.!?])\s+")
 _NAME = re.compile(r"[A-Z][a-zA-Z']{2,}")
+_ENDING = re.compile(r"'(?:s|ll|d|ve|re)?$")
 
 
 @dataclass
@@ -155,6 +167,8 @@ class Subject:
     lines: list[str] = field(default_factory=list)
     # The finished page, when no model writes it.
     page: dict[str, str] | None = None
+    # The page as it stands; not part of the notes.
+    before: dict[str, Any] | None = None
 
     @property
     def notes(self) -> str:
@@ -519,24 +533,29 @@ def _where(key: str, region_of: dict[str, str], names: dict[str, str]) -> str:
     return names[key] if not region or region == names[key] else f"{names[key]}, {region}"
 
 
-def build_request(model: str, one: Subject) -> dict[str, Any]:
+def build_request(model: str, one: Subject, *, large: bool = False) -> dict[str, Any]:
     views = VIEWS[one.kind]
     return {
         "model": model,
         "messages": [
             {"role": "system", "content": SYSTEM_PROMPT.format(
                 words=f"at most {max(MIN_WORDS, min(WORDS[one.kind], len(one.notes.split())))} words",
-                views=", ".join(views))},
+                asked=("how you feel about them" if one.kind == PERSON else
+                       "how safe it is for you"), views=", ".join(views))},
             {"role": "user", "content":
-                f"Subject: {one.name} ({WHAT[one.kind]})\nYour notes:\n{one.notes}"}],
+                f"Subject: {one.name} ({WHAT[one.kind]})\nYour notes:\n{one.notes}"
+                + (f"\nWhat you thought of it before (keep to it, in new words, unless "
+                   f"the notes change your mind): {one.before['opinion']}"
+                   if one.before and one.before.get("opinion") else "")}],
         "temperature": TEMPERATURE,
-        "max_tokens": BIG_MAX_TOKENS if one.kind in LARGE else MAX_TOKENS,
+        "max_tokens": BIG_MAX_TOKENS if large else MAX_TOKENS,
         "stream": False,
         "response_format": {"type": "json_schema", "json_schema": {
             "name": "journal", "strict": True, "schema": {
                 "type": "object", "additionalProperties": False,
-                "required": ["text", "summary", "view"],
+                "required": ["text", "summary", "opinion", "view"],
                 "properties": {"text": {"type": "string"}, "summary": {"type": "string"},
+                               "opinion": {"type": "string"},
                                "view": {"type": "string", "enum": list(views)}}}}},
     }
 
@@ -545,12 +564,15 @@ def grounded(text: str, known: str) -> tuple[str, int]:
     """The text without the sentences that name something ``known`` does not
     (a capitalised word past a sentence's first, which may be any word), and
     how many went."""
-    known = known.casefold()
+    known = known.replace("’", "'").casefold()
     kept, dropped = [], 0
     for sentence in _SENTENCE_END.split(text):
-        first = _NAME.match(sentence.lstrip("\"'“‘("))
-        words = [w.group().removesuffix("'s").casefold() for w in _NAME.finditer(sentence)]
-        if first and words:
+        plain = sentence.replace("’", "'")
+        first = _NAME.match(plain.lstrip("\"'“‘("))
+        # "I'm" is no name, and "Odo's", "Odo'll" and 'Odo' name Odo.
+        words = [_ENDING.sub("", w.group()).casefold() for w in _NAME.finditer(plain)
+                 if not w.group().startswith("I'")]
+        if first and words and not first.group().startswith("I'"):
             words = words[1:]
         if all(word in known for word in words):
             kept.append(sentence)
@@ -572,10 +594,24 @@ def validate(answer: str, one: Subject) -> tuple[dict[str, str] | None, int]:
     summary, _ = grounded(_SPACE.sub(" ", str(found.get("summary") or "")).strip(), known)
     if len(text) < MIN_CHARACTERS:
         return None, dropped
+    opinion, _ = grounded(_SPACE.sub(" ", str(found.get("opinion") or "")).strip(), known)
     view = str(found.get("view") or "").strip().casefold()
     return {"text": _cut(text, TEXT_CHARACTERS),
             "summary": _cut(summary or _SENTENCE_END.split(text)[0], SUMMARY_CHARACTERS),
+            "opinion": _cut(opinion, OPINION_CHARACTERS),
             "view": view if view in VIEWS[one.kind] else "unsure"}, dropped
+
+
+def changed(before: dict[str, Any] | None, view: str) -> list[dict[str, Any]]:
+    """Her earlier views of a subject, the newest first: what she thought
+    before joins them when her view is another now."""
+    if before is None:
+        return []
+    was = list(before.get("was") or [])
+    if before.get("opinion") and before["view"] != view:
+        was.insert(0, {"view": before["view"], "opinion": before["opinion"],
+                       "at": before["updated_at"]})
+    return was[:WAS]
 
 
 def select(pages: list[dict[str, Any]], name: str = "", limit: int = 5) -> dict[str, Any]:
@@ -594,8 +630,8 @@ def select(pages: list[dict[str, Any]], name: str = "", limit: int = 5) -> dict[
     for page in sorted(pages, key=lambda p: p["name"]):
         if page["key"] not in keys:
             others[page["kind"]].append(page["name"])
-    return {"pages": [{k: p[k] for k in ("kind", "name", "view", "summary", "text",
-                                         "updated_at")} for p in chosen],
+    return {"pages": [{k: p.get(k, "") for k in ("kind", "name", "view", "summary", "text",
+                                         "opinion", "updated_at")} for p in chosen],
             "other_pages": dict(others)}
 
 
@@ -629,9 +665,12 @@ class JournalWriter:
                  pace: float = PACE_SECONDS, timeout: float = BACKGROUND_TIMEOUT,
                  gate: BackgroundGate = BACKGROUND_GATE,
                  slot: LargeSlot | None = None):
-        self.url, self.model, self.__key = endpoint_url(url), model.strip(), key
-        self.big_url = endpoint_url(big_url) if big_url.strip() else ""
-        self.big_model, self.__big_key = big_model.strip(), big_key
+        # The large model when there is one: from many notes a small one draws
+        # wrong sums, and it has no opinions.
+        self.large = bool(big_url.strip())
+        self.url = endpoint_url(big_url if self.large else url)
+        self.model = (big_model if self.large else model).strip()
+        self.__key = big_key if self.large else key
         self.graph, self.store, self.character = graph, store, character
         self.content, self.level = content, level
         self.transport, self.clock = transport, clock
@@ -643,18 +682,16 @@ class JournalWriter:
         self._thread: threading.Thread | None = None
         self._lock = threading.Lock()
         self.next_at = 0.0
-        # Each model's failures in a row and when it is asked again, by
-        # whether it is the large one (one address may serve both).
-        self._down: dict[bool, tuple[int, float]] = {}
+        # The model's failures in a row, and when it is asked again.
+        self._failures, self._down_until = 0, 0.0
         self._forget("")
         self.sent = self.written = self.rejected = self.dropped = 0
         self.no_answer = self.errors = 0
-        self.waiting = 0
+        self.waiting = self.entries = 0
         self.last_error, self.last_error_at = "", None
-        for target in (self.url, self.big_url):
-            if target and public_host(target):
-                log.warning("journal endpoint is a public address: her knowledge would "
-                            "leave the machine; point it at a local or lab host")
+        if public_host(self.url):
+            log.warning("journal endpoint is a public address: her knowledge would "
+                        "leave the machine; point it at a local or lab host")
 
     def _forget(self, character: str) -> None:
         """Start afresh for this character."""
@@ -665,15 +702,16 @@ class JournalWriter:
         self._gone: dict[str, float] = {}
         # The page chosen while the readers' gate was busy.
         self._chosen: Subject | None = None
+        # When each kind of diary entry is looked at next.
+        self._diary_at = {diary.DAY: 0.0, diary.GAME: 0.0}
 
     def __repr__(self) -> str:
-        return f"JournalWriter(model={self.model!r}, big={self.big_model!r})"
+        return f"JournalWriter(model={self.model!r})"
 
     def status(self) -> dict[str, Any]:
         with self._lock:
             return {"active": True, "model": self.model,
-                    "big_model": self.big_model if self.big_url else self.model,
-                    "sent": self.sent, "written": self.written,
+                    "entries": self.entries, "sent": self.sent, "written": self.written,
                     "rejected": self.rejected, "dropped": self.dropped,
                     "no_answer": self.no_answer, "errors": self.errors,
                     "waiting": self.waiting, "last_error": self.last_error,
@@ -741,13 +779,9 @@ class JournalWriter:
         if gone or moved:
             memory.tidy_journals(character, gone, moved, timeout=5.0)
 
-    def _big(self, one: Subject) -> bool:
-        """Whether the large model writes a page."""
-        return one.kind in LARGE and bool(self.big_url)
-
     def step(self) -> float:
-        """One paced turn: write the first page due. Returns the seconds
-        until the next turn."""
+        """One paced turn: write the diary entry or the first page due.
+        Returns the seconds until the next turn."""
         now = self.clock()
         if now < self.next_at:
             return self.next_at - now
@@ -765,64 +799,84 @@ class JournalWriter:
             waiting = self.due(found, mem.pages, now)
             with self._lock:
                 self.waiting = len(waiting)
+            for page in waiting:
+                page.before = mem.pages.get(page.key)
             ready = [page for page in waiting if page.page is not None]
             if ready:
                 self._save(memory, character, [(page, page.page) for page in ready], BY_RULE)
                 return 0.0
-            # A model that does not answer holds up only its own pages.
-            until = {big: at for big, (_, at) in self._down.items()}
-            if self.big_url and not self.slot.free():
-                until[True] = max(until.get(True, 0.0), now + CHAT_WAIT_SECONDS)
-            one = next((page for page in waiting
-                        if now >= until.get(self._big(page), 0.0)), None)
-            if one is None:
-                return min([IDLE_SECONDS] + [
-                    max(1.0, until[self._big(page)] - now) for page in waiting])
-        big = self._big(one)
-        if big:
+            if now < self._down_until:
+                return min(IDLE_SECONDS, self._down_until - now)
+            if self.large and not self.slot.free():
+                return CHAT_WAIT_SECONDS
+            if self.large and (entry := self._entry_due(memory, character, now)):
+                if not self.slot.take():
+                    self._diary_at[entry[0]] = now   # taken just now
+                    return 1.0
+                try:
+                    self._write_entry(memory, character, *entry)
+                finally:
+                    self.slot.release()
+                return self._rest(now)
+            if not waiting:
+                return IDLE_SECONDS
+            one = waiting[0]
+        if self.large:
             if not self.slot.take():
-                return 1.0   # taken just now: the small pages go on
+                return 1.0   # taken just now
         else:
             wait = self.gate.acquire()
             if wait:
                 self._chosen = one
                 return wait
         began = self.clock()
-        self._write(memory, character, one, big)
+        try:
+            self._write(memory, character, one)
+        finally:
+            (self.slot if self.large else self.gate).release()
+        return self._rest(began)
+
+    def _rest(self, began: float) -> float:
         self.next_at = self.clock() + background_wait(self.pace, self.clock() - began)
         return self.next_at - self.clock()
 
-    def _write(self, memory: Any, character: str, one: Subject, big: bool) -> None:
-        model = self.big_model if big else self.model
+    def _ask(self, request: dict[str, Any], label: str) -> str | None:
+        """The model's answer; None when there is none, noted in the
+        counters."""
         with self._lock:
             self.sent += 1
         try:
-            try:
-                answer = send(self.transport, self.big_url if big else self.url,
-                              self.__big_key if big else self.__key,
-                              build_request(model, one), self.timeout, label="journal")
-            finally:
-                (self.slot if big else self.gate).release()
+            answer = send(self.transport, self.url, self.__key, request, self.timeout,
+                          label=label)
         except NoAnswer:
             with self._lock:
                 self.no_answer += 1
-            self._again_later(one)
-            return
+            return None
         except Refused as error:
             self._error(str(error))
-            self._again_later(one)
-            return
+            return None
+        self._failures = 0
+        return answer
+
+    def _failed(self, error: RetryableError) -> None:
+        self._error(str(error))
+        self._down_until = self.clock() + min(
+            BACKOFF_MAX, BACKOFF_START * 2 ** min(self._failures, 10))
+        self._failures += 1
+
+    def _write(self, memory: Any, character: str, one: Subject) -> None:
+        try:
+            answer = self._ask(build_request(self.model, one, large=self.large), "journal")
         except RetryableError as error:
-            self._error(str(error))
+            self._failed(error)
             # The page waits too, one that always fails must not stay first,
             # but no longer each time: that is the model's fault as a rule.
             self._retry[one.key] = (self._retry.get(one.key, (0, 0.0))[0],
                                     self.clock() + RETRY_SECONDS)
-            failures = self._down.get(big, (0, 0.0))[0]
-            self._down[big] = failures + 1, self.clock() + min(
-                BACKOFF_MAX, BACKOFF_START * 2 ** min(failures, 10))
             return
-        self._down.pop(big, None)
+        if answer is None:
+            self._again_later(one)
+            return
         page, dropped = validate(answer, one)
         with self._lock:
             self.dropped += dropped
@@ -835,8 +889,61 @@ class JournalWriter:
             log.info("journals: no usable page for a %s", one.kind)
             return
         self._retry.pop(one.key, None)
-        self._save(memory, character, [(one, page)], f"journals/{model}/{PROMPT_VERSION}")
+        if not page["opinion"] and one.before and one.before["view"] == page["view"]:
+            page["opinion"] = one.before.get("opinion") or ""   # she still thinks so
+        self._save(memory, character, [(one, page)], f"journals/{self.model}/{PROMPT_VERSION}")
         log.info("journals: wrote the page of a %s (%d sentence(s) dropped)", one.kind, dropped)
+
+    def _place(self, path: str) -> str:
+        """A map as she would call it: its place, and the region around it."""
+        places = atlas(self.graph)
+        if not path.startswith("/") and path.startswith("maps/"):
+            path = path.removeprefix("maps")
+        if path not in places.places:
+            return ""
+        _, name, region = places.place(path)
+        around = places.regions[region].name if region in places.regions else ""
+        return name if not around or _same(name, around) else f"{name}, {around}"
+
+    def _entry_due(self, memory: Any, character: str,
+                   now: float) -> tuple[str, "diary.Records", str] | None:
+        """The diary entry to write now: its kind, records and notes."""
+        for kind, at in self._diary_at.items():
+            if now < at:
+                continue
+            last = memory.diary(character, kind=kind, limit=1, timeout=5.0)
+            wait = diary.wait(kind, float(last[0]["at"]) if last else None, now)
+            if wait:
+                self._diary_at[kind] = now + wait
+                continue
+            self._diary_at[kind] = now + diary.RETRY_SECONDS
+            found = diary.records(memory, character, kind, now, place=self._place)
+            text = diary.notes(kind, found) if found.played >= diary.LEAST_PLAY[kind] else ""
+            if text:
+                return kind, found, text
+        return None
+
+    def _write_entry(self, memory: Any, character: str, kind: str,
+                     found: "diary.Records", text: str) -> None:
+        try:
+            answer = self._ask(diary.build_request(self.model, kind, text), "diary")
+        except RetryableError as error:
+            self._failed(error)
+            return
+        entry, dropped = (None, 0) if answer is None else diary.validate(kind, answer, text)
+        with self._lock:
+            self.dropped += dropped
+            if entry is not None:
+                self.entries += 1
+            elif answer is not None:
+                self.rejected += 1
+        if entry is None:
+            return
+        core = {k: entry.pop(k) for k in ("title", "mood", "text")}
+        memory.add_diary(character, {
+            **core, "kind": kind, "at": found.until, "since": found.since, "data": entry,
+            "model": f"diary/{self.model}/{diary.PROMPT_VERSION}"}, timeout=5.0)
+        log.info("journals: wrote a diary entry (%s, %d sentence(s) dropped)", kind, dropped)
 
     def _again_later(self, one: Subject) -> None:
         """Ask for this page again after a wait that doubles each time."""
@@ -849,7 +956,7 @@ class JournalWriter:
         memory.save_journals(character, [{
             **page, "key": one.key, "kind": one.kind, "name": one.name,
             "parent": one.parent, "notes_hash": one.digest, "model": by,
-            "at": at} for one, page in pages], timeout=5.0)
+            "was": changed(one.before, page["view"]), "at": at} for one, page in pages], timeout=5.0)
 
     def _error(self, message: str) -> None:
         with self._lock:

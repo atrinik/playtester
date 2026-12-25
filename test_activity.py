@@ -1080,6 +1080,9 @@ class ActivityPlayTests(Fixture):
             "client.py": 6, "tasks.py": 1, "cli.py": 3, "memory.py": None, "activity.py": None,
             # Her owner's review of it (test_review.py).
             "review.py": None}
+        # Her diary (diary.py) is for the owner too, and only the journal
+        # writer and the dashboard import it.
+        readers = ("memory.py", "activity.py", "review.py", "diary.py")
         for path in SOURCE.glob("*.py"):
             if path.name.startswith("test_"):
                 continue
@@ -1090,7 +1093,9 @@ class ActivityPlayTests(Fixture):
                     self.assertLessEqual(uses, allowed[path.name], path.name)
             else:
                 self.assertEqual(uses, 0, path.name)
-            if path.name not in ("memory.py", "activity.py", "review.py"):
+            if path.name not in ("journals.py", "diary.py"):
+                self.assertIsNone(re.search(r"import (?:.*\W)?diary\b", source), path.name)
+            if path.name not in readers:
                 for table in ("activity_rows", "activity_events", "stall_scenes"):
                     self.assertNotIn(table, source, path.name)
 

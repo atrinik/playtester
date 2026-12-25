@@ -3,7 +3,7 @@
   --text: #e8e4d6; --muted: #8f9996; --gold: #d9ad5b; --green: #63c08a;
   --red: #e0675b; --blue: #6ba9c7; --violet: #b58be0;
   /* The knowledge kinds: the chips and the graph (app.js reads these). */
-  --k-region: #8a7a4a; --k-place: #d9ad5b; --k-npc: #63c08a; --k-book: #6ba9c7; --k-sign: #6ba9c7; --k-painting: #b58be0; --k-journal: #d8d0b8;
+  --k-region: #8a7a4a; --k-place: #d9ad5b; --k-npc: #63c08a; --k-book: #6ba9c7; --k-sign: #6ba9c7; --k-painting: #b58be0;
   --k-lead: #e3c55b; --k-quest: #5bc8b8; --k-item: #c9a27a; --k-lesson: #e0675b; --k-fact: #8f9996; --k-reading: #8f9996; --k-topic: #4f6a70;
   font: 13px/1.4 Inter, ui-sans-serif, system-ui, sans-serif; color: var(--text);
 }
@@ -386,7 +386,8 @@ body.view-mind .layout, body:not(.view-mind) .mind { display: none; }
 .view-switch button { border: 0; border-radius: 0; background: transparent; color: var(--muted); padding: .25rem .8rem; }
 .view-switch button[aria-pressed="true"] { background: var(--panel2); color: var(--text); box-shadow: inset 0 -2px var(--gold); }
 .mind { overflow: auto; min-height: 0; padding: 12px; padding-bottom: max(12px, env(safe-area-inset-bottom, 0px)); }
-.mind-top { display: grid; gap: 12px; grid-template-columns: minmax(0, 1fr) minmax(0, 2fr); margin-bottom: 12px; }
+.mind-top { display: grid; gap: 12px; grid-template-columns: minmax(0, 1fr) minmax(0, 3fr); margin-bottom: 12px; }
+.mind > .card { margin-bottom: 12px; }
 /* Masonry by columns: each card keeps its height, none leaves a gap. */
 .mind-cols { columns: 3 320px; column-gap: 12px; }
 .mind-cols > .card { break-inside: avoid; margin-bottom: 12px; }
@@ -435,7 +436,6 @@ body.view-mind .layout, body:not(.view-mind) .mind { display: none; }
 .chip.kind-book { --k: var(--k-book); }
 .chip.kind-sign { --k: var(--k-sign); }
 .chip.kind-painting { --k: var(--k-painting); }
-.chip.kind-journal { --k: var(--k-journal); }
 .chip.kind-lead { --k: var(--k-lead); }
 .chip.kind-quest { --k: var(--k-quest); }
 .chip.kind-item { --k: var(--k-item); }
@@ -522,6 +522,30 @@ body.view-mind .layout, body:not(.view-mind) .mind { display: none; }
   .command-row button { min-height: 40px; padding: .4rem .7rem; }
   .go-form input { font-size: 16px; }
 }
+
+/* Her diary and the people she has met (Mind). */
+.m-diary-cols { display: grid; gap: 1.2rem; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); }
+.m-diary-list { display: grid; gap: 1rem; align-content: start; justify-items: start; }
+.m-diary-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: .2rem .6rem; }
+.m-diary-head h3 { margin: 0; font-size: 16px; color: var(--gold); text-transform: none; letter-spacing: 0; overflow-wrap: anywhere; }
+.m-diary-head time { color: var(--muted); font-size: 12px; }
+.mind .m-diary-entry p, .mind .m-game > p { margin-top: .3rem; font-size: 14px; line-height: 1.55; max-width: 72ch; overflow-wrap: anywhere; }
+.m-game { background: #121719; border-radius: 8px; padding: .7rem .9rem; align-self: start; }
+.m-game[hidden] { display: none; }
+.mind .m-game > .m-score { font-size: 20px; font-weight: 600; margin-top: .2rem; }
+.m-game h4 { margin: .6rem 0 .1rem; font-size: 12px; color: var(--muted); font-weight: 600; }
+.m-game ul { margin: 0; padding-left: 1.1rem; }
+.m-people-grid { display: grid; gap: 8px; grid-template-columns: repeat(auto-fill, minmax(270px, 1fr)); }
+.m-people-grid > button.small { align-self: start; justify-self: start; }
+.m-person { display: grid; grid-template-columns: 56px minmax(0, 1fr); gap: .7rem; align-items: start; text-align: left; padding: .6rem; background: #121719; }
+.m-face { display: grid; place-items: center; width: 56px; height: 56px; border-radius: 50%; background: var(--panel2); color: var(--gold); font-size: 22px; font-weight: 600; }
+.m-person-words { display: grid; gap: .15rem; min-width: 0; overflow-wrap: anywhere; }
+.m-person-head { display: flex; flex-wrap: wrap; gap: .2rem .5rem; align-items: baseline; }
+.m-opinion { font-style: italic; line-height: 1.45; }
+blockquote.m-opinion { margin: 0; border-left: 2px solid var(--gold); padding-left: .6rem; font-size: 14px; }
+.m-workings > summary { padding: .5rem .2rem; font-size: 13px; color: var(--muted); cursor: pointer; }
+@media (max-width: 899px) { .m-diary-cols { grid-template-columns: minmax(0, 1fr); } }
+@media (max-width: 699px) { .mind > .card { margin-bottom: 8px; } .m-people-grid { grid-template-columns: minmax(0, 1fr); } }
 
 /* Her journal (Mind). */
 .m-journal-page { display: grid; gap: .5rem; align-content: start; }

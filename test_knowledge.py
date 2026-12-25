@@ -434,6 +434,7 @@ class KnowledgeCaptureTests(unittest.TestCase):
             self.assertNotIn(".knowledge(", source, name)
             self.assertNotIn("from . import knowledge", source, name)
             self.assertNotIn("journals", source, name)
+            self.assertNotIn("diary", source, name)
 
 
 def _completion(content, finish="stop"):
@@ -738,57 +739,6 @@ class LeadReaderTests(unittest.TestCase):
         self.assertEqual(self.reader.backoff_until, self.now[0] + leads.BACKOFF_START)
         (row,) = self.client.memory.knowledge("Sera")
         self.assertEqual(row["read_by"], "")
-
-    def test_the_daily_digest_uses_the_large_model(self):
-        from . import knowledge, leads
-        from .local_model import endpoint_url
-        reader = self.reader
-        reader.digest_url = endpoint_url("http://chat.lab:4000/v1")
-        reader.digest_model = "large"
-        self.client.memory.record_lead("Sera", {"kind": "place", "subject": "old mill",
-                                                "detail": "north"}, cap=10)
-        self.replies.append((200, _completion("Today I heard of an old mill to the north.")))
-        reader.step()
-        url, request = self.sent[0]
-        self.assertTrue(url.startswith("http://chat.lab:4000/"))
-        self.assertEqual(request["model"], "large")
-        self.assertNotIn("think", request)
-        self.assertIn("old mill", request["messages"][1]["content"])
-        (digest,) = self.client.memory.knowledge("Sera", kinds=(leads.DIGEST,))
-        self.assertIn("old mill", digest["text"])
-        # Not due again for a day; the medium reader takes the next turn.
-        self.now[0] += reader.pace
-        self.answer({"summary": "s", "leads": []})
-        reader.step()
-        self.assertEqual(self.sent[-1][1]["model"], "medium")
-        self.assertGreater(reader.digest_due_at, self.now[0] + 3600)
-        # The digest is not a text the reader reads, nor lore.
-        self.assertNotIn(leads.DIGEST, knowledge.KINDS)
-
-    def test_the_digest_leaves_the_slot_to_the_chat_and_reads_on(self):
-        from .local_model import LargeSlot, endpoint_url
-        chatting = [True]
-        reader = self.reader
-        reader.slot = LargeSlot(lambda: chatting[0])
-        reader.digest_url, reader.digest_model = endpoint_url("http://chat.lab:4000/v1"), "large"
-        self.answer({"summary": "s", "leads": []})
-        reader.step()
-        self.assertEqual(self.sent[-1][1]["model"], "medium")
-        chatting[0] = False
-        self.now[0] += reader.pace
-        self.replies.append((200, _completion("Today I heard of an old mill to the north.")))
-        reader.step()
-        self.assertEqual((self.sent[-1][1]["model"], reader.slot.running), ("large", False))
-
-    def test_a_digest_the_large_model_cannot_give_waits_an_hour(self):
-        from . import leads
-        from .local_model import endpoint_url
-        self.reader.digest_url = endpoint_url("http://chat.lab:4000/v1")
-        self.reader.digest_model = "large"
-        self.replies.append((502, b"game started"))
-        self.reader.step()
-        self.assertEqual(self.reader.digest_due_at, self.now[0] + leads.DIGEST_RETRY_SECONDS)
-        self.assertIsNone(self.reader.backoff_until)
 
     def test_offer_is_only_a_wake(self):
         self.reader.offer(1)

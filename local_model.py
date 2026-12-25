@@ -147,8 +147,8 @@ BACKGROUND_GATE = BackgroundGate()
 
 class LargeSlot:
     """The chat's key serves one request at a time, and background work on
-    the large model uses it too (her journal's large pages, the daily
-    digest, the review's words). One of them at a time, and none while the
+    the large model uses it too (her journal and diary, the
+    review's words). One of them at a time, and none while the
     owner chats (``chatting``); the chat waits for the one that runs
     (``running``). Thread-safe; never blocks."""
 
