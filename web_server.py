@@ -2064,7 +2064,7 @@ class WebControlServer:
                         drawn = {key: one["file"] for key, one in memory.pictures(
                             character, timeout=KNOWLEDGE_READ_TIMEOUT).items()
                             if one["drawn_at"] and one["file"] in files}
-                except sqlite3.OperationalError:
+                except (sqlite3.OperationalError, OSError):
                     busy = True
                 answer = (journals.select(pages, params["name"][0], _limit(params, "limit", 5))
                           if "name" in params else

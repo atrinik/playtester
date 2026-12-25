@@ -103,7 +103,7 @@ def kept(folder: Path) -> set[str]:
     """The names of the pictures that are there."""
     try:
         return {name for name in os.listdir(folder) if FILE_NAME.fullmatch(name)}
-    except OSError:
+    except FileNotFoundError:
         return set()
 
 
@@ -257,9 +257,10 @@ class PictureMaker:
         while not self._stop.is_set():
             try:
                 wait = self.step()
-            except Exception:
+            except Exception as error:   # the memory or the disk, say
                 log.exception("pictures: a step failed")
-                wait = IDLE_SECONDS
+                self._error(f"{type(error).__name__}: {error}")
+                wait = RETRY_SECONDS
             self._stop.wait(max(0.5, wait))
 
     def step(self) -> float:
@@ -280,9 +281,12 @@ class PictureMaker:
                                                           timeout=5.0), known, now)
                    if self._no_words[character, one["key"]] < TRIES]
         files = kept(self.folder)
+        # Those whose file was lost come after the new ones.
         ready = sorted((p for p in known.values() if p["tries"] < TRIES
                         and not (p["drawn_at"] and p["file"] in files)),
-                       key=lambda p: (self._failed.get((character, p["key"]), 0.0), p["at"]))
+                       key=lambda p: (self._failed.get((character, p["key"]), 0.0),
+                                      p["drawn_at"] is not None, p["at"]))
+        new = sum(not p["drawn_at"] for p in ready)
         with self._lock:
             self.waiting = len(missing) + len(ready)
         # A full batch, or all there is, or words that waited long for more.
@@ -291,7 +295,7 @@ class PictureMaker:
                 or now - min(p["at"] for p in ready) > BATCH_SECONDS):
             return self._batch(memory, character, ready[:BATCH])
         # No more words than the next batch can draw.
-        if missing and len(ready) < BATCH:
+        if missing and new < BATCH:
             if now < self.next_words:
                 return self.next_words - now
             return self._describe(memory, character, missing[0], names(pages))
@@ -325,11 +329,13 @@ class PictureMaker:
         return PACE_SECONDS
 
     def _batch(self, memory: Any, character: str, ready: list[dict[str, Any]]) -> float:
+        drew = False
         for one in ready:
             if self._stop.is_set():
                 return 0.0
             try:
                 self._draw(memory, character, one)
+                drew = True
             except Refused as error:
                 self._error(str(error))
                 memory.picture_failed(character, one["key"], timeout=5.0)
@@ -343,6 +349,8 @@ class PictureMaker:
                     # The endpoint, its key, this subject or the disk.
                     self._failed[character, one["key"]] = self.clock()
                     self._error(str(error))
+                    if drew:   # the others work, so it is this one
+                        memory.picture_failed(character, one["key"], timeout=5.0)
                 wait = BUSY_SECONDS if busy else RETRY_SECONDS
                 self.next_batch = self.clock() + wait
                 return min(IDLE_SECONDS, wait)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import sqlite3
 import tempfile
 import unittest
 from unittest import mock
@@ -171,6 +172,54 @@ class PictureTests(unittest.TestCase):
         self.now += pictures.BATCH_SECONDS
         self.run_for(2)
         self.assertEqual((pictures.kept(self.maker.folder), len(self.asked)), ({name}, 2))
+
+    def test_new_entries_come_before_many_lost_files(self):
+        self.memory.save_journals("Sera", [page("person", f"Odo{n}") for n in range(20)])
+        while len(self.drawn()) < 20:
+            self.run_for(1)
+        for name in pictures.kept(self.maker.folder):
+            (self.maker.folder / name).unlink()
+        self.memory.add_diary("Sera", {"at": self.now, "since": 0, "kind": diary.DAY, "title": "t",
+                                       "mood": "", "text": "Rain.", "model": "m"})
+        end = self.now + 2 * pictures.BATCH_SECONDS
+        while self.now < end:
+            self.run_for(1)
+        self.assertIn("diary:1", self.drawn())
+
+    def test_one_that_never_works_is_given_up_once_others_do(self):
+        self.memory.save_journals("Sera", [page("person", "Odo"), page("person", "Ada")])
+        self.run_for(1)
+        self.memory.save_picture("Sera", {"key": "person:odo", "kind": "person", "at": 1,
+                                          "words": "never", "file": "f"})
+        draw, never = self.maker.transport, []
+
+        def picky(url, headers, body, timeout):
+            if "never" not in json.loads(body)["prompt"]:
+                return draw(url, headers, body, timeout)
+            never.append(1)
+            return 500, b""
+        self.maker.transport = picky
+        for n in range(6):
+            self.memory.save_journals("Sera", [page("person", f"Ida{n}")])
+            end = self.now + 1.5 * pictures.BATCH_SECONDS
+            while self.now < end:
+                self.run_for(1)
+        self.assertEqual(self.memory.pictures("Sera")["person:odo"]["tries"], pictures.TRIES)
+        count = len(never)
+        self.run_for(50)
+        self.assertEqual(len(never), count)
+
+    def test_a_broken_memory_is_told_and_waits_an_hour(self):
+        waits = []
+
+        def wait(seconds):
+            waits.append(seconds)
+            self.maker.stop()
+        with mock.patch.object(self.maker, "step", side_effect=sqlite3.OperationalError("disk")), \
+                mock.patch.object(self.maker._stop, "wait", wait), self.assertLogs(level="ERROR"):
+            self.maker._run()
+        self.assertEqual((waits, self.maker.last_error),
+                         ([pictures.RETRY_SECONDS], "OperationalError: disk"))
 
     def test_words_are_drawn_though_no_more_come(self):
         self.memory.save_journals("Sera", [page("person", "Odo"), page("person", "Ada")])
