@@ -7527,6 +7527,11 @@ class NavigateThenTask(BotTask):
         self._recall_first_map = ""
         self._recall_first_plans: BackgroundPlans | None = None
         self._recall_first_since = 0.0
+        # Whether the recall it chose never took her home: something stopped
+        # it until the wait was over, or it was refused or never landed. A
+        # trip that then finds no route from here may have one a little
+        # later (curiosity.errand_ended).
+        self.recall_first_lost = False
 
     async def start(self, client: AtrinikClient) -> None:
         await super().start(client)
@@ -10738,6 +10743,7 @@ class NavigateThenTask(BotTask):
             if outcome == "busy":
                 await self._hold_for_recall_home(client, farm)
                 return True
+            self.recall_first_lost = outcome != "home"
             self._settle_recall_first()
             # Landed, the trip plans again from her savebed; otherwise it
             # walks on from here.
@@ -10779,6 +10785,7 @@ class NavigateThenTask(BotTask):
             if recorder is not None:
                 recorder(RECALL_ERRAND_DROPPED,
                          f"to {self.navigation.destination}: {why}")
+            self.recall_first_lost = True
             self._settle_recall_first()
             return False
         await self._hold_for_recall_home(client, farm)
@@ -13336,6 +13343,7 @@ def recall_first_walk(walk: "NavigateThenTask",
     walk.recall_first = farm if farm is not None else FarmTask()
     walk._recall_first_stage = ""
     walk._recall_first_map = ""
+    walk.recall_first_lost = False
     return walk
 
 

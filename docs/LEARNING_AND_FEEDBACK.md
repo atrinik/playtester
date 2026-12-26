@@ -2150,9 +2150,12 @@ when it names nothing she can walk to; the first look after a start reads
 those again, since a newer version or content may know the place). When no
 way an optional trip may take leads there from where she is, nor from her
 savebed by a ready rod of word of recall (`recall_first_walk`), the lead stays
-open (`lead-errand-later`) and is looked at again after six hours, and leads
-that failed so before are opened again at a start. Any of her safety rules ends the
-walk as it ends any other, and so do ten minutes (`ERRAND_WALK_SECONDS`).
+open (`lead-errand-later`) and is looked at again after six hours. When the
+recall was chosen but never took her home (a threat stayed near her, or the
+spell failed), the errand goes again after five minutes instead, up to three
+times in a row. Leads that failed for want of a way in earlier versions are
+opened again at a start. Any of her safety rules ends the walk as it ends any
+other, and so do ten minutes (`ERRAND_WALK_SECONDS`).
 
 **Exploring on her own (`reading.ExploreTask`; owner decision,
 2026-12-22).** Between farming stretches autoplay picks a map she has not
