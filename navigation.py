@@ -7656,6 +7656,7 @@ class NavigateThenTask(BotTask):
         # when that rest began.
         self._rest_owed = False
         self._rest_since = 0.0
+        self._resting = False
         self._transit_stall: tuple[
             int, str, int, int, int, int, int, float] | None = None
         # A critical escape (_critical_escape_due) under way: it holds until
@@ -10758,7 +10759,23 @@ class NavigateThenTask(BotTask):
         sp = int(client.state.stats.get("sp", 0) or 0)
         rest_due = self._rest_due(client, nearby, sp, maxsp)
         if rest_due:
-            self._defending = True
+            # Standing still to rest is not being cornered: whatever comes
+            # is walked away from as before.
+            self._last_moved_at = time.monotonic()
+            if not self._resting:
+                self._resting = True
+                recorder = getattr(client, "record_action", None)
+                if recorder is not None:
+                    recorder("navigation-trip-rest",
+                             f"hp={hp}/{maxhp} sp={sp}/{maxsp}")
+                # Her queued steps would carry her on, over a seam even.
+                await client.clear_actions()
+                await client.set_combat(False)
+                self.navigation._issued_goal = None
+                self.navigation._issued_click = None
+            self.navigation._last_progress = time.monotonic()
+            return True
+        self._resting = False
         if self._defending:
             # Starving with nothing to eat, resting is futile: hunger drains
             # health faster than she recovers it, so she keeps walking, to
@@ -10766,12 +10783,12 @@ class NavigateThenTask(BotTask):
             # food 0 until starvation killed her. With food on her, safety
             # eats it and the hold stands.
             # Nor does she rest under attack where she would walk on.
-            recovered = not rest_due and (starving_without_food(client) or (
+            recovered = starving_without_food(client) or (
                 hold_fire and contact) or (
                 ratio > self.safety.heal_below and
                 (maxsp <= 0 or sp / maxsp >= (
                     self.RESUME_SP_SHARE if attack.graded_build(client)
-                    else 0.80))))
+                    else 0.80)))
             if not recovered:
                 if getattr(client.state, "combat", False):
                     await client.set_combat(False)
@@ -18497,8 +18514,11 @@ class FarmCircuitTask(BotTask):
                 client, ratio=hp / maxhp, nearby_count=len(threats),
                 hostile_contact=hostile_contact,
                 healing_outpaced=hostile_contact and healing_outpaced(client),
-                weak_count=(farm.weak_threat_count(client, threats)
-                            if hostile_contact else 0)):
+                # A quest trip's guard has no walk to lend it the levels.
+                weak_count=(farm.weak_threat_count(
+                    client, threats, functools.partial(
+                        NavigateThenTask.outclassed_in, graph=self.graph))
+                    if hostile_contact else 0)):
             farm._last_action = time.monotonic()
             return True
         return False

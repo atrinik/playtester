@@ -16743,20 +16743,21 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         """Live on 2026-12-26: she walked out of one pack's fight onto the
         next one's map with 125 of 290 SP."""
         def after(sp, *, essential="", quiet=5.0, fought=True, farm=False):
-            client, _, task = self._ordinary_box(hp=330)
+            client, node, task = self._ordinary_box(hp=330)
             client.state.stats.update(sp=sp, maxsp=290)
             task.navigation.essential = essential
             if fought:
                 asyncio.run(task._defend_while_navigating(client))
             # She left them behind; the walk holds fire and goes on.
             task._defending = False
+            node.blocked.clear()
             client.state.map.tiles.clear()
             client.state.messages = [(
                 time.time() - quiet, 2, "cc66ff", "lava golem hit you for 9 damage.")]
             if farm:
                 task.task = FarmTask()
             asyncio.run(task._defend_while_navigating(client))
-            return client, task, "navigation-recovery-hold" in [
+            return client, task, "navigation-trip-rest" in [
                 action for action, _ in client.decisions]
 
         client, task, held = after(125)
@@ -16770,8 +16771,17 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         # Nor for ever, should her SP not come back.
         client, task, _ = after(125)
         task._rest_since -= task.TRIP_REST_SECONDS
+        self.assertFalse(asyncio.run(task._defend_while_navigating(client)))
+        # Resting is not being cornered: she walks away from what comes.
+        client, task, _ = after(125)
+        task._last_moved_at -= 60.0
         asyncio.run(task._defend_while_navigating(client))
-        self.assertFalse(task._rest_owed)
+        client.targets.clear()
+        client.combat.clear()
+        self._place(client, (803, (16, 7), "lava golem"), hits="lava golem")
+        task._last_defense_action = 0.0
+        self.assertFalse(asyncio.run(task._defend_while_navigating(client)))
+        self.assertEqual((client.targets, client.combat), ([], []))
         # Not under fire, on an urgent trip or a farm walk, with SP enough,
         # or with no fight behind her.
         self.assertFalse(after(125, quiet=1.0)[2])
@@ -30609,6 +30619,9 @@ class AnalyzerFarmSelectionTests(RouteDeathReachIsolation, unittest.TestCase):
         scroll = Item(74, item_type=c.TYPE_SCROLL, quality=80, condition=80,
                       name="scroll of minor healing")
         client.state.place_item(scroll, client.state.player_tag)
+        for tag, name in ((75, "literacy"), (76, "wizardry spells")):
+            client.state.place_item(Item(tag, item_type=c.TYPE_SKILL, name=name),
+                                    client.state.player_tag)
         self.assertEqual({item.tag for item in SafetyPolicy()._heals(client)}, {73, 74})
         # Longer than the apply window, the readied wand is neither
         # re-applied nor unreadied.
@@ -31082,7 +31095,8 @@ class AnalyzerFarmSelectionTests(RouteDeathReachIsolation, unittest.TestCase):
         SP; at 69% the outlook still held, and she died 13 s later."""
         def called(ratio, sp, near, weak=0):
             client, _, farm, _ = self.blocked_by_weak(ratio, level=4, weak=False)
-            farm.safety.heal_below = 0.70
+            # Raised by lessons: a crowd is judged by a fixed share.
+            farm.safety.heal_below = 0.88
             client.state.stats.update(sp=sp, maxsp=290)
             client.recall_guard = []
             client.add_handler = client.recall_guard.append
@@ -31094,11 +31108,55 @@ class AnalyzerFarmSelectionTests(RouteDeathReachIsolation, unittest.TestCase):
 
         self.assertEqual(called(0.86, 73, 11), "crowd")
         self.assertEqual(called(0.69, 290, 7), "crowd")
+        self.assertFalse(called(0.75, 290, 7))
         # With SP for her cone she may still win it.
         self.assertFalse(called(0.86, 290, 11))
         # Nor within her pull limit, or with the rest clearly weaker.
         self.assertFalse(called(0.86, 73, 6))
         self.assertFalse(called(0.86, 73, 11, weak=5))
+
+    def test_a_quest_trip_s_guard_knows_a_harmless_crowd(self):
+        # The recall judge of a quest trip (autoplay's RecoveryTask.guard)
+        # belongs to no walk that lends it the monsters' levels.
+        from .navigation import RecoveryTask
+        for weak in (True, False):
+            with self.subTest(weak=weak):
+                client, circuit, _, _ = self.blocked_by_weak(1.0, level=4, weak=weak)
+                client.state.stats.update(sp=10, maxsp=290)
+                guard = RecoveryTask(circuit.graph).guard
+                self.assertIsNone(guard.outclassed_ids)
+                counted = []
+                with (patch.object(FarmTask, "CROWD_LIMIT", 1),
+                      patch.object(FarmTask, "crowded", autospec=True,
+                                   side_effect=lambda task, client, ratio, strong:
+                                   counted.append(strong))):
+                    asyncio.run(circuit._transit_emergency_recall(client, guard))
+                self.assertEqual(counted, [0 if weak else 2])
+
+    def test_only_the_recall_leaves_out_heals_its_timer_rules_out(self):
+        client, _, farm, _ = self.burst_on_the_road(sp=200)
+        self.assertEqual(farm.danger_outlook(client, 0.68).credit, 160)
+        self.assertEqual(farm.danger_outlook(client, 0.68, recalling=True).credit, 60)
+        asked, real = [], FarmTask.danger_outlook
+
+        def note(task, *args, **kwargs):
+            asked.append(kwargs.get("recalling"))
+            return real(task, *args, **kwargs)
+
+        with patch.object(FarmTask, "danger_outlook", note):
+            asyncio.run(farm.emergency_recall(
+                client, ratio=0.68, nearby_count=2, hostile_contact=True))
+        self.assertEqual(asked, [True])
+
+    def test_recall_mode_begins_while_the_device_is_readied(self):
+        from .tasks import recall_waiting
+        client, trees, _ = self.recall_client()
+        circuit = self.circuit(client, trees)
+        farm = circuit.child.task
+        client.state.add_message(2, "ff0000", "cave pudding hit you for 40 damage.")
+        self.assertTrue(asyncio.run(circuit._transit_emergency_recall(client, farm)))
+        self.assertEqual((client.applied, client.fired), ([77], []))
+        self.assertTrue(recall_waiting(client))
 
     def burst_on_the_road(self, *, sp: int):
         """The 2026-12-21 recall, scaled to her 244 health: at 68%, lines

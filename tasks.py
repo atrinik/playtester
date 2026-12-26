@@ -11696,6 +11696,7 @@ class FarmTask(BotTask):
     # More attackers than this around her, none clearly weaker, are a crowd
     # (the owner's pull limit): hurt, or short of SP, she leaves.
     CROWD_LIMIT = 6
+    CROWD_HEALTH = 0.70
     # About two of her cone casts and the healing reserve (88 of 290 SP).
     CROWD_SP_SHARE = 0.30
     # A held recall is recorded at most this often.
@@ -11778,30 +11779,33 @@ class FarmTask(BotTask):
             return False
         return self.weak_threat_count(client, threats) >= len(threats)
 
-    def weak_threat_count(self, client: AtrinikClient, threats) -> int:
+    def weak_threat_count(self, client: AtrinikClient, threats,
+                          outclassed: Callable[..., set[int]] | None = None) -> int:
         """How many of ``threats`` (distance, view x, view y, object; the
         ones a recall counts) are clearly weaker than her: outclassed by
         the highest level they can have (NavigateThenTask.outclassed_in) one
         by one, with no pack rule, since the damage she takes judges a weak
         pack (emergency_recall). One of unknown level, or a caster of the
         map, is never weaker; without the world graph's levels
-        (outclassed_ids unset) none is."""
+        (``outclassed``, else outclassed_ids) none is."""
         threats = list(threats)
-        if self.outclassed_ids is None or not threats:
+        outclassed = self.outclassed_ids or outclassed
+        if outclassed is None or not threats:
             return 0
-        weak = self.outclassed_ids(client, threats, packs=False)
+        weak = outclassed(client, threats, packs=False)
         return sum(entry[3].target_id in weak for entry in threats)
 
     def crowded(self, client: AtrinikClient, ratio: float, strong: int) -> bool:
         """Whether ``strong`` attackers near her, none clearly weaker, are
-        more than she stays among: over CROWD_LIMIT with her at or below her
-        heal line, or below CROWD_SP_SHARE of her SP. With the SP her cone
-        may still win it. A crowd's casters outrun any estimate from the bursts so far: live, on
+        more than she stays among: over CROWD_LIMIT with her at or below
+        CROWD_HEALTH, or below CROWD_SP_SHARE of her SP. Above both her cone
+        may still win it. A fixed share, not her heal line: lessons raise
+        that, and a crowd recall teaches one. A crowd's casters outrun any estimate from the bursts so far: live, on
         2026-12-26, eleven took her from 69% to 40% in four seconds, and a
         recall takes about ten to land."""
         if strong <= self.CROWD_LIMIT:
             return False
-        if ratio <= self.safety.heal_below:
+        if ratio <= self.CROWD_HEALTH:
             return True
         stats = client.state.stats
         return (int(stats.get("sp", 0) or 0) <
@@ -11902,6 +11906,7 @@ class FarmTask(BotTask):
             if (now - self._emergency_recall_apply_at <=
                     self.RECALL_APPLY_WINDOW_SECONDS):
                 # Waiting for the readied device's applied state.
+                self._hold_for_recall(client)
                 return True
             self._emergency_recall_apply_at = 0.0
             self._emergency_recall_source = 0
@@ -11963,13 +11968,13 @@ class FarmTask(BotTask):
         self._abandon_recall_home(client, "an emergency recall took over")
         self._emergency_recall_source = source.tag
         self._emergency_recall_trigger = trigger
-        install_caster_combat_guard(client)
         await client.clear_actions()
         await client.set_combat(False)
         if (source.item_type in (c.TYPE_ROD, c.TYPE_WAND) and
                 not source.flags & c.ITEM_APPLIED):
             await client.apply(source.tag)
             self._emergency_recall_apply_at = now
+            self._hold_for_recall(client)
             return True
         self._emergency_recall_apply_at = now
         return await self._fire_when_recovered(client, source)
@@ -11986,6 +11991,14 @@ class FarmTask(BotTask):
         return bool(fired and not self._home_recall_at and
                     time.monotonic() - fired <= self.RECALL_IN_FLIGHT_SECONDS)
 
+    @staticmethod
+    def _hold_for_recall(client: AtrinikClient) -> None:
+        """Recall mode (recall_waiting) for the next second, renewed each
+        tick, from readying the device on: a hit that turns combat back on
+        is answered as it arrives (install_caster_combat_guard)."""
+        install_caster_combat_guard(client)
+        _set_client(client, "recall_waiting_until", time.monotonic() + 1.0)
+
     async def _fire_when_recovered(self, client: AtrinikClient,
                                    source: Item) -> bool:
         """Fire the ready ``source`` once her action timer has run out.
@@ -11996,10 +12009,7 @@ class FarmTask(BotTask):
         """
         if effective_action_time(client):
             self._emergency_recall_apply_at = time.monotonic()
-            try:
-                client.recall_waiting_until = time.monotonic() + 1.0
-            except AttributeError:
-                pass
+            self._hold_for_recall(client)
             if getattr(client.state, "combat", False):
                 # A hit turns combat mode back on (attack_player_retarget),
                 # and an auto-swing would restart the timer.

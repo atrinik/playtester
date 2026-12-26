@@ -2794,8 +2794,9 @@ The rules (`danger.py`, `tasks.FarmTask`):
 - **Leave a crowd** (`crowded`, `trigger=crowd`; owner go, 2026-12-26).
   More than `CROWD_LIMIT` (6, the owner's pull limit) attackers near her
   that are not clearly weaker, under hostile contact, call a recall at any
-  health once she is at or below her heal line or below `CROWD_SP_SHARE`
-  (30%) of her SP. Above both, her cone may still win. Live, eleven stood
+  health once she is at or below `CROWD_HEALTH` (70%, a fixed share: lessons
+  raise her heal line, and a crowd recall teaches one) or below
+  `CROWD_SP_SHARE` (30%) of her SP. Above both, her cone may still win. Live, eleven stood
   around her at 86% health and 73 of 290 SP; the bursts so far let the
   outlook hold at 69%, four seconds later she was at 40%, and the recall
   landed too late. Seven or more came near her five times in three days.
@@ -3850,8 +3851,8 @@ even at one enemy.
 - **Mana.** Every cast leaves the healing reserve. After a fight she walks
   on with half her SP (`RESUME_SP_SHARE`; a caster build waits for 80%).
   A trip that is neither a farm walk (a key hunt's is one) nor urgent, so a
-  quest or exploring, rests to `TRIP_SP_SHARE` (80%) once nothing hits her or is near,
-  for at most `TRIP_REST_SECONDS` (120), also after a fight she walked out
+  quest or exploring, rests to `TRIP_SP_SHARE` (80%) once nothing hits her
+  or is near, for at most `TRIP_REST_SECONDS` (120), also after a fight she walked out
   of (`_rest_due`): each fight on the way owes one rest.
 - **Lines.** In a walk's fight whose outlook holds, a build that is not a
   caster's heals and flees by the graded line, topping up before the next
