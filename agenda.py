@@ -167,11 +167,12 @@ class Agenda:
         return frozenset({path}).union(*(
             areas[area] for area in navigation.map_areas(self.graph, (path,))))
 
-    def _dangers(self, client: Any) -> dict[str, str]:
+    def _dangers(self, client: Any, now: float) -> dict[str, str]:
         """The records of danger at a place, each with a map of that place.
         Up to v1.252.0 such a danger was kept with the map she was going to."""
         return {key: key.partition(":")[2] for key, row in self.tries(client).items()
-                if row.get("deaths") and (
+                if row.get("deaths") and
+                float(row.get("until") or 0.0) + FORGET_SECONDS > now and (
                     key.startswith("place:") or
                     key.startswith("map:") and not row.get("on_the_way"))}
 
@@ -237,7 +238,8 @@ class Agenda:
                 # all of it. Live, on 2026-12-25 and 26, she went to one
                 # island four times, each time to another map of it.
                 area, rows = self._area(place), self.tries(client)
-                past = [other for other, path in self._dangers(client).items() if path in area]
+                past = [other for other, path in self._dangers(client, now).items()
+                        if path in area]
                 row = {"deaths": sum(int(rows[other]["deaths"]) for other in past)}
                 for other in past:
                     self._keep(client, other, None, now)
@@ -456,7 +458,7 @@ class Agenda:
         # A place that nearly killed her waits as a whole, and after that she
         # goes only to its maps that are not above her.
         level = quest_transit_level(client)
-        for key, path in self._dangers(client).items():
+        for key, path in self._dangers(client, now).items():
             waits = self.waits(client, key, now)
             unseen -= {other for other in self._area(path) & unseen
                        if waits or map_level(self.graph, other) > level}

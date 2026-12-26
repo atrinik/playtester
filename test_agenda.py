@@ -735,6 +735,16 @@ class ExploreChoiceTests(AgendaFixture):
         self.assertEqual(self.next_maps(later), ())
         self.assertAlmostEqual(self.end("/isle/north", at="/isle/north"), 2 * first, delta=5)
 
+    def test_a_danger_is_forgotten_without_another_trip(self):
+        self.isle()
+        self.closed.add("/valley/mill")
+        for path in ("/isle/north", "/isle/south"):
+            self.graph.nodes[path].difficulty = 52
+        self.end("/isle/north")     # where in the place is not known
+        over = time.time() + agenda.DANGER_WAIT_SECONDS[0] + agenda.FORGET_SECONDS
+        self.assertEqual(self.next_maps(over - 60), ())
+        self.assertEqual(self.next_maps(over + 60), ("/isle/north",))
+
     def test_danger_at_a_trips_second_map_closes_that_ones_place(self):
         self.isle()
         self.end("/valley/mill", "/isle/north", at="/isle/north")
