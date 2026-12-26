@@ -70,6 +70,8 @@ class LookAroundTask(BotTask):
         # Hurt or attacked when it ended.
         self.fled = False
         self._kept = False
+        # When a weak hostile was last in view.
+        self._weak_at = float("-inf")
         self._named = {name for source, _, _, name, _ in
                        getattr(graph, "dialogue_npcs", ()) if source == path}
         self._foes = {spawn.named for spawn in
@@ -142,7 +144,7 @@ class LookAroundTask(BotTask):
     def danger(self, client: Any) -> str:
         """Why she goes no further, or ""."""
         from .internals import _hostiles
-        from .navigation import NavigateThenTask
+        from .navigation import FarmCircuitTask, NavigateThenTask
         stats = client.state.stats
         most = float(stats.get("maxhp", 0) or 0)
         if most and float(stats.get("hp", 0) or 0) < MIN_HEALTH * most:
@@ -158,10 +160,14 @@ class LookAroundTask(BotTask):
         if strong is not None:
             self.fled = attacked
             return f"{self._creature(client, strong) or 'something hostile'} was near"
-        if attacked and not hostiles:
+        if hostiles:
+            # Weak ones alone: her walk deals with them.
+            self._weak_at = self.clock()
+        elif attacked and (self.clock() - self._weak_at >
+                           FarmCircuitTask.ATTACK_WINDOW_SECONDS):
+            # Not by a weak one she has just killed or walked past.
             self.fled = True
             return "something out of sight attacked her"
-        # Weak ones alone: her walk deals with them.
         return ""
 
     def _creature(self, client: Any, obj: Any) -> str:

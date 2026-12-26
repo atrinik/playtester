@@ -649,6 +649,7 @@ class ExploreTask(ReadingTripTask):
         """Autoplay ends the trip as it is: keep what she saw so far."""
         if isinstance(self.child, looking.LookAroundTask):
             self.child.keep(client, "the trip was cut short")
+            self.counts["looks"] += 1
 
     def _child_ended(self, client: Any, child: BotTask) -> None:
         if isinstance(child, looking.LookAroundTask):

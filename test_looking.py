@@ -137,6 +137,13 @@ class LookAroundTests(unittest.TestCase):
         beast = self.show(5, 5, 1, "Bog Beast", target=7)
         self.hostiles, self.weak, self.attacked = [(1, 9, 9, beast)], {7}, True
         self.assertEqual(self.task.danger(self.client), "")
+        # Killed or walked past: its last hits still count as an attack.
+        self.hostiles = []
+        self.now[0] += 14.0
+        self.assertEqual((self.task.danger(self.client), self.task.fled), ("", False))
+        self.now[0] += 2.0
+        self.assertIn("out of sight", self.task.danger(self.client))
+        self.task.fled, self.hostiles = False, [(1, 9, 9, beast)]
         self.weak = set()
         self.assertEqual(self.task.danger(self.client), "bog beast was near")
         self.assertTrue(self.task.fled)
@@ -175,8 +182,9 @@ class LookAroundTests(unittest.TestCase):
         trip.child = self.task
         self.show(2, 2, 2)
         asyncio.run(self.task.tick(self.client))
-        for _ in range(2):
-            trip.keep_sight(self.client)
+        trip.keep_sight(self.client)
+        self.assertEqual(trip.counts["looks"], 1)
+        trip.keep_sight(self.client)
         note, = self.notes()
         self.assertEqual((note["seen"], "old well" in note["text"]), (1, True))
 

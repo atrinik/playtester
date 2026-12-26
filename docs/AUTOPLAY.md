@@ -168,8 +168,8 @@ squares she has not been near, for at most `LOOK_SECONDS`, and notes the
 creatures, the people and the landmarks she saw as a `sight` in her knowledge.
 She goes no further once her health is under `MIN_HEALTH`, a hostile that is
 not far below her or a hostile player is in view, or something out of sight
-attacks her. Hurt or attacked, she ends the trip there. A trip that something
-else ends keeps what she saw until then.
+attacks her. Hurt or attacked, she ends the trip there. A trip that
+autoplay itself ends keeps what she saw until then.
 
 ## Failures and deaths
 
