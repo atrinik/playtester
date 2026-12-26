@@ -2310,9 +2310,10 @@ Now (`SafetyPolicy.enforce`, `_heal`):
   else that waits for the timer can go meanwhile. Live on 2026-12-26 a
   minor healing horn came first in her inventory: about 28 health every
   5.8 s and no cast or swing for 25 s, beside a spell for about 43 every
-  1.5 s at 4 SP. With a recent hit or miss at her, `_heal_order` puts the
-  spell first; short of SP the device is still next. Out of a fight the
-  order is unchanged, so a device still saves SP there.
+  1.5 s at 4 SP. Within `QUICK_HEAL_SECONDS` (15 s, as a caster's bursts
+  can be 11 s apart) of a hit or miss at her, `_heal_order` puts a spell she
+  can pay for first; short of SP the device is. After that the order is
+  unchanged, so a device still saves SP out of a fight.
 - **Combat comes back with the cast.** Right after the fire, combat goes
   back on as it was (with its force flag): the fire set her timer before
   the combat packet arrives, so the next swing follows the cast's
@@ -2774,7 +2775,7 @@ The rules (`danger.py`, `tasks.FarmTask`):
   slowly, and the recall was held at 62, 58 and 42%, until the floor took
   over at 19%. Two or more bursts of the last 30 s, each at least half the worst,
   now give a pace (their mean spacing, or the time since the last one if
-  longer, so it fades once they stop), and as many more as fit the
+  longer, so it fades once they stop; never under `BURST_PACE_LEAST`, 5 s), and as many more as fit the
   horizon at that pace count as well, at their mean size. This only ever
   adds to the damage expected (`repeated=` in the recorded outlook), and
   a single burst counts as before.
@@ -3706,9 +3707,11 @@ below it was never reached; 100 of the 102 attacks on her missed.
 - **Cornered by ordinary attackers at low health, she fights too**
   (2026-12-26). Below her heal line the safety's hold sent a clear and
   combat off every tick, with no square to step to. With no step that
-  gains distance from the attackers within four tiles, a hit or miss at
-  her in the last 3 s and no hold-fire, the hold now stands aside as it does when boxed
-  in: her heal goes first, a tick that sent one or waits for her action
+  gains distance from the attackers within four tiles, one that hits or
+  misses her beside her, and no hold-fire, the hold now stands aside. One
+  farther off does not count: closing in would open a way back, and she
+  would step to and fro. She fights the one beside her, whatever she was
+  committed to: her heal goes first, a tick that sent one or waits for her action
   timer starts no fight, and otherwise the cornered rules decide, her cone
   before her weapon. A step that gains distance is still taken instead.
 - **No resent hold.** A pack split that repeats the last tick's (same

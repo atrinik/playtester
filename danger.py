@@ -73,6 +73,9 @@ SAME_TICK_SECONDS = 0.06
 # The worst burst is remembered this long: the caster that threw it is
 # still there between its casts.
 BURST_MEMORY_SECONDS = 30.0
+# Bursts that keep coming are never expected faster than this: the pace may
+# rest on a single gap, and two casters can fire close together once.
+BURST_PACE_LEAST = 5.0
 # At most this many healing potions or scrolls count toward the heals she
 # can still pay for within the horizon.
 POTIONS_COUNTED = 2
@@ -160,7 +163,8 @@ def repeated_bursts(events: Sequence[tuple[float, int, str]], now: float,
     worst count; two or more give a pace, which slows once they stop."""
     groups: list[list] = []
     for event in events:
-        if groups and event[0] - groups[-1][0][0] <= BURST_SECONDS:
+        # From the last line, not the first: one long burst is never two.
+        if groups and event[0] - groups[-1][-1][0] <= BURST_SECONDS:
             groups[-1].append(event)
         else:
             groups.append([event])
@@ -170,7 +174,7 @@ def repeated_bursts(events: Sequence[tuple[float, int, str]], now: float,
     if len(kept) < 2:
         return 0.0, []
     first, last = kept[0][0][0][0], kept[-1][0][0][0]
-    pace = max((last - first) / (len(kept) - 1), now - last, BURST_SECONDS)
+    pace = max((last - first) / (len(kept) - 1), now - last, BURST_PACE_LEAST)
     mean = sum(size for _, size in kept) / len(kept)
     return int(horizon / pace) * mean, [event for group, _ in kept for event in group]
 

@@ -16679,6 +16679,11 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         """_outpost_box with a pack of about her level that hits her."""
         client, node, task = self._outpost_box(golem_level=36, giant_level=36)
         client.state.stats.update(stats)
+        # Her healing spell has just landed: the next waits out its cooldown.
+        client.state.stats.update(sp=40, maxsp=47)
+        client.state.inventory = [Item(
+            43, item_type=c.TYPE_SPELL, name="minor healing", extra={"cost": 4})]
+        task.safety._last_heal = time.monotonic()
         self._corner(task, client)
         self._hit(client)
         return client, node, task
@@ -16694,10 +16699,9 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertEqual(client.combat[-1], True)
         self.assertEqual(client.direct_moves, [])
         # A heal waiting for her action timer still holds the fight.
-        client, _, task = self._ordinary_box(hp=180, sp=40, maxsp=47, action_time=2.0)
+        client, _, task = self._ordinary_box(hp=180, action_time=2.0)
         client.state.stat_observed_at["action_time"] = time.monotonic()
-        client.state.inventory = [Item(
-            43, item_type=c.TYPE_SPELL, name="minor healing", extra={"cost": 4})]
+        task.safety._last_heal = 0.0
         self.assertTrue(asyncio.run(task._defend_while_navigating(client)))
         self.assertNotIn(True, client.combat)
         self.assertEqual(client.targets, [])
@@ -16707,6 +16711,23 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertTrue(asyncio.run(task._defend_while_navigating(client)))
         self.assertNotIn(True, client.combat)
         self.assertEqual(len(client.direct_moves), 1)
+
+    def test_cornered_at_low_health_she_fights_only_the_one_beside_her(self):
+        # Not the one she was committed to, six tiles off.
+        client, _, task = self._ordinary_box(hp=180)
+        self._place(client, (801, (10, 6), "stone giant master guard"),
+                    (803, (16, 7), "lava golem"), hits="lava golem")
+        task._last_pull_target = 801
+        self.assertTrue(asyncio.run(task._defend_while_navigating(client)))
+        self.assertEqual(client.targets[-1][2], 803)
+        self.assertEqual(client.combat[-1], True)
+        # One that hits her from afar: closing in opens a way back, and she
+        # would step to and fro.
+        client, _, task = self._ordinary_box(hp=180)
+        self._place(client, (803, (16, 9), "lava golem"), hits="lava golem")
+        self.assertTrue(asyncio.run(task._defend_while_navigating(client)))
+        self.assertNotIn(True, client.combat)
+        self.assertEqual(client.targets, [])
 
     def test_boxed_in_a_heal_just_sent_is_not_cleared(self):
         client, _, task = self._danger_box(hp=150)
@@ -55884,13 +55905,23 @@ class HealsLandInMeleeTests(unittest.TestCase):
                     name="horn of minor healing", flags=c.ITEM_APPLIED)
         client, _ = self.melee(horn, self.spell())
         policy = SafetyPolicy()
-        with patch("atrinik_bot.tasks.recent_hostile_contact", return_value=True):
+
+        def hit_ago(seconds):
+            client.state.messages = [(
+                time.time() - seconds, 2, "cc66ff", "fire hit you for 38 damage.")]
+
+        # Between a caster's bursts too, up to 11 s apart live.
+        for seconds in (1.0, 11.0):
+            hit_ago(seconds)
             self.assertEqual(policy._usable_heal(client).tag, 24)
-            # Short of SP, the horn is still there.
-            client.state.stats["sp"] = 0
+        # Out of the fight the horn saves her SP.
+        hit_ago(16.0)
+        self.assertEqual(policy._usable_heal(client).tag, 26)
+        # Short of SP, the horn is still there.
+        client.state.stats["sp"] = 0
+        for seconds in (1.0, 11.0):
+            hit_ago(seconds)
             self.assertEqual(policy._usable_heal(client).tag, 26)
-        with patch("atrinik_bot.tasks.recent_hostile_contact", return_value=False):
-            self.assertEqual(policy._known_heal(client).tag, 26)
 
     def test_an_empty_healing_wand_is_not_retried(self):
         from .tasks import wand_known_empty

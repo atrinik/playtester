@@ -77,6 +77,12 @@ class OutlookTests(unittest.TestCase):
         view = live_outlook(messages=both, **values)
         self.assertAlmostEqual(view.steady, 108 / 8.0)
         self.assertAlmostEqual(view.repeated + view.steady * view.horizon, 222)
+        # One burst drawn out by lag is one, and two casters firing close
+        # together once are not expected every second or two.
+        long = [hit(NOW - back, "fire", 63) for back in (3.0, 2.2, 1.4)]
+        self.assertEqual(live_outlook(messages=long).repeated, 0.0)
+        pair = [hit(NOW - 3.0, "fire", 50), hit(NOW - 1.0, "ice", 50)]
+        self.assertAlmostEqual(live_outlook(messages=pair, window=0.5).repeated, 100)
         # Heals that keep up still hold her there.
         self.assertTrue(live_outlook(messages=fires, hp=450, maxhp=726, sp=155,
                                      heal_amount=43.0).survives)

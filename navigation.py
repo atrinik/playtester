@@ -10231,14 +10231,19 @@ class NavigateThenTask(BotTask):
         # below would restart the timer it waits for.
         # And being cornered by ordinary attackers: with no step that gains
         # distance from them, the hold only kept her combat off among them.
+        # Only with one beside her: closing in on one farther off would open
+        # the square she came from as a way out again, back and forth.
+        besetting = [threat for threat in fight_nearby if threat[0] <= 1 and
+                     (not hitters or threat[3].target_id in hitters)]
         trapped = bool(
-            not safe and not boxed_in and contact and fight_nearby and
+            not safe and not boxed_in and contact and besetting and
             not hold_fire and not safety_action_issued and
             not heal_waiting(client) and
-            any(not hitters or threat[3].target_id in hitters
-                for threat in fight_nearby) and
             not await self._retreat_step(client, nearby, avoid_backtrack=True,
                                          gain_only=True, probe=True))
+        if trapped and (nearest is None or nearest[0] > 1):
+            # That one, not a committed one farther off.
+            nearest = besetting[0]
         safety_hold = not safe and (
             not (boxed_in or trapped or starving_without_food(client)) or
             heal_waiting(client))
