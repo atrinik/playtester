@@ -498,6 +498,28 @@ Dungeon maps are never pack hazards, however dense: Underground City
   and has `EXIT_OPEN_SECONDS` (15 s) to get through before it steps on it
   again, at most `EXIT_OPENINGS` (3) times a trip. An exit in any other
   creator is no edge at all.
+- **Gates a switch elsewhere opens for a while** (`gate_passages.py`,
+  2026-12-26). A closed gate is a wall in the graph. For a passage named in
+  `PASSAGES` (owner's approval; the content must bear it out: a switch that
+  resets itself, connected to a gate between the two named squares) the graph
+  gets one edge from the switch to the square behind the gate, with
+  `MapEdge.gate`. `NavigateTask._pass_gate` takes it: she stands on the switch
+  until it has reset, the walk to the gate is planned and she has 90 % of her
+  health (not asked for a gate right beside its switch, or on an urgent trip),
+  and pulls it (`navigation-gate-switch`). Her route then is that walk, the step
+  through the gate and what was left of the trip, so the walk avoids and fights
+  as any other. `_watch_gate` notes her getting through
+  (`navigation-gate-passed`) and ends a try once the gate has shut or another
+  route replaced the walk (`navigation-gate-missed`): the way is planned again
+  from where she stands, up to `GatePassage.TRIES` (4) pulls a trip; then it is
+  closed for the trip. While the gate is open she neither loots nor starts a
+  lock trial, and a pack she avoids does not drop her route: she walks round
+  it. If the only walk to the gate is excluded for a while (something stood in
+  a crossing), she waits at the switch for it. Route variety never adds a gate,
+  and learned costs price its wait.
+- **Traps she stays off.** The columns of a map in
+  `gate_passages.CLOSED_COLUMNS` are a wall to her from top to bottom, so no
+  route crosses from one side to the other.
 - `_failed_tile_crossings` (`navigation.py:1673`, filled at `2519`) holds
   seam crossings that stalled, so `_retry_stalled_tile_crossing`
   (`navigation.py:2450-2595`) tries another row or column.
@@ -2247,7 +2269,8 @@ Autoplay's chooser starts the same hunt for a quest behind a locked door
   An authored peaceful monster (`_authored_peaceful`, the rule the graph
   uses for peaceful identities: unaggressive, or an NPC that is friendly,
   `no_attack`, invulnerable or of a faction other than "monsters") is
-  never a carrier. Only lock ids that gate a tile are kept, and only
+  never a carrier, but for those the owner named (`PEACEFUL_KEY_CARRIERS`,
+  below). Only lock ids that gate a tile are kept, and only
   carriers whose key name is an alias of that lock
   (`access_item_names`), so the key shows in her access. A rerolled level
   counts as unknown (0). On content v1.14.0 the carriers are:
@@ -2261,6 +2284,7 @@ Autoplay's chooser starts the same hunt for a quest behind a locked door
   | `forgotten_tunnels_kobold_key` | kobold clan chief (rerolled) | `world_3_81_-1` |
   | `king_rhun_vault` | stone giant king Rhun (30) | `old_outpost_a_0203` |
   | `underground_city_key1` | Vlassa (40) | `underground_city_4_0` |
+  | `underground_city_key2` | Bordok (56, named exception) | `underground_city_3_3_-1` |
   | `underground_city_key_drow` | drow annihilator (56) | `underground_city_5_2_-1` |
   | `zechna_temple_key1` | demilich master researcher (58) | `zechna_temple_0_1` |
   | `zechna_temple_key2` | skeleton mage master (79) | `zechna_temple_0_0_-1` |
@@ -2271,9 +2295,12 @@ Autoplay's chooser starts the same hunt for a quest behind a locked door
   A door that asks for a key by its name has the lock id `name:KEY`; the
   carrier of a key with that name is listed under it too.
 
-  Bordok (Underground City Key 2) is unaggressive, and Warden Argoth
-  (Asteria Dungeon Key 1) is of the `asteria_guards` faction: neither is
-  hunted.
+  Bordok is unaggressive: she hunts him for his key by the owner's decision
+  of 2026-12-26, which covers him alone (`PEACEFUL_KEY_CARRIERS`, map and
+  exact name). Every other peaceful creature stays off limits, such as Warden
+  Argoth (Asteria Dungeon Key 1), of the `asteria_guards` faction. The hunt's
+  farm names its target, which is what lets it attack him
+  (`FarmTask.ignore_unrequested_peaceful`); no other trip does.
 - **Decision.** `key_hunt_verdict` is pure apart from the reach searches.
   A hunt is due when a spot the farm choice could pick (from the effective
   and chosen objectives' rankings after seam exposure, as the choice reads

@@ -42,6 +42,7 @@ from . import ailments
 from . import constants as c
 from . import dialogue_edges
 from . import farm_visits
+from . import gate_passages
 from . import lock_trials
 from . import requirements as req
 from . import route_blocks
@@ -162,7 +163,7 @@ class Waypoint:
 
 @dataclass(slots=True, frozen=True)
 class KeyCarrier:
-    """A hostile monster whose one-drop quest container (sub_type 3) holds
+    """A monster she may attack whose one-drop quest container (sub_type 3) holds
     a key to a lock that gates a tile (WorldGraph.key_carriers,
     _monster_key_carriers): killing it puts the key into her inventory.
     ``level`` is 0 when unknown (not authored, or rerolled from the map's
@@ -176,6 +177,8 @@ class KeyCarrier:
     level: int
     key_name: str
     visuals: tuple[str, ...] = field(default=(), compare=False)
+    # Authored peaceful, hunted by the owner's word (PEACEFUL_KEY_CARRIERS).
+    peaceful: bool = field(default=False, compare=False)
 
 
 @dataclass(slots=True, frozen=True)
@@ -359,6 +362,9 @@ class MapEdge:
     # The square she steps on to make this exit appear, for a short while
     # (_exit_trigger, NavigateTask._open_exit).
     trigger: tuple[int, int] | None = None
+    # A switch that opens a gate elsewhere for a while (gate_passages.py):
+    # the edge leads from the switch to the square behind that gate.
+    gate: gate_passages.GateSwitch | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -549,6 +555,15 @@ def _authored_peaceful(attrs: dict, base: dict, obj_type) -> bool:
             bool(faction) and faction != "monsters"))
 
 
+# Authored peaceful creatures she may attack for the key they carry, by map
+# and exact name (owner decision, 2026-12-26). Every other peaceful creature
+# stays off limits: add one only on the owner's word.
+PEACEFUL_KEY_CARRIERS = frozenset({
+    ("/shattered_islands/strakewood_island/underground_city/"
+     "underground_city_3_3_-1", "Bordok"),
+})
+
+
 def _monster_key_carriers(source: str, roots: list[dict],
                           archetypes: dict) -> list[tuple[str, "KeyCarrier"]]:
     """(lock id, KeyCarrier) for every hostile monster on one parsed map
@@ -563,8 +578,9 @@ def _monster_key_carriers(source: str, roots: list[dict],
     ``startequip`` or ``no_drop`` (or its monster is), and is destroyed
     with it (the King Rhun vault lords' keys); a key in a quest container
     of another sub_type is given only with a quest under way. An authored
-    peaceful monster (_authored_peaceful: a barmaid, Bordok the bound
-    librarian) is never a carrier: she does not attack it. A monster is
+    peaceful monster (_authored_peaceful: a barmaid) is never a carrier,
+    since she does not attack it, but for those the owner named
+    (PEACEFUL_KEY_CARRIERS). A monster is
     anything with the ``monster`` flag or of type 83, as for named spawns;
     its square is its own, else its spawn point's."""
     found: list[tuple[str, KeyCarrier]] = []
@@ -594,7 +610,9 @@ def _monster_key_carriers(source: str, roots: list[dict],
             obj_type = attr(obj, "type")
             if attr(obj, "monster") == "1" or str(obj_type) == "83":
                 base = archetypes.get(obj["arch"], {}).get("attrs", {})
-                if _authored_peaceful(obj["attrs"], base, obj_type):
+                peaceful = _authored_peaceful(obj["attrs"], base, obj_type)
+                if (peaceful and
+                        (source, attr(obj, "name")) not in PEACEFUL_KEY_CARRIERS):
                     continue
                 rerolled = str(attr(obj, "item_condition") or "0").strip() \
                     not in ("", "0")
@@ -619,7 +637,7 @@ def _monster_key_carriers(source: str, roots: list[dict],
                             key[1], tuple(
                                 str(value) for value in (
                                     attr(obj, "animation"), attr(obj, "face"))
-                                if value))))
+                                if value), peaceful)))
             else:
                 walk(obj["children"], obj)
 
@@ -1030,6 +1048,7 @@ class WorldGraph:
         # whose script is a recognised quest gate (dialogue_edges.py).
         npc_interfaces: list[tuple[str, int, int, str, str]] = []
         quest_gates: dict[tuple[str, int, int], tuple[str, str]] = {}
+        gate_edges: list[MapEdge] = []
         for source, (path, parsed) in parsed_maps.items():
             node = self.nodes[source]
             header_attrs = parsed["header"]["attrs"]
@@ -1047,6 +1066,8 @@ class WorldGraph:
                 # Some doors ask for the key by its name instead.
                 for opened in (lock_id, name_lock_id(carrier.key_name)):
                     self.key_carriers.setdefault(opened, []).append(carrier)
+            switches: dict[tuple[int, int], tuple[str, str, int]] = {}
+            shut_gates: dict[tuple[int, int], str] = {}
             conditional_access: dict[tuple[int, int], str] = {}
             for hint, hint_parent in objects:
                 hint_attrs = hint["attrs"]
@@ -1114,6 +1135,12 @@ class WorldGraph:
                     node.currents.add((x, y))
                 if obj_type == "91":
                     node.gates.add((x, y))
+                    if no_pass == "1":
+                        shut_gates[(x, y)] = one(attrs, "connected") or ""
+                if obj_type == str(lock_trials.HANDLE):
+                    switches[(x, y)] = (
+                        name, one(attrs, "connected") or "",
+                        int(one(attrs, "exp", base.get("exp")) or 0))
                 if obj_type == "20":
                     node.doors.add((x, y))
                 root_is_monster = (
@@ -1513,6 +1540,15 @@ class WorldGraph:
                         auto_exits[source].append(
                             (x, y, subtype, name or obj["arch"], automatic))
 
+            # A trap between the map's two sides: no way across for her.
+            node.blocked.update(
+                (x, y) for x in gate_passages.CLOSED_COLUMNS.get(source, ())
+                for y in range(node.height))
+            gate_edges.extend(
+                MapEdge(source, source, *switch, *behind, "exit", gate.name, gate=gate)
+                for switch, behind, gate in gate_passages.compile_passages(
+                    source, switches, shut_gates))
+
         # A consuming checker (last_heal) need not be the blocking one: in
         # underground_city_5_3_-1 a separate, non-blocking checker on the
         # gate's tile takes the force. Either way, passing that tile uses up
@@ -1583,6 +1619,9 @@ class WorldGraph:
                 if edge.automatic and
                 0 <= edge.x < node.width and 0 <= edge.y < node.height
             }
+        # Last, so that of two ways as short she takes the one on foot.
+        for edge in gate_edges:
+            self.nodes[edge.source].edges.append(edge)
         # Monsters may walk over ordinary tiled-map seams. Keep neighboring
         # populations separate from native spawn coordinates so farm audits
         # see migration risk without inventing patrol points on the wrong map.
@@ -3581,6 +3620,134 @@ class NavigateTask(BotTask):
             return False
         return not opened and await self._click_path(client, *edge.trigger)
 
+    async def _pass_gate(self, client: AtrinikClient, edge: MapEdge) -> None:
+        """Take a timed gate (gate_passages.py). On its switch she waits
+        until all is ready, pulls it, and her route becomes the walk to the
+        gate and the step through it: a walk like any other, with the trip's
+        own avoidance and fights. _watch_gate ends a try that took too long."""
+        passage = self._gate_passage
+        here = client.state.map.world_x, client.state.map.world_y
+        if edge.gate.through:
+            # The step through. The server finds the way through the open
+            # gate itself; the graph has it as a wall.
+            if here != edge.gate.near and here not in self.graph.nodes[edge.source].gates:
+                await self._click_path(client, edge.x, edge.y)
+            elif passage.clock() - passage.stepped_at >= passage.STEP_SECONDS:
+                passage.stepped_at = passage.clock()
+                m = client.state.map
+                await client.move_to_view(
+                    m.width // 2 + edge.destination_x - here[0],
+                    m.height // 2 + edge.destination_y - here[1])
+            return
+        if passage is None or passage.edge != edge:
+            passage = self._gate_passage = gate_passages.GatePassage(edge)
+        if here != (edge.x, edge.y):
+            if not await self._click_path(client, edge.x, edge.y):
+                self._exclude_edge(edge)
+                self._replan(client)
+            return
+        self._last_progress = time.monotonic()
+        excluded = self._excluded_edges
+        if passage.barred == excluded:
+            if passage.waited_out():
+                self._gate_passage = None
+                self._close_exit(client, edge, "the walk to the gate stayed blocked")
+            return
+        if passage.plan is None:
+            # Planned before the pull: no second of the open gate goes to it.
+            plan = passage.plan = NavigateTask(
+                self.graph, edge.source, edge.gate.near,
+                allow_locked=self._allow_locked_override)
+            for name in ("allow_ranged_hazard_fallback", "strict_safety",
+                         "essential", "critical", "trip"):
+                setattr(plan, name, getattr(self, name))
+            plan._edge_exclusions = dict(self._edge_exclusions)
+            # Never by a gate: this walk is what leads to it.
+            plan._looped_edges = {
+                (other.source, other.destination, other.x, other.y)
+                for other in self.graph.nodes[edge.source].edges
+                if other.gate is not None} | self._looped_edges
+        try:
+            walk = passage.plan.prepare(client)
+        except ValueError as exc:
+            if self._edge_exclusions:
+                # A crossing something stood in is excluded for a while.
+                passage.plan, passage.barred = None, excluded
+                return
+            self._gate_passage = None
+            self._close_exit(client, edge, f"no walk to the gate: {exc}")
+            return
+        if passage.plan.care is not None:
+            self._gate_passage = None
+            self._close_exit(client, edge, "the walk to the gate needs care")
+            return
+        lever = passage.underfoot(client.state.ground)
+        if (walk is PLANNING or lever is None or passage.resetting(client) or
+                not (self._urgent() or passage.rested(client.state.stats))):
+            if passage.waited_out():
+                self._gate_passage = None
+                self._close_exit(client, edge, "waited too long at the switch")
+            return
+        passage.plan = None
+        passage.note_pull(client)
+        self._record(client, "navigation-gate-switch",
+                     f"{edge.source} at={edge.x},{edge.y} try={passage.tries} "
+                     f"open={edge.gate.seconds:.1f}s")
+        step = replace(edge, x=edge.gate.near[0], y=edge.gate.near[1],
+                       gate=replace(edge.gate, through=True))
+        self.route = [*walk, step, *self.route[1:]]
+        self._issued_goal = self._issued_click = None
+        await client.apply(lever.tag)
+
+    def _behind_gate(self, client: AtrinikClient, edge: MapEdge) -> bool:
+        m = client.state.map
+        return m.path == edge.source and (m.world_x, m.world_y) in self.graph._component(
+            edge.source, (edge.destination_x, edge.destination_y),
+            allow_locked=self._allow_locked(client))
+
+    @property
+    def gate_run(self) -> bool:
+        """She has pulled a gate's switch and is on her way to it: nothing
+        drops her route, which would cost the try. She walks round a pack
+        by its halo alone (_click_path)."""
+        return self._gate_passage is not None and self._gate_passage.running
+
+    async def _watch_gate(self, client: AtrinikClient) -> bool:
+        """The switch is pulled: end the try once she is through, the gate
+        has shut or another route has replaced the walk to it. True while
+        that has the tick."""
+        passage = self._gate_passage
+        edge, m = passage.edge, client.state.map
+        steps = [index for index, ahead in enumerate(self.route)
+                 if ahead.gate is not None and ahead.gate.through]
+        after = f"{passage.clock() - passage.pulled_at:.1f}s"
+        if self._behind_gate(client, edge):
+            self._record(client, "navigation-gate-passed",
+                         f"{m.path} at={m.world_x},{m.world_y} after={after}")
+            self._gate_passage = None
+            await _walker_clear(client)
+            self._issued_goal = self._issued_click = None
+            if steps:
+                self.route = self.route[steps[0] + 1:]
+            return True
+        if steps and not passage.gate_shut():
+            return False
+        self._record(client, "navigation-gate-missed",
+                     f"{m.path} at={m.world_x},{m.world_y} try={passage.tries} after={after}: "
+                     f"{'the gate closed first' if steps else 'the way changed'}")
+        passage.running = False
+        # The same way again on the next try is no loop (_note_crossing).
+        self._driven_at = time.monotonic()
+        if passage.tries >= passage.TRIES:
+            self._gate_passage = None
+            self._close_exit(client, edge, f"tried {passage.tries} times")
+        elif steps:
+            await _walker_clear(client)
+            self._issued_goal = self._issued_click = None
+            self._replan(client)
+            return True
+        return False
+
     def _note_crossing(self, client: AtrinikClient, edge: MapEdge) -> None:
         """The walk took ``edge``. A route never takes one crossing twice, so
         LOOP_CROSSINGS of the same one bring her no closer, whatever map she
@@ -3970,6 +4137,8 @@ class NavigateTask(BotTask):
             None, 0.0, 0.0, 0)
         self._exit_opened_at = float("-inf")
         self._exit_openings = 0
+        # The timed gate she is on her way through (_pass_gate).
+        self._gate_passage: gate_passages.GatePassage | None = None
         self._loop_replan = False
         # (map, x, y) seam departures that rejected the step onto them and
         # when each rejection expires (time.monotonic()), with how often each
@@ -4697,12 +4866,14 @@ class NavigateTask(BotTask):
         alternative = search.search(priced)
         if alternative:
             routes.append(alternative)
-        voyages = {edge for edge in route if edge.kind == dialogue_edges.DIALOGUE}
-        # A voyage is slow and talks to an NPC: never one the best route
-        # does not take.
+        def special(edges):
+            return {edge for edge in edges
+                    if edge.kind == dialogue_edges.DIALOGUE or edge.gate is not None}
+
+        # A voyage is slow and talks to an NPC, and a timed gate can shut on
+        # her: never one the best route does not take.
         routes = [candidate for candidate in routes
-                  if {edge for edge in candidate
-                      if edge.kind == dialogue_edges.DIALOGUE} <= voyages]
+                  if special(candidate) <= special(route)]
         memo: dict[tuple, float] = {}
         best = route_variety.candidate(
             route, *self._walk_cost(client, route, deadline, memo, danger), start=source)
@@ -6990,7 +7161,7 @@ class NavigateTask(BotTask):
             return
         self._record_progress(client)
         self._resume_after_trial(client)
-        if not self._urgent() and not self._planning:
+        if not self._urgent() and not self._planning and not self.gate_run:
             # The objects she passes (lock_trials.py): a shadow decision, or
             # with try_locks a trial the engine runs before her next step.
             lock_trials.offer(client, "navigation")
@@ -7007,6 +7178,8 @@ class NavigateTask(BotTask):
             return
         # Her route events: a crossing since the last tick, the edge ahead.
         route_events.note_tick(client, self)
+        if self.gate_run and await self._watch_gate(client):
+            return
         if self._loop_replan:
             self._loop_replan = False
             self._voyage = None
@@ -7112,14 +7285,19 @@ class NavigateTask(BotTask):
             # another click at the exit, which has no path from this side.
             self._issued_goal = None
             self._issued_click = None
-            route_variety.note_crossing(client, edge, exact=self._took_exit(client, edge),
-                                        save_timeout=self._save_timeout(client))
-            self._note_crossing(client, edge)
+            if edge.gate is None:
+                route_variety.note_crossing(
+                    client, edge, exact=self._took_exit(client, edge),
+                    save_timeout=self._save_timeout(client))
+                self._note_crossing(client, edge)
             self.route.pop(0)
             return
         if await self._retry_stalled_tile_crossing(client, edge):
             return
         if await self._bump_boundary_door(client, edge):
+            return
+        if edge.gate is not None:
+            await self._pass_gate(client, edge)
             return
         if edge.trigger is not None and await self._open_exit(client, edge):
             return
@@ -7705,7 +7883,7 @@ class NavigateThenTask(BotTask):
     async def _bypass_pack_blocked_exit(
             self, client: AtrinikClient) -> bool:
         """Abandon an exit whose approach stays occupied by a live pack."""
-        if not self.navigation.route:
+        if not self.navigation.route or getattr(self.navigation, "gate_run", False):
             self._pack_exit_stall = None
             return False
         edge = self.navigation.route[0]
@@ -10229,7 +10407,8 @@ class NavigateThenTask(BotTask):
                     return False
                 await client.clear_actions()
                 await client.set_combat(False)
-                self.navigation.route = []
+                if not getattr(self.navigation, "gate_run", False):
+                    self.navigation.route = []
                 self.navigation._issued_goal = None
                 self.navigation._issued_click = None
                 self.navigation._last_progress = now
@@ -10572,8 +10751,11 @@ class NavigateThenTask(BotTask):
         cure, depletion, savebed, funding, home, an aborted expedition's
         retreat, recovery's errands), one that is essential now
         (is_essential), staging for or crossing with care, nor while an
-        approach stand or lead-away holds her or she is hungry.
+        approach stand or lead-away holds her or she is hungry. Nobody
+        loots while a gate she opened is closing again (_pass_gate).
         """
+        if getattr(self.navigation, "gate_run", False):
+            return None
         if isinstance(self.task, FarmTask):
             self.task._bind_looter(client)
             return self.task
@@ -18684,6 +18866,10 @@ class FarmCircuitTask(BotTask):
             square = plan.pull_squares.get((carrier.x, carrier.y))
             if square in plan.storm_groups:
                 square = None
+            if square is None and carrier.peaceful and plan.patrol:
+                # It pulls nobody, so it has no pull square: up to where it
+                # stands, as the patrol alone does not fight its way there.
+                square = plan.patrol[0]
         task = (KeyHuntTask(self.graph, carrier, hunt[1], farm, clock=self.clock,
                             busy=lambda client: self._busy_finishing_fight_or_loot(
                                 client, farm),
