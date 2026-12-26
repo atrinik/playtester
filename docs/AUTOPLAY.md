@@ -170,8 +170,18 @@ replaces the mana-crystal timers and the flat seven-day block.
 | Death or emergency recall, also a lock trial's | 6 hours | doubles | 7 days |
 | Any other failure | 1 hour | doubles | 1 day |
 
-- A wait ends early once her combat level has risen by `STRONGER_LEVELS` (2),
-  times her deaths and emergency recalls on it.
+- After a death or an emergency recall the wait ends early once her combat
+  level has risen by `STRONGER_LEVELS` (2), times her deaths and emergency
+  recalls on it. After any other failure it does not: levels open no way that
+  is shut.
+- Danger on an exploring trip, at a place the trip went to, makes all of that
+  place wait: every map of its name (`navigation.area_maps`; for a name that
+  covers a whole island or sea, only the map she was on). The place has one
+  record of its own, so each danger there doubles the wait, on whichever of its
+  maps. After the wait she goes only to those of its maps that are not above
+  her combat level, without the `NEAR_LEVELS`, until the record is forgotten
+  two weeks later; a trip there that went well does not clear it. Danger on the
+  way holds up only the map she was going to.
 - On a trip she recalls by the farm's own emergency rule (`_trip_recall`): at
   35% health or less, or when the next burst would take her there. The recall
   ends the trip, and until it lands she only defends herself.
@@ -180,7 +190,7 @@ replaces the mana-crystal timers and the flat seven-day block.
 - The map she died on becomes a route hazard for the wait, so the next try
   takes another way when there is one. The trip's own goal is never one.
 - After a death she starts again only with full health and mana.
-- A success clears the record. One quest's wait never holds up another.
+- Any other record a success clears. One quest's wait never holds up another.
 - A trip ends after `TRIP_SECONDS` (90 minutes).
 - A trip that hunger, recovery or a lost connection cuts short costs no wait.
 

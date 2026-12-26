@@ -42,6 +42,9 @@ WINDOW = 20 * 60.0
 PACE_SECONDS = 10 * 60.0
 AGAIN_SECONDS = 24 * 3600.0
 LOOK_SECONDS = 60.0
+# A failed errand in town is worth a thought only once this long has passed
+# without it: most are done from home minutes later.
+ERRAND_SETTLES_SECONDS = 15 * 60.0
 # After an error or an answer without a usable thought.
 RETRY_SECONDS = 10 * 60.0
 SAID_CHARACTERS = 400
@@ -94,9 +97,16 @@ def moments(memory: Any, character: str, since: float, place: Callable[[str], st
         if before and level > before and float(row["at"]) >= since:
             found.append(Moment(4, float(row["at"]), f"You just reached level {level}."))
         before = level or before
-    for event in memory.activity_rows(character, "activity_events", since=since,
-                                      timeout=timeout):
+    events = memory.activity_rows(character, "activity_events",
+                                  since=since - ERRAND_SETTLES_SECONDS, timeout=timeout)
+    settled = diary.made_up_for(events)
+    for event in events:
         data, at = diary._data(event), float(event["at"])
+        if event["kind"] == "trip" and data.get("kind") == "town":
+            if id(event) in settled or at > since + WINDOW - ERRAND_SETTLES_SECONDS:
+                continue
+        elif at < since:
+            continue
         if event["kind"] == "recall":
             found.append(Moment(5, at, f"You nearly died{at_place(data.get('map'))} and got "
                                        "away with a spell or rod that took you home."))

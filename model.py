@@ -455,9 +455,9 @@ class GameState:
     errand_home_at: float = 0.0
     errand_home_fruitless: int = 0
     errand_home_given_up_until: float = 0.0
-    # How her quest steps and exploring trips ended (agenda.py), by quest or
-    # map: the wall-clock time until which it waits, why, how many deaths and
-    # failures, and her combat level then. Kept across restarts.
+    # How her quest steps and exploring trips ended (agenda.py), by quest,
+    # map or dangerous place: the wall-clock time until which it waits, why, how
+    # many deaths and failures, and her combat level then. Kept across restarts.
     outing_tries: dict[str, dict[str, Any]] = field(default_factory=dict)
     # Maps where a route death took combat damage, by wall-clock time until
     # which navigation avoids them.

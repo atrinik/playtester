@@ -88,6 +88,10 @@ ERRAND_KINDS = ("place", "quest", "npc_need")
 # runs on the tick, so its work is bounded.
 ERRAND_LOOK_LEADS = 500     # all she keeps (leads.LEAD_CAP)
 ERRAND_RECHECK_SECONDS = 6 * 3600.0
+# An errand that found no way only because its recall home was lost (a threat
+# near her, or the spell failed) goes again this soon, so many times in a row.
+ERRAND_RETRY_SECONDS = 300.0
+ERRAND_RETRIES = 3
 # How a walk's error starts when no way leads there that an optional trip
 # may take (NavigateTask): from another place there may be one.
 NO_WAY = ("no component route", "no route to")
@@ -194,6 +198,9 @@ class Curiosity:
         self.checked: dict[int, float] = {}
         # When each lead's way was last checked, kept: the order of a look.
         self.errand_tried: dict[int, float] = {}
+        # How often in a row a lead's errand went again soon after its
+        # recall home was lost (ERRAND_RETRIES).
+        self.errand_retries: dict[int, int] = {}
         self.attacked: dict[str, int] = {}
         # How often she looked for an outing (outing), found nothing new
         # near, went, finished, and why outings ended early.
@@ -839,10 +846,10 @@ def next_errand(client: Any, graph: Any, usable, enters=lambda maps, xy: maps[0]
             recorder = getattr(client, "record_action", None)
             if recorder is not None:
                 recorder("lead-errand-later", f"{lead['id']}: no way found to {lead['subject']}")
-            continue
-        if _within(graph, path, level) and usable(path):
+        elif _within(graph, path, level) and usable(path):
             chosen = (lead, path, xy)
             break
+        cur.errand_retries.pop(int(lead["id"]), None)
     if updates or readings:
         try:
             memory.set_leads_status(character, updates, timeout=0.25)
@@ -883,7 +890,10 @@ def errand_started(client: Any, lead: dict[str, Any], path: str) -> None:
         recorder("lead-errand", f"{lead['kind']}: {lead['subject']} -> {path}")
 
 
-def errand_ended(client: Any, ok: bool, detail: str) -> None:
+def errand_ended(client: Any, ok: bool, detail: str, *,
+                 recall_lost: bool = False) -> None:
+    """Settle the errand under way. ``recall_lost``: the recall home it
+    chose first never took her there (NavigateThenTask.recall_first_lost)."""
     cur = state(client)
     if cur.errand_lead is None:
         return
@@ -893,13 +903,25 @@ def errand_ended(client: Any, ok: bool, detail: str) -> None:
         # among maps an optional trip avoids. It stays open, is looked at
         # again after ERRAND_RECHECK_SECONDS (next_errand's ``checked``),
         # and no hour is spent on it when she never left the map.
-        _set_status(client, cur.errand_lead, "open", detail)
+        lead, stayed = cur.errand_lead, client.state.map.path == cur.errand_from
+        _set_status(client, lead, "open", detail)
+        retries = cur.errand_retries.pop(lead, 0)
+        again = recall_lost and stayed and retries < ERRAND_RETRIES
+        if again:
+            # Live, on 2026-12-26: a creature beside her stopped the recall
+            # both errands to one island needed, and each waited six hours.
+            cur.errand_retries[lead] = retries + 1
+            cur.checked.pop(lead, None)
+            cur.next_errand_look = cur.clock() + ERRAND_RETRY_SECONDS
         if recorder is not None:
-            recorder("lead-errand-later", f"{cur.errand_lead}: {detail}")
+            recorder("lead-errand-later", f"{lead}: " + (
+                f"recall lost, again in {ERRAND_RETRY_SECONDS / 60:.0f} minutes: "
+                if again else "") + detail)
         cur.errand_lead = None
-        if client.state.map.path == cur.errand_from:
+        if stayed:
             cur.last_errand = float("-inf")
         return
+    cur.errand_retries.pop(cur.errand_lead, None)
     _set_status(client, cur.errand_lead, "visited" if ok else "failed", detail)
     if recorder is not None:
         recorder("lead-errand-done" if ok else "lead-errand-failed",

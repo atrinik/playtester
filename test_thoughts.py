@@ -128,13 +128,29 @@ class ThoughtTests(unittest.TestCase):
         self.memory.save("Sera", "post_mortems", [
             {"time": self.now, "map": "/moss/bog", "detail": "2 attackers: bog toad"},
             {"time": 5.0, "map": "/moss/bog", "detail": "long ago"}])
-        found = thoughts.moments(self.memory, "Sera", since, lambda path: PLACES.get(path, ""))
+        found = thoughts.moments(self.memory, "Sera", since + thoughts.ERRAND_SETTLES_SECONDS,
+                                 lambda path: PLACES.get(path, ""))
         self.assertEqual([one.note for one in sorted(found, reverse=True)], [
             "You were killed at Black Bog, The Fen and came back to life: 2 attackers: bog toad",
             "You just reached level 9.",
             "Your errand in town went wrong: uncurse: he kept my silver.",
             "You read a book at Reed Inn, Fenton: All about toads, their nightly songs and the old ways "
             "of the bog."])
+
+    def test_an_errand_is_only_lost_once_nothing_made_up_for_it(self):
+        def lost():
+            self.trip("Black Bog circuit", kind="town", errands=["storage"],
+                      why="storage: no way")
+
+        lost()
+        self.run_for(600)
+        self.assertEqual(self.kept(), [])       # she may still do it
+        self.trip("Black Bog circuit", "done", kind="town", errands=["banking", "storage"])
+        self.run_for(3600)
+        self.assertEqual(self.kept(), [])
+        lost()
+        self.run_for(thoughts.ERRAND_SETTLES_SECONDS + 120)
+        self.assertEqual(self.kept(), ["Your errand in town went wrong: storage: no way."])
 
     def test_a_window_with_its_own_title_is_nobody_she_spoke_to(self):
         self.heard("Mending the Raft", "You hand over the saw and mend the "

@@ -1399,7 +1399,7 @@ class CuriosityTests(unittest.TestCase):
         ended = []
         with mock.patch.object(autoplay_module, "farming_unsafe_reason", return_value=""), \
                 mock.patch.object(curiosity, "errand_ended",
-                                  lambda client, ok, detail: ended.append((ok, detail))):
+                                  lambda client, ok, detail, **_: ended.append((ok, detail))):
             for since, ticks in ((task.ERRAND_WALK_SECONDS - 60, 1),
                                  (task.ERRAND_WALK_SECONDS + 1, 1)):
                 task.phase, task.child = "lead-errand", Walk("walk")
@@ -1807,6 +1807,76 @@ class CuriosityTests(unittest.TestCase):
         curiosity.errand_started(self.client, lead, path)
         curiosity.errand_ended(self.client, False, "gave up")
         self.assertEqual(status()[lead["subject"]], "failed")
+
+    def test_an_errand_whose_recall_was_lost_goes_again_soon(self):
+        # Live, on 2026-12-26: a creature near her stopped the recall that
+        # both errands to an island needed, and each waited six hours.
+        from . import curiosity
+        self.graph.nodes = {"/v": _place("Ashby")}
+        self.client.state.stats["level"] = 20
+        self.client.memory.record_lead("Sera", {"kind": "place", "subject": "Ashby"}, cap=10)
+        start = self.client.state.map.path
+
+        def look(wait):
+            self.now[0] += wait
+            return curiosity.next_errand(self.client, self.graph, lambda path: True)
+
+        def lost(found, at=start):
+            lead, path, _ = found
+            curiosity.errand_started(self.client, lead, path)
+            self.client.state.map.path = at
+            curiosity.errand_ended(self.client, False, f"no component route from /x to {path}",
+                                   recall_lost=True)
+            self.client.state.map.path = start
+
+        soon = curiosity.ERRAND_RETRY_SECONDS
+        for _ in range(2):              # after the long wait, as at first
+            lost(look(curiosity.ERRAND_RECHECK_SECONDS))
+            for _ in range(curiosity.ERRAND_RETRIES):
+                self.assertIsNone(look(soon - 1))
+                lost(look(1))
+            self.assertIsNone(look(curiosity.ERRAND_LOOK_SECONDS))
+        # A look that finds no way ends the row of retries.
+        lost(look(curiosity.ERRAND_RECHECK_SECONDS))
+        self.now[0] += soon
+        self.assertIsNone(curiosity.next_errand(
+            self.client, self.graph, lambda path: True, lambda maps, xy: None))
+        self.assertEqual(self.client.curiosity.errand_retries, {})
+        # Lost on another map: she had set out, so it waits as before.
+        lost(look(curiosity.ERRAND_RECHECK_SECONDS), at="/on/the/way")
+        self.assertIsNone(look(curiosity.ERRAND_SECONDS))
+        self.assertEqual(self.client.memory.leads("Sera")[0]["status"], "open")
+
+    def test_autoplay_tells_an_errand_that_its_recall_was_lost(self):
+        import time
+        from . import autoplay as autoplay_module, curiosity
+        from .autoplay import AutoplayTask
+        from .client import AtrinikClient, ClientConfig
+        from .navigation import WorldGraph
+        from .tasks import BotTask
+
+        class Walk(BotTask):
+            async def tick(self, client):
+                self.fail("no component route from /x to /v")
+
+        client = AtrinikClient(ClientConfig())
+        client.state.phase = "playing"
+        client.clear_actions = mock.AsyncMock()
+        ended = []
+        with mock.patch.object(autoplay_module, "farming_unsafe_reason", return_value=""), \
+                mock.patch.object(curiosity, "errand_ended",
+                                  lambda client, ok, detail, *, recall_lost=False:
+                                  ended.append((ok, recall_lost))):
+            for lost in (True, False):
+                task = AutoplayTask(WorldGraph(), target_level=115)
+                task.status = TaskStatus.RUNNING
+                task._needs_temple_food = lambda client: False
+                task.phase, task.child = "lead-errand", Walk("walk")
+                task.child.status = TaskStatus.RUNNING
+                task.child.recall_first_lost = lost
+                task._errand_since = time.monotonic()
+                asyncio.run(task.tick(client))
+        self.assertEqual(ended, [(False, True), (False, False)])
 
     def test_a_way_lost_after_she_set_out_costs_the_hour(self):
         from . import curiosity

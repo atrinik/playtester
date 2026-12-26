@@ -1258,7 +1258,9 @@ class AutoplayTask(BotTask):
                     self.phase in ("curiosity", "lead-errand"):
                 # Optional too: tried once, and she goes on.
                 if self.phase == "lead-errand":
-                    curiosity.errand_ended(client, False, self.child.error or "failed")
+                    curiosity.errand_ended(
+                        client, False, self.child.error or "failed",
+                        recall_lost=getattr(self.child, "recall_first_lost", False))
                 log.info("%s ended: %s", self.child.name, self.child.error or "failed")
                 await client.clear_actions()
                 self.child = None

@@ -34399,6 +34399,7 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
                          [f"from {self.TREES} via rod of word of recall"])
         self.assertNotIn(RECALL_HOME, self.actions(client))
         self.assertEqual(trip._recall_first_stage, "")
+        self.assertFalse(trip.recall_first_lost)
         self.assertNotEqual(trip.status, TaskStatus.FAILED)
 
     def test_a_town_trip_shorter_from_the_farm_walks_and_keeps_its_verdict(self):
@@ -34698,12 +34699,29 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
             asyncio.run(circuit._tick_running_service(client))
             self.assertEqual(trip._recall_first_stage, "recall")
             self.assertEqual(applied, [])
+            self.assertFalse(trip.recall_first_lost)
             trip._recall_first_since -= 16.0
             asyncio.run(circuit._tick_running_service(client))
         self.assertIsNone(trip.recall_first)
+        self.assertTrue(trip.recall_first_lost)
         self.assertEqual(self.details(client, "errand-recall-dropped"),
                          [f"to {self.HOME[0]}: a threat near her"])
         self.assertEqual(applied, [])
+        # So does a rod that is not ready any more while it waits.
+        client, _ = self.client()
+        self.rod_trip(client)
+        client.state.add_message(
+            2, "ff0000", "evil treant hit you for 4 (-4) impact damage.")
+        circuit, trip = self.town_trip(client)
+        with patch("atrinik_bot.navigation._recall_first_costs",
+                   return_value=(900.0, 40.0)):
+            asyncio.run(circuit._tick_running_service(client))
+            self.assertEqual(trip._recall_first_stage, "recall")
+            with patch("atrinik_bot.navigation.FarmTask.home_recall_rod",
+                       return_value=None):
+                asyncio.run(circuit._tick_running_service(client))
+        self.assertIsNone(trip.recall_first)
+        self.assertTrue(trip.recall_first_lost)
         # Refused: she walks the trip from the farm.
         client, _ = self.client()
         rod, applied, fired = self.rod_trip(client)
@@ -34716,6 +34734,7 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
         client.state.add_message(0, "ffffff", "Something blocks your spell.")
         asyncio.run(circuit._tick_running_service(client))
         self.assertIsNone(trip.recall_first)
+        self.assertTrue(trip.recall_first_lost)
         # Told apart from a walk home's recall.
         self.assertEqual(self.details(client, RECALL_ERRAND_DROPPED),
                          ["via rod of word of recall: Something blocks your spell."])

@@ -66,6 +66,23 @@ class DiaryNotesTests(unittest.TestCase):
         for word in ("circuit", "/moss", "component", "(1, 2)", "resting"):
             self.assertNotIn(word, found)
 
+    def test_an_errand_done_soon_after_did_not_go_wrong(self):
+        # Live, on 2026-12-26: she called three errands broken that she did
+        # from home a few minutes later.
+        def town(minutes, result, why="", *errands):
+            return {**trip("town", "Black Bog circuit", result, why, errands=list(errands)),
+                    "at": NOW - 7200 + minutes * 60}
+
+        lost = town(0, "failed", "storage: no way", "banking", "storage")
+        for later, wrong in ((town(20, "done", "", "storage", "selling"), False),
+                             (town(20, "done", "", "banking"), True),
+                             (town(20, "failed", "selling: no way", "storage", "selling"), True),
+                             (town(70, "done", "", "storage"), True),
+                             (town(-5, "done", "", "storage"), True)):
+            with self.subTest(later):
+                found = diary.day_notes(records(activity=[sample(1)], events=[lost, later]))
+                self.assertEqual("went wrong once: storage" in found, wrong)
+
     def test_deaths_stalls_and_people_are_told(self):
         found = diary.day_notes(records(
             activity=[sample(1)],
