@@ -504,15 +504,20 @@ Dungeon maps are never pack hazards, however dense: Underground City
   resets itself, connected to a gate between the two named squares) the graph
   gets one edge from the switch to the square behind the gate, with
   `MapEdge.gate`. `NavigateTask._pass_gate` takes it: she stands on the switch
-  until it has reset, the walk to the gate is planned and she has 90 % of her
-  health (not asked for a gate right beside its switch, or on an urgent trip),
-  and pulls it (`navigation-gate-switch`). Her route then is that walk, the step
+  until it has reset, the walk to the gate is planned, she has 90 % of her
+  health and 80 % of her SP (not asked for a gate right beside its switch, or
+  on an urgent trip) and nothing within `HELD_REACH` (2) closes the only way
+  off it (`gate_held_by`), and pulls it (`navigation-gate-switch`). Her route then is that walk, the step
   through the gate and what was left of the trip, so the walk avoids and fights
   as any other. `_watch_gate` notes her getting through
   (`navigation-gate-passed`) and ends a try once the gate has shut or another
   route replaced the walk (`navigation-gate-missed`): the way is planned again
-  from where she stands, up to `GatePassage.TRIES` (4) pulls a trip; then it is
-  closed for the trip. While the gate is open she neither loots nor starts a
+  from where she stands, up to `GatePassage.TRIES` (2) pulls a trip; then it is
+  closed for the trip. A hostile that closes the way, beside her before the pull or
+  within `HELD_REACH` after it, is fought at once, and once beside her before
+  the others there (she still steps back from a pack where she can) (`navigation-gate-held`), unless
+  it is out of her league or she is below her flee line: live, one stood on the
+  only square beside the switch for 13 and 21 of the gate's 22.5 seconds. While the gate is open she neither loots nor starts a
   lock trial, and a pack she avoids does not drop her route: she walks round
   it. If the only walk to the gate is excluded for a while (something stood in
   a crossing), she waits at the switch for it. Route variety never adds a gate,

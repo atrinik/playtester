@@ -17938,13 +17938,71 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
                     3, 1, 0, 0, name="lava golem", target_id=target_id,
                     target_hp=100)
             client.state.messages = []
-            task.navigation._gate_passage = SimpleNamespace(running=running)
+            task.navigation._gate_passage = SimpleNamespace(
+                running=running, walk=None, HELD_REACH=2)
             task.navigation.route = [MapEdge(m.path, m.path, 1, 1, 2, 2)]
             self.assertFalse(asyncio.run(task._defend_while_navigating(client)))
             self.assertIn("navigation-pack-avoid",
                           [action for action, _ in client.decisions])
             self.assertTrue(task.navigation._threat_blocked)
             self.assertEqual(bool(task.navigation.route), running)
+
+    def test_one_that_closes_the_way_off_a_gate_s_switch_is_fought_at_once(self):
+        """Live, 2026-12-26: in the dead end with the switch, one stood on
+        the only square beside her for 13 and 21 of the gate's 22.5 seconds,
+        while others behind a grate beside it kept her from fighting it."""
+        from types import SimpleNamespace
+        for level in (16, 36):
+            for running, gate in ((True, True), (False, True), (False, False)):
+                with self.subTest(level=level, running=running, gate=gate):
+                    client, task = self._exit_room(golem_level=level)
+                    m = client.state.map
+                    m.tiles.clear()
+                    task.navigation.graph.nodes["/outpost"].terrain = {
+                        (5, y): 1 for y in range(19, 24)}
+                    # One of the others stands beside her too, and is seen first.
+                    for target_id, (vx, vy) in ((902, (7, 8)), (901, (8, 9)),
+                                                (903, (11, 8))):
+                        m.tile(vx, vy).objects[3] = MapObject(
+                            3, 1, 0, 0, name="lava golem", target_id=target_id,
+                            target_hp=100)
+                    client.state.messages = []
+                    way = MapEdge("/outpost", "/pool", 5, 23, 5, 0)
+                    task.navigation.route = [way]
+                    task.navigation._gate_passage = SimpleNamespace(
+                        running=running, HELD_REACH=2, walk=[way],
+                        edge=MapEdge("/outpost", "/outpost", 5, 19, 2, 2)
+                    ) if gate else None
+                    task._last_defense_action = 0.0
+                    asyncio.run(task._defend_while_navigating(client))
+                    self.assertEqual("navigation-gate-held" in [
+                        action for action, _ in client.decisions], gate)
+                    self.assertEqual((8, 9, 901) in client.targets, gate)
+                    self.assertEqual(client.targets[1:], [])
+
+    def test_one_two_squares_ahead_on_the_way_to_a_gate_is_fought_after_the_pull(self):
+        from types import SimpleNamespace
+        for running in (True, False):
+            client, task = self._exit_room(golem_level=16)
+            m = client.state.map
+            m.tiles.clear()
+            task.navigation.graph.nodes["/outpost"].terrain = {
+                (5, y): 1 for y in range(19, 24)}
+            for target_id, (vx, vy) in ((901, (8, 10)), (902, (11, 8))):
+                m.tile(vx, vy).objects[3] = MapObject(
+                    3, 1, 0, 0, name="lava golem", target_id=target_id,
+                    target_hp=100)
+            client.state.messages = []
+            way = MapEdge("/outpost", "/pool", 5, 23, 5, 0)
+            task.navigation.route = [way]
+            task.navigation._gate_passage = SimpleNamespace(
+                running=running, HELD_REACH=2, walk=[way],
+                edge=MapEdge("/outpost", "/outpost", 5, 19, 2, 2))
+            task._last_defense_action = 0.0
+            asyncio.run(task._defend_while_navigating(client))
+            self.assertEqual([action for action, _ in client.decisions].count(
+                "navigation-gate-held"), int(running))
+            self.assertEqual((8, 10, 901) in client.targets, running)
 
     def test_a_cornered_hold_fights_after_its_bound(self):
         """Two golems that never come closer, two and three tiles off at a
@@ -30457,6 +30515,8 @@ class AnalyzerFarmSelectionTests(RouteDeathReachIsolation, unittest.TestCase):
                       [entry["action"] for entry in client.decision_history])
 
     def recall_client(self):
+        # Built first: it can outlast the ten seconds her last hit counts.
+        built_graph()
         trees = analyzer_spot("Trees", [self.TREES], ["evil treant L13"])
         client = self.client({"xp": [trees]})
         # Fleeing a pack on the road at 16 of 244 hit points, with a wand.
@@ -30639,9 +30699,15 @@ class AnalyzerFarmSelectionTests(RouteDeathReachIsolation, unittest.TestCase):
         client.state.stats["action_time"] = 0
         self.assertTrue(asyncio.run(circuit._transit_emergency_recall(client, farm)))
         self.assertEqual(client.fired, [(0, 0)])
+        # Until the server answers, nothing clears it from the server's
+        # buffer (live, 2026-12-26); her heals go on.
+        self.assertFalse(asyncio.run(circuit._transit_emergency_recall(client, farm)))
         self.assertFalse(recall_waiting(client))
+        self.assertGreater(client.recall_unanswered_until, time.monotonic())
         client.state.add_message(0, "ffffff", self.BUILDING)
         self.assertFalse(asyncio.run(circuit._transit_emergency_recall(client, farm)))
+        self.assertFalse(recall_waiting(client))
+        self.assertEqual(client.recall_unanswered_until, 0.0)
         self.assertEqual([entry["action"] for entry in client.decision_history
                           if entry["action"].startswith("emergency-recall")],
                          ["emergency-recall"])
@@ -30696,6 +30762,41 @@ class AnalyzerFarmSelectionTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertIn("emergency-recall",
                       [entry["action"] for entry in client.decision_history])
         self.assertNotIn(True, combat)
+
+    def test_a_recall_waits_a_server_tick_past_her_countdown(self):
+        from .tasks import FarmTask
+
+        client, trees, wand = self.recall_client()
+        farm = FarmTask()
+        client.state.stats["action_time"] = 1.0
+        client.state.stat_observed_at["action_time"] = 1000.0
+        for now, fired in ((1001.05, []), (1001.2, [(0, 0)])):
+            with patch("atrinik_bot.tasks.time.monotonic", return_value=now):
+                self.assertEqual(asyncio.run(farm._fire_when_recovered(client, wand)),
+                                 bool(fired))
+            self.assertEqual(client.fired, fired)
+
+    def test_no_clear_goes_out_while_a_recall_awaits_its_answer(self):
+        from types import SimpleNamespace
+        sent = []
+
+        async def drained():
+            return None
+
+        client = AtrinikClient(ClientConfig())
+        client.writer = SimpleNamespace(write=sent.append, drain=drained)
+
+        async def both():
+            await client.clear_actions()
+            client.recall_unanswered_until = time.monotonic() + 3.0
+            await client.clear_actions()
+            await client._clear_walk("before a step")
+            client.recall_unanswered_until = 0.0
+            await client.clear_actions()
+
+        asyncio.run(both())
+        self.assertEqual(sent, [Packet(c.S_CLEAR).encode()] * 2)
+        self.assertEqual(client.clears_sent, 2)
 
     def test_an_unanswered_recall_is_retried_at_once_not_after_30_seconds(self):
         from .tasks import FarmTask

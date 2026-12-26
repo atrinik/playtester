@@ -628,7 +628,11 @@ steps away and keeps her distance. A fielded cone caster casts at packs by
   and the 30 s guard held. An unanswered or refused fire is recorded as
   `emergency-recall-dropped` and retried on the next eligible tick, which
   also waits for the timer the last fire set: a lagging answer costs at
-  most an extra charge. "Powerful countermagic cancels all spellcasting
+  most an extra charge. Until the answer nothing empties the server's
+  command buffer (`recall_unanswered_until`, checked in
+  `AtrinikClient.send`): live, on 2026-12-26, a heal's clear left 0.04 s
+  after the fire, and no recall came. The fire waits one server tick past
+  her countdown, as heals do: too early, it is dropped without a word. "Powerful countermagic cancels all spellcasting
   here!" (`MAP_NOMAGIC`) marks the whole map as blocking magic, so she
   stops firing anywhere on it; "Something blocks…" marks the square. A rod
   that "whines for a while" (out of charge) or is "impossible to handle"
