@@ -3712,8 +3712,9 @@ below it was never reached; 100 of the 102 attacks on her missed.
   farther off does not count: closing in would open a way back, and she
   would step to and fro. She fights the one beside her, whatever she was
   committed to: her heal goes first, a tick that sent one or waits for her action
-  timer starts no fight, and otherwise the cornered rules decide, her cone
-  before her weapon. A step that gains distance is still taken instead.
+  timer starts no fight, and otherwise the pack rules below go first
+  above the pack's flee line, her weapon only at those beside her, and then
+  the cornered rules, her cone before her weapon. A step that gains distance is still taken instead.
 - **No resent hold.** A pack split that repeats the last tick's (same
   square, same creatures within 4 tiles) sends neither its clear nor
   combat off again, unless combat was turned back on meanwhile; a retreat

@@ -161,7 +161,7 @@ def repeated_bursts(events: Sequence[tuple[float, int, str]], now: float,
     """What the bursts that keep coming add within ``horizon`` beyond the
     next one, and the events of those bursts. The worst burst and each next
     worst of at least half its size count, more than BURST_SECONDS apart,
-    so one drawn out by lag is one; two or more give a pace, which slows
+    so one a little drawn out by lag is one; two or more give a pace, which slows
     once they stop."""
     left, kept, counted = list(events), [], []
     while left:
