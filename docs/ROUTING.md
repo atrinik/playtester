@@ -504,13 +504,16 @@ Dungeon maps are never pack hazards, however dense: Underground City
   resets itself, connected to a gate between the two named squares) the graph
   gets one edge from the switch to the square behind the gate, with
   `MapEdge.gate`. `NavigateTask._pass_gate` takes it: she stands on the switch
-  until she has 90 % of her health, the switch has reset and the walk to the
-  gate is planned, pulls it (`navigation-gate-switch`), walks to the gate by
-  the ordinary route and steps through (`navigation-gate-passed`). Fights on
-  the way are fought as on any trip. If one, or the walk itself, takes longer
-  than the gate stays open (`navigation-gate-missed`), the way is planned again
+  until it has reset, the walk to the gate is planned and she has 90 % of her
+  health (not asked for a gate right beside its switch, or on an urgent trip),
+  and pulls it (`navigation-gate-switch`). Her route then is that walk, the step
+  through the gate and what was left of the trip, so the walk avoids and fights
+  as any other. `_watch_gate` notes her getting through
+  (`navigation-gate-passed`) and ends a try once the gate has shut or another
+  route replaced the walk (`navigation-gate-missed`): the way is planned again
   from where she stands, up to `GatePassage.TRIES` (4) pulls a trip; then it is
-  closed for the trip. No lock trial starts while the gate is open.
+  closed for the trip. She neither loots nor starts a lock trial while the gate
+  is open. Route variety never adds a gate, and learned costs price its wait.
 - **Traps she stays off.** The columns of a map in
   `gate_passages.CLOSED_COLUMNS` are a wall to her from top to bottom, so no
   route crosses from one side to the other.

@@ -13,9 +13,15 @@ from .client import AtrinikClient, ClientConfig
 from .navigation import MapEdge, MapNode, NavigateTask, WorldGraph
 from .tasks import FarmTask, TaskStatus
 from .test_crossings import _authored
-from .test_bot import built_graph
 
 HALL = "/fen/hall"
+
+
+def built_graph():
+    from .test_bot import built_graph
+    return built_graph()
+
+
 # The switch, the square before the gate at (2, 0) and the one behind it.
 WAY = ((0, 4), (1, 0), (3, 0))
 
@@ -102,30 +108,43 @@ class GateGraphTests(unittest.TestCase):
 
 
 class GateWalkTests(unittest.TestCase):
-    """/hall: the switch at 0, the gate at 5, the goal at 8."""
+    """The switch at (0, 0) of /hall, in a room of its own; the walk to the
+    gate at (7, 0) leads through /annex; the goal is behind it, at (10, 0)."""
 
-    def walk(self, *, step_seconds=0.5, open_seconds=5.0, hp=100, held=(), works=True,
-             healed_at=None):
+    DOORS = {("/hall", 2): ("/annex", 1), ("/annex", 0): ("/hall", 1),
+             ("/annex", 4): ("/hall", 5), ("/hall", 4): ("/annex", 3)}
+
+    def walk(self, *, step_seconds=0.4, open_seconds=8.0, hp=100, held=0.0, works=True,
+             healed_at=None, start=1, beside=False, taken_away=False, essential=""):
         graph = WorldGraph()
-        node = graph.nodes["/hall"] = MapNode("/hall", width=9, height=1)
-        node.terrain = {(x, 0): 1 for x in range(9)}
-        node.blocked.add((5, 0))
-        node.gates.add((5, 0))
-        node.edges = [MapEdge("/hall", "/hall", 0, 0, 6, 0, "exit", "switch",
-                              gate=gate_passages.GateSwitch("switch", (4, 0), open_seconds))]
+        for path, width in (("/hall", 11), ("/annex", 5)):
+            node = graph.nodes[path] = MapNode(path, width=width, height=1)
+            node.terrain = {(x, 0): 1 for x in range(width)}
+        hall = graph.nodes["/hall"]
+        hall.blocked.update({(3, 0), (7, 0)})
+        hall.gates.add((7, 0))
+        for (path, x), (there, tx) in self.DOORS.items():
+            graph.nodes[path].edges.append(
+                MapEdge(path, there, x, 0, tx, 0, "exit", "door", True))
+        lever, near, far, goal = (8, 8, 6, 5) if beside else (0, 6, 8, 10)
+        hall.edges.append(MapEdge(
+            "/hall", "/hall", lever, 0, far, 0, "exit", "switch",
+            gate=gate_passages.GateSwitch("switch", (near, 0), open_seconds)))
         client = AtrinikClient(ClientConfig())
         client.state.phase = "playing"
         client.state.stats.update({"level": 60, "hp": hp, "maxhp": 100, "speed": 10})
         m = client.state.map
-        m.path, m.world_x, m.world_y = "/hall", 2, 0
-        self.now, self.pulls, self.stepped = 1000.0, [], 0.0
+        m.path, m.world_x, m.world_y = "/hall", start, 0
+        self.now, self.pulls, self.stepped, self.offers = 1000.0, [], 0.0, []
         gate = {"until": float("-inf")}
+        task = NavigateTask(graph, "/hall", (goal, 0))
+        task.essential = essential
 
         async def nothing(*args, **kwargs):
             return None
 
         async def apply(tag):
-            self.assertEqual((tag, m.world_x), (5, 0))
+            self.assertEqual((tag, m.path, m.world_x), (5, "/hall", lever))
             # A switch that has not reset itself will not move.
             self.assertGreaterEqual(self.now, gate["until"])
             self.pulls.append(self.now)
@@ -133,36 +152,52 @@ class GateWalkTests(unittest.TestCase):
                 gate["until"] = self.now + open_seconds
 
         async def move_to_view(x, y):
-            goal = m.world_x + x - m.width // 2
-            if self.now < gate["until"] and goal > m.world_x:
-                m.world_x = goal
+            goal_x = m.world_x + x - m.width // 2
+            if self.now < gate["until"] and m.world_x in (near, 7):
+                m.world_x = goal_x
 
-        async def click(task, task_client, x, y):
+        async def click(walker, task_client, x, y):
+            # Every step is the trip's own, so its avoidance applies.
+            self.assertIs(walker, task)
+            ahead = m.world_x + (x > m.world_x) - (x < m.world_x)
+            if (ahead, 0) in graph.nodes[m.path].blocked:
+                return False
             if self.now - self.stepped >= step_seconds and x != m.world_x:
                 self.stepped = self.now
-                m.world_x += 1 if x > m.world_x else -1
+                m.world_x = ahead
+                door = self.DOORS.get((m.path, m.world_x))
+                if door is not None and (x, m.path) == (m.world_x, task.route[0].source):
+                    m.path, m.world_x = door
             return True
+
+        def offer(task_client, kind):
+            passage = task._gate_passage
+            self.offers.append(passage is not None and passage.running)
 
         client.clear_actions = client.set_combat = client.clear_target = nothing
         client.apply, client.move_to_view = apply, move_to_view
-        task = NavigateTask(graph, "/hall", (8, 0))
-        lever = SimpleNamespace(tag=5, name="switch", item_type=0)
-        with patch.object(type(client.state), "ground", [lever]), \
+        switch = SimpleNamespace(tag=5, name="switch", item_type=0)
+        with patch.object(type(client.state), "ground", [switch]), \
                 patch.object(NavigateTask, "_click_path", click), \
                 patch.object(navigation.time, "monotonic", lambda: self.now), \
+                patch.object(navigation.lock_trials, "offer", offer), \
                 patch.object(NavigateTask, "_plan_off_loop",
                              lambda walk, c, *, live=False, vary=False:
                              walk._plan_here(c, live=live)):
-            for tick in range(3000):
+            for tick in range(4000):
                 self.now += 0.1
-                if healed_at is not None and tick == healed_at:
+                if tick == healed_at:
                     client.state.stats["hp"] = 100
                 # A fight has the trip: the walk is not ticked.
-                if len(self.pulls) in held and self.now - self.pulls[-1] < 6:
+                if len(self.pulls) == 1 and 1 < self.now - self.pulls[0] < 1 + held:
                     continue
+                if taken_away and len(self.pulls) == 1 and m.path == "/annex":
+                    # A recall, or a death: back in the switch's room.
+                    m.path, m.world_x, taken_away = "/hall", 1, False
                 asyncio.run(task.tick(client))
                 if task.status in (TaskStatus.COMPLETE, TaskStatus.FAILED):
                     break
+        self.assertNotIn(True, self.offers)
         return client, task
 
     @staticmethod
@@ -170,19 +205,20 @@ class GateWalkTests(unittest.TestCase):
         return [record["action"] for record in client.decision_history
                 if record["action"].startswith(("navigation-gate", "navigation-exit"))]
 
+    THROUGH = ["navigation-gate-switch", "navigation-gate-passed"]
+    MISSED = ["navigation-gate-switch", "navigation-gate-missed"]
+
     def test_she_pulls_the_switch_and_walks_through_in_time(self):
         client, task = self.walk()
         self.assertEqual(task.status, TaskStatus.COMPLETE, task.error)
-        self.assertEqual(client.state.map.world_x, 8)
-        self.assertEqual(self.actions(client),
-                         ["navigation-gate-switch", "navigation-gate-passed"])
+        self.assertEqual(client.state.map.world_x, 10)
+        self.assertEqual(self.actions(client), self.THROUGH)
 
-    def test_a_fight_on_the_way_costs_a_try_and_she_goes_back(self):
-        client, task = self.walk(held=(1,))
-        self.assertEqual(task.status, TaskStatus.COMPLETE, task.error)
-        self.assertEqual(self.actions(client), [
-            "navigation-gate-switch", "navigation-gate-missed",
-            "navigation-gate-switch", "navigation-gate-passed"])
+    def test_a_fight_or_a_recall_on_the_way_costs_a_try(self):
+        for kwargs in ({"held": 9.0}, {"taken_away": True}):
+            client, task = self.walk(**kwargs)
+            self.assertEqual(task.status, TaskStatus.COMPLETE, (kwargs, task.error))
+            self.assertEqual(self.actions(client), self.MISSED + self.THROUGH, kwargs)
 
     def test_a_gate_she_cannot_reach_in_time_is_given_up(self):
         for kwargs in ({"step_seconds": 2.0}, {"works": False}):
@@ -197,6 +233,50 @@ class GateWalkTests(unittest.TestCase):
         self.assertGreaterEqual(self.pulls[0], 1020.0)
         client, task = self.walk(hp=50)
         self.assertEqual((task.status, self.pulls), (TaskStatus.FAILED, []))
+        # Not on an urgent trip, nor for a gate beside its switch: that is
+        # her way out.
+        client, task = self.walk(hp=50, essential="food")
+        self.assertEqual(self.actions(client), self.THROUGH)
+        client, task = self.walk(hp=50, beside=True, start=9, open_seconds=5.0)
+        self.assertEqual(task.status, TaskStatus.COMPLETE, task.error)
+        self.assertEqual(self.actions(client), self.THROUGH)
+
+    def test_a_wait_starts_afresh_after_a_fight(self):
+        passage = gate_passages.GatePassage(MapEdge(
+            "/hall", "/hall", 0, 0, 8, 0, "exit", "switch",
+            gate=gate_passages.GateSwitch("switch", (6, 0), 8.0)))
+        clock = [1000.0]
+        with patch.object(gate_passages.time, "monotonic", lambda: clock[0]):
+            self.assertFalse(passage.waited_out())
+            clock[0] += 300
+            self.assertFalse(passage.waited_out())
+            for _ in range(int(passage.WAIT_SECONDS)):
+                clock[0] += 1
+                self.assertFalse(passage.waited_out())
+            clock[0] += 1
+            self.assertTrue(passage.waited_out())
+
+    def test_another_trip_waits_until_the_gate_has_shut(self):
+        """A pull on either side while it is open shuts it."""
+        client = SimpleNamespace()
+        way = lambda x, near: gate_passages.GatePassage(MapEdge(
+            "/hall", "/hall", x, 0, 0, 0, "exit", "switch",
+            gate=gate_passages.GateSwitch("switch", (near, 0), 8.0)))
+        clock = [1000.0]
+        with patch.object(gate_passages.time, "monotonic", lambda: clock[0]):
+            way(0, 6).note_pull(client)
+            back = way(8, 8)
+            self.assertTrue(back.resetting(client))
+            clock[0] += 11.5
+            self.assertFalse(back.resetting(client))
+
+    def test_nobody_loots_while_the_gate_is_open(self):
+        client = AtrinikClient(ClientConfig())
+        trip = navigation.NavigateThenTask(WorldGraph(), "/hall", FarmTask(zone="/hall"))
+        with patch.object(FarmTask, "_bind_looter"):
+            self.assertIs(trip._transit_loot_host(client), trip.task)
+            trip.navigation._gate_passage = SimpleNamespace(running=True)
+            self.assertIsNone(trip._transit_loot_host(client))
 
 
 class PeacefulKeyCarrierTests(unittest.TestCase):
@@ -255,3 +335,16 @@ class PeacefulKeyCarrierTests(unittest.TestCase):
             farm = FarmTask(zone="/den", target="rat")
             farm.map_node = node
             self.assertTrue(farm.ignore_unrequested_peaceful(client, creature("Keeper")))
+
+    def test_her_hunt_walks_up_to_it(self):
+        """It pulls nobody, so the plan has no pull square for it: without
+        one the walk ended at the map's edge, 47 squares away."""
+        graph = built_graph()
+        (path, name), = navigation.PEACEFUL_KEY_CARRIERS
+        carrier = next(carrier for carriers in graph.key_carriers.values()
+                       for carrier in carriers if carrier.peaceful)
+        circuit = navigation.FarmCircuitTask(graph, [(path, name)])
+        hunt = circuit._farm_trip(path, name, hunt=(carrier, "vault_key"))
+        x, y = hunt.navigation.destination_xy
+        self.assertLessEqual(max(abs(x - carrier.x), abs(y - carrier.y)), 2)
+        self.assertTrue(graph.nodes[path].walkable(x, y))

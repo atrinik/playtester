@@ -68564,6 +68564,10 @@ from .test_drawn_map import (DrawnMapPageTests, DrawnMapRouteTests, MapPlaceTest
 from .test_three_controls import (AutoplayDetailTests, CommandBarTextTests,  # noqa: E402,F401
                                   GoHereTests, StartTests)
 
+# Timed gates and the named peaceful key carrier (test_gate_passages.py).
+from .test_gate_passages import (  # noqa: E402,F401
+    GateGraphTests, GateWalkTests, PeacefulKeyCarrierTests)
+
 # Crossings that lead elsewhere, and walks that loop (test_crossings.py).
 from .test_crossings import CrossingGraphTests, CrossingLoopTests  # noqa: E402,F401
 
