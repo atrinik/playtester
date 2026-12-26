@@ -34500,6 +34500,26 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertIsNotNone(way)
         self.assertEqual(way[0], glade)
 
+    def test_an_errand_to_an_npc_is_priced_beside_it(self):
+        # Live, on 2026-12-25: an errand to an NPC on the island, from the
+        # sewers, had its way from her savebed but was compared before its
+        # walk started, by the NPC's own square: no route, and no recall.
+        from . import planner
+        from .navigation import _recall_first_costs
+        graph = built_graph()
+        client, _ = self.client(config=ClientConfig(dialogue_edges=True))
+        self.place(client, ("/shattered_islands/world_1_67_-2", (21, 23)))
+        trip = AutoplayTask._errand_walk(
+            graph, None, "/shattered_islands/world_3_84", (15, 17)).navigation
+        self.assertEqual(trip._approach, [])
+        here, home = _recall_first_costs(
+            trip._planning_copy(), trip._planning_copy(),
+            planner.PlanningClient(client), home=self.HOME)
+        self.assertEqual(here, math.inf)
+        self.assertTrue(math.isfinite(home))
+        # The trip itself is left as it was: its start fills it in.
+        self.assertEqual(trip._approach, [])
+
     def test_an_errands_way_keeps_between_two_long_pulls(self):
         import concurrent.futures
 

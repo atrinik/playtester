@@ -4079,8 +4079,7 @@ class NavigateTask(BotTask):
         self._last_position = (
             client.state.map.path, client.state.map.world_x,
             client.state.map.world_y)
-        if self.tolerance and not self._approach:
-            self._approach = self._approach_candidates()
+        self._fill_approach()
         route = self._plan_off_loop(client, vary=True)
         if route is PLANNING:
             # She stands still, defended by her trip, until it is done; a
@@ -5530,6 +5529,12 @@ class NavigateTask(BotTask):
             if edge.destination in route_hazards
         }
         return route
+
+    def _fill_approach(self) -> None:
+        """Aim beside an NPC, whose own square may be behind a counter: at
+        the trip's start, or before a plan made ahead of it."""
+        if self.tolerance and not self._approach:
+            self._approach = self._approach_candidates()
 
     def _approach_candidates(self) -> list[tuple[int, int]]:
         """Return perimeter squares instead of an occupied interaction tile."""
@@ -13433,10 +13438,7 @@ def way_into(proxy: Any, graph: "WorldGraph", maps: Iterable[str],
     found = False
     for at in (None, home) if home is not None else (None,):
         trip = walk(path)
-        if trip.destination_xy is not None:
-            # As its start does: beside an NPC, whose own square may be
-            # behind a counter.
-            trip._approach = trip._approach_candidates()
+        trip._fill_approach()
         try:
             route = trip._plan(_twin_of(proxy, at))
         except ValueError:
@@ -13460,6 +13462,9 @@ def _recall_first_costs(here: "NavigateTask", there: "NavigateTask",
     deadline = time.monotonic() + RECALL_FIRST_PRICE_SECONDS
 
     def price(trip: "NavigateTask", client: Any) -> float:
+        # An errand is compared before its walk starts. Live, on 2026-12-25,
+        # every errand to an NPC had "no route" from her savebed either.
+        trip._fill_approach()
         try:
             route = trip._plan(client)
             return trip._walk_cost(client, route, deadline, {})[0]
