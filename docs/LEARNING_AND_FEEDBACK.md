@@ -2305,9 +2305,10 @@ Nothing that decides what she does, and nothing on the feedback path.
 just happened (owner request, 2026-12-24). A rule takes the weightiest event of
 the last 20 minutes: a death, a narrow escape, a new level or a quest trip
 that worked, a trip that failed or an errand that went wrong, someone she met,
-then a book. An errand went wrong only when 15 minutes pass without it: most
-are done from home minutes later, and her diary leaves out one done within an
-hour. Signs, ordinary errands and walks that went well get none, and nothing is told twice in a day.
+then a book. An errand went wrong only when 15 minutes pass without it, so that
+thought comes 15 to 35 minutes after: most are done from home minutes later, and
+her diary leaves out one done within an hour. Signs, ordinary errands and walks
+that went well get none, and nothing is told twice in a day.
 There is at most one thought every 10 minutes. The interpreter's small model
 gets that one note and says how she feels about it; the same checks drop a
 name or a figure the note does not have. Given all notes of the last hour and

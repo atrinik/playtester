@@ -661,16 +661,18 @@ class ExploreChoiceTests(AgendaFixture):
         # A region she has been to.
         self.client.state.route_map_visits["/isle/west"] = (1.0, time.time())
 
-    def end(self, path, ended, *, at="", now=None):
-        started = time.time()
+    def end(self, *maps, at="", ended=agenda.DANGER):
+        """End a trip to ``maps``, in danger at ``at``; its new wait."""
+        started, before = time.time(), dict(self.client.state.outing_tries)
         if at:
             self.client.state.map.path = at
             self.client.record_action("emergency-recall", "via rod")
             self.client.state.map.path = HOME
         self.agenda.finish(self.client, agenda.Choice(
-            agenda.EXPLORE, f"map:{path}", "", "", maps=(path,)), ended, "why",
-            since=started, now=now)
-        return self.client.state.outing_tries[f"map:{path}"]["until"] - (now or time.time())
+            agenda.EXPLORE, f"map:{maps[0]}", "", "", maps=maps), ended, "why", since=started)
+        row, = (row for key, row in self.client.state.outing_tries.items()
+                if row != before.get(key) and key != agenda.EXPLORE)
+        return row["until"] - time.time()
 
     def next_maps(self, now):
         choice = agenda.Agenda(self.graph).choose(self.client, now=now)
@@ -682,14 +684,14 @@ class ExploreChoiceTests(AgendaFixture):
         self.isle()
         first, _ = agenda.DANGER_WAIT_SECONDS
         now = time.time()
-        self.assertAlmostEqual(self.end("/isle/north", agenda.DANGER, at="/isle/south"),
+        self.assertAlmostEqual(self.end("/isle/north", at="/isle/south"),
                                first, delta=5)
         self.assertEqual(self.next_maps(now + first - 60), ("/valley/mill",))
         self.closed.add("/valley/mill")
         self.assertEqual(self.next_maps(now + first - 60), ())
         self.assertEqual(self.next_maps(now + first + 60), ("/isle/north",))
         # The next danger there, on whichever map, waits twice as long.
-        self.assertAlmostEqual(self.end("/isle/south", agenda.DANGER, at="/isle/south"),
+        self.assertAlmostEqual(self.end("/isle/south", at="/isle/south"),
                                2 * first, delta=5)
         self.assertEqual(self.next_maps(now + first + 60), ())
 
@@ -700,7 +702,7 @@ class ExploreChoiceTests(AgendaFixture):
         for path in ("/isle/north", "/isle/south"):
             self.graph.nodes[path].difficulty = 52
         self.assertEqual(self.next_maps(time.time()), ("/isle/north",))
-        self.end("/isle/north", agenda.DANGER, at="/isle/north")
+        self.end("/isle/north", at="/isle/north")
         later = time.time() + agenda.DANGER_WAIT_SECONDS[0] + 60
         self.assertEqual(self.next_maps(later), ())
         self.client.state.stats["combat"] = 52
@@ -710,10 +712,10 @@ class ExploreChoiceTests(AgendaFixture):
         self.isle()
         self.closed.add("/valley/mill")
         for path in ("/isle/north", "/isle/south"):
-            self.end(path, agenda.DANGER, at=path)
+            self.end(path, at=path)
         later = time.time() + agenda.FARM_STRETCH_SECONDS + 60
         self.client.state.stats["combat"] += 2 * agenda.STRONGER_LEVELS - 1
-        self.assertNotIn("/isle/south", self.next_maps(later))
+        self.assertEqual(self.next_maps(later), ())
         self.client.state.stats["combat"] += 1
         self.assertTrue(self.next_maps(later))
 
@@ -721,13 +723,64 @@ class ExploreChoiceTests(AgendaFixture):
         self.isle()
         self.closed.add("/valley/mill")
         first, _ = agenda.DANGER_WAIT_SECONDS
-        self.end("/isle/north", agenda.DANGER, at="/valley/farm")
+        self.end("/isle/north", at="/valley/farm")
         later = time.time() + agenda.FARM_STRETCH_SECONDS + 60
         self.assertEqual(self.next_maps(later), ("/isle/south",))
-        # Nor does it count for the next danger in the place itself.
-        self.assertAlmostEqual(self.end("/isle/south", agenda.DANGER, at="/isle/south"),
-                               first, delta=5)
+        # Nor does it count for the next danger in the place itself, on
+        # whichever map.
+        self.assertAlmostEqual(self.end("/isle/north", at="/isle/north"), first, delta=5)
         self.assertEqual(self.next_maps(later), ())
+        # And danger on the way hides none in the place: that still counts.
+        self.end("/isle/north", at="/valley/farm")
+        self.assertEqual(self.next_maps(later), ())
+        self.assertAlmostEqual(self.end("/isle/north", at="/isle/north"), 2 * first, delta=5)
+
+    def test_danger_at_a_trips_second_map_closes_that_ones_place(self):
+        self.isle()
+        self.end("/valley/mill", "/isle/north", at="/isle/north")
+        later = time.time() + agenda.FARM_STRETCH_SECONDS + 60
+        self.assertEqual(self.next_maps(later), ("/valley/mill",))
+        self.closed.add("/valley/mill")
+        self.assertEqual(self.next_maps(later), ())
+
+    def test_only_danger_closes_a_place_and_a_success_does_not_open_it(self):
+        self.isle()
+        self.closed.add("/valley/mill")
+        for path in ("/isle/north", "/isle/south"):
+            self.graph.nodes[path].difficulty = 52
+        self.end("/isle/north", at="/isle/north")
+        self.client.state.stats["combat"] = 52
+        later = time.time() + agenda.DANGER_WAIT_SECONDS[0] + 60
+        self.end("/isle/north", ended=agenda.FAILED)
+        self.client.state.outing_tries["map:/isle/north"]["until"] = later + 60
+        self.assertEqual(self.next_maps(later), ("/isle/south",))
+        self.end("/isle/north", ended=agenda.DONE)
+        self.client.state.stats["combat"] = 51
+        self.assertEqual(self.next_maps(later), ())
+
+    def test_danger_kept_with_a_map_counts_for_its_place_after_a_restart(self):
+        # As v1.252.0 kept it.
+        self.isle()
+        self.closed.add("/valley/mill")
+        first, _ = agenda.DANGER_WAIT_SECONDS
+        now = time.time()
+        self.client.set_outing_tries({f"map:/isle/{name}": {
+            "deaths": 1, "until": now + first, "level": 50, "why": "death"}
+            for name in ("north", "west")})
+        self.assertEqual(self.next_maps(now), ())
+        self.assertAlmostEqual(self.end("/isle/south", at="/isle/south"), 4 * first, delta=5)
+        self.client = self.new_client()
+        self.assertEqual(self.client.state.outing_tries["place:/isle/south"]["deaths"], 3)
+        self.assertFalse([key for key in self.client.state.outing_tries
+                          if key.startswith("map:")])
+
+    def test_a_name_that_covers_a_whole_island_is_no_place(self):
+        self.isle()
+        self.closed.add("/valley/mill")
+        with mock.patch.object(navigation, "AREA_HAZARD_MAX_MAPS", 2):
+            self.end("/isle/north", at="/isle/north")
+            later = time.time() + agenda.FARM_STRETCH_SECONDS + 60
+            self.assertEqual(self.next_maps(later), ("/isle/south",))
 
     def test_a_place_she_has_heard_out_is_nothing_to_read(self):
         # Live, 2026-12-23: "something to read there", then 0 stops.

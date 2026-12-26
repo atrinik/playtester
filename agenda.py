@@ -4,7 +4,8 @@
 reason for it, or None: then she farms, and ``Agenda.why`` says why no trip
 is due. ``Agenda.postponed`` keeps, per open quest, why it is not tried now.
 ``Agenda.finish`` keeps how a trip ended: a death or a failure makes that
-quest or map wait, longer each time, and never holds up another
+quest or map wait, longer each time, danger on an exploring trip the whole
+place it was in, and never holds up another
 (``GameState.outing_tries``, kept across restarts).
 
 Autoplay owns the trips themselves (AutoplayTask._start_outing): this module
@@ -150,7 +151,7 @@ class Agenda:
         level = row.get("level") if row.get("deaths") else None
         # Each death or recall asks for more: live, on 2026-12-24, two levels after her
         # third she went again, two hours early, and died the same way.
-        gain = STRONGER_LEVELS * max(1, int(row.get("times") or row.get("deaths") or 0))
+        gain = STRONGER_LEVELS * max(1, int(row.get("deaths") or 0))
         stronger = (level is not None and
                     quest_transit_level(client) >= int(level) + gain)
         if now < until and not stronger and not self._past_part(client, key, row):
@@ -166,11 +167,20 @@ class Agenda:
         return frozenset({path}).union(*(
             areas[area] for area in navigation.map_areas(self.graph, (path,))))
 
-    def _dangers(self, client: Any) -> dict[str, int]:
-        """The maps where exploring trips ended in danger, and how often."""
-        return {key.removeprefix("map:"): int(row["deaths"])
-                for key, row in self.tries(client).items()
-                if key.startswith("map:") and row.get("deaths") and not row.get("elsewhere")}
+    def _dangers(self, client: Any) -> dict[str, str]:
+        """The records of danger at a place, each with a map of that place.
+        Up to v1.252.0 such a danger was kept with the map she was going to."""
+        return {key: key.partition(":")[2] for key, row in self.tries(client).items()
+                if row.get("deaths") and (
+                    key.startswith("place:") or
+                    key.startswith("map:") and not row.get("on_the_way"))}
+
+    def _danger_place(self, choice: Choice, where: str) -> str:
+        """The map of a trip's place in which she met danger at ``where``
+        (unknown: her goal's), or "" when it was on the way."""
+        if not where:
+            return choice.maps[0]
+        return where if any(where in self._area(path) for path in choice.maps) else ""
 
     @staticmethod
     def _past_part(client: Any, key: str, row: dict[str, Any]) -> bool:
@@ -210,7 +220,9 @@ class Agenda:
                 self._keep(client, f"map:{path}", {
                     "until": now + SEEN_SECONDS, "level": None, "why": "seen"}, now)
             return ""
-        row = dict(self.tries(client).get(choice.key) or {})
+        key = choice.key
+        where = self._danger_map(client, since) if ended == DANGER else ""
+        row = dict(self.tries(client).get(key) or {})
         if choice.kind == QUEST:
             # A time-out is the trip's; a death is the part's she had come to.
             part = (active_part(client, POLICIES[choice.quest])
@@ -218,31 +230,30 @@ class Agenda:
             if row.get("part", part) != part:
                 row = {}
             row["part"] = part
+        elif choice.kind == EXPLORE and ended == DANGER:
+            place = self._danger_place(choice, where)
+            if place:
+                # The place is dangerous, not that one map: one record for
+                # all of it. Live, on 2026-12-25 and 26, she went to one
+                # island four times, each time to another map of it.
+                area, rows = self._area(place), self.tries(client)
+                past = [other for other, path in self._dangers(client).items() if path in area]
+                row = {"deaths": sum(int(rows[other]["deaths"]) for other in past)}
+                for other in past:
+                    self._keep(client, other, None, now)
+                key = f"place:{place}"
+            else:
+                row["on_the_way"] = True
         kind = "deaths" if ended == DANGER else "fails"
         row[kind] = times = int(row.get(kind) or 0) + 1
-        where = self._danger_map(client, since) if ended == DANGER else ""
-        if ended == DANGER and choice.kind == EXPLORE:
-            # The place is dangerous, not that one map. Live, on 2026-12-25
-            # and 26, she went to one island twice, each time to another map
-            # of it: an emergency recall, then a death.
-            goal = choice.maps[0]
-            if where and where not in self._area(goal):
-                row["elsewhere"] = True     # on the way there
-            else:
-                row.pop("elsewhere", None)
-                area = self._area(goal) - {goal}
-                times += sum(count for path, count in self._dangers(client).items()
-                             if path in area)
         first, most = DANGER_WAIT_SECONDS if ended == DANGER else FAILURE_WAIT_SECONDS
         until = now + min(most, first * 2 ** min(20, times - 1))
         row.update(until=until, why=why[:300],
                    level=quest_transit_level(client) if ended == DANGER else None)
-        if ended == DANGER:
-            row["times"] = times    # with the dangers on the place's other maps
-        self._keep(client, choice.key, row, now)
+        self._keep(client, key, row, now)
         if ended == DANGER:
             self._avoid_danger_map(client, choice, where, until)
-        if self._past_part(client, choice.key, row):
+        if self._past_part(client, key, row):
             return "she got a step further, so it may go on at once"
         return f"tries again after {clock_text(until)}"
 
@@ -445,8 +456,8 @@ class Agenda:
         # A place that nearly killed her waits as a whole, and after that she
         # goes only to its maps that are not above her.
         level = quest_transit_level(client)
-        for path in self._dangers(client):
-            waits = self.waits(client, f"map:{path}", now)
+        for key, path in self._dangers(client).items():
+            waits = self.waits(client, key, now)
             unseen -= {other for other in self._area(path) & unseen
                        if waits or map_level(self.graph, other) > level}
         if not unseen:
