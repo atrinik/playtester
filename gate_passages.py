@@ -89,6 +89,8 @@ class GatePassage:
         self.running = False
         # Plans the walk to the gate before the pull.
         self.plan: Any = None
+        # What was excluded when that found no walk: she waits for it.
+        self.barred: set | None = None
         self.pulled_at = float("-inf")
         self.stepped_at = float("-inf")
         self._waiting: tuple[float, float] | None = None

@@ -115,7 +115,8 @@ class GateWalkTests(unittest.TestCase):
              ("/annex", 4): ("/hall", 5), ("/hall", 4): ("/annex", 3)}
 
     def walk(self, *, step_seconds=0.4, open_seconds=8.0, hp=100, held=0.0, works=True,
-             healed_at=None, start=1, beside=False, taken_away=False, essential=""):
+             healed_at=None, start=1, beside=False, taken_away=False, essential="",
+             crossing_held=False):
         graph = WorldGraph()
         for path, width in (("/hall", 11), ("/annex", 5)):
             node = graph.nodes[path] = MapNode(path, width=width, height=1)
@@ -198,6 +199,11 @@ class GateWalkTests(unittest.TestCase):
                         (m.path, m.world_x) == ("/annex", 3)):
                     # A recall, or a death: back in the switch's room.
                     m.path, m.world_x, taken_away = "/hall", 1, False
+                if crossing_held and self.pulls:
+                    # A creature stands in the only crossing on the way.
+                    crossing_held = False
+                    task._exclude_edge(hall.edges[0])
+                    task._replan(client)
                 asyncio.run(task.tick(client))
                 if task.status in (TaskStatus.COMPLETE, TaskStatus.FAILED):
                     break
@@ -223,6 +229,13 @@ class GateWalkTests(unittest.TestCase):
             client, task = self.walk(**kwargs)
             self.assertEqual(task.status, TaskStatus.COMPLETE, (kwargs, task.error))
             self.assertEqual(self.actions(client), self.MISSED + self.THROUGH, kwargs)
+
+    def test_a_crossing_held_for_a_while_is_waited_for(self):
+        client, task = self.walk(crossing_held=True)
+        self.assertEqual(task.status, TaskStatus.COMPLETE, task.error)
+        self.assertEqual(self.actions(client), self.MISSED + self.THROUGH)
+        self.assertGreaterEqual(self.pulls[1] - self.pulls[0],
+                                NavigateTask.EDGE_EXCLUSION_SECONDS)
 
     def test_a_gate_she_cannot_reach_in_time_is_given_up(self):
         for kwargs in ({"step_seconds": 2.0}, {"works": False}):

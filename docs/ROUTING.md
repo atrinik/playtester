@@ -513,7 +513,10 @@ Dungeon maps are never pack hazards, however dense: Underground City
   route replaced the walk (`navigation-gate-missed`): the way is planned again
   from where she stands, up to `GatePassage.TRIES` (4) pulls a trip; then it is
   closed for the trip. While the gate is open she neither loots nor starts a
-  lock trial, and a pack she avoids does not drop her route: she walks round it. Route variety never adds a gate, and learned costs price its wait.
+  lock trial, and a pack she avoids does not drop her route: she walks round
+  it. If the only walk to the gate is excluded for a while (something stood in
+  a crossing), she waits at the switch for it. Route variety never adds a gate,
+  and learned costs price its wait.
 - **Traps she stays off.** The columns of a map in
   `gate_passages.CLOSED_COLUMNS` are a wall to her from top to bottom, so no
   route crosses from one side to the other.

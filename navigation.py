@@ -3647,6 +3647,12 @@ class NavigateTask(BotTask):
                 self._replan(client)
             return
         self._last_progress = time.monotonic()
+        excluded = self._excluded_edges
+        if passage.barred == excluded:
+            if passage.waited_out():
+                self._gate_passage = None
+                self._close_exit(client, edge, "the walk to the gate stayed blocked")
+            return
         if passage.plan is None:
             # Planned before the pull: no second of the open gate goes to it.
             plan = passage.plan = NavigateTask(
@@ -3664,6 +3670,10 @@ class NavigateTask(BotTask):
         try:
             walk = passage.plan.prepare(client)
         except ValueError as exc:
+            if self._edge_exclusions:
+                # A crossing something stood in is excluded for a while.
+                passage.plan, passage.barred = None, excluded
+                return
             self._gate_passage = None
             self._close_exit(client, edge, f"no walk to the gate: {exc}")
             return
