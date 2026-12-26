@@ -538,11 +538,28 @@ class TriesTests(AgendaFixture):
 
     def test_growing_stronger_ends_a_wait_early(self):
         choice = self.choice()
-        self.agenda.finish(self.client, choice, agenda.FAILED, "too strong")
+        self.agenda.finish(self.client, choice, agenda.DANGER, "death")
         self.client.state.stats["combat"] += agenda.STRONGER_LEVELS - 1
         self.assertTrue(self.agenda.waits(self.client, choice.key, time.time()))
         self.client.state.stats["combat"] += 1
         self.assertEqual(self.agenda.waits(self.client, choice.key, time.time()), "")
+
+    def test_growing_stronger_opens_no_way_that_is_shut(self):
+        # Live, on 2026-12-25, two levels sent her to a locked laboratory
+        # again before its wait was over.
+        choice = self.choice()
+        self.agenda.finish(self.client, choice, agenda.FAILED, "no component route")
+        self.client.state.stats["combat"] += 10
+        self.assertTrue(self.agenda.waits(self.client, choice.key, time.time()))
+        # A record from before, with her level in it, waits too.
+        row = self.client.state.outing_tries[choice.key]
+        self.client.set_outing_tries({choice.key: {**row, "level": 50}})
+        self.assertTrue(self.agenda.waits(self.client, choice.key, time.time()))
+        # Nor does it after a death there: the last end counts.
+        self.agenda.finish(self.client, choice, agenda.DANGER, "death")
+        self.agenda.finish(self.client, choice, agenda.FAILED, "no component route")
+        self.client.state.stats["combat"] += 10
+        self.assertTrue(self.agenda.waits(self.client, choice.key, time.time()))
 
     def test_every_death_asks_for_more_levels_to_end_a_wait_early(self):
         choice = self.choice()
@@ -635,6 +652,82 @@ class ExploreChoiceTests(AgendaFixture):
         # With its unseen neighbour in the same trip.
         self.assertEqual(choice.maps, ("/valley/mill", "/valley/barn"))
         self.assertEqual(choice.kind, agenda.EXPLORE)
+
+    def isle(self):
+        self.add(node("/isle/north", region="isle", name="Ash Isle"),
+                 node("/isle/south", region="isle", name="Ash Isle"),
+                 node("/isle/west", region="isle", name="Ash Isle"),
+                 node("/valley/mill"))
+        # A region she has been to.
+        self.client.state.route_map_visits["/isle/west"] = (1.0, time.time())
+
+    def end(self, path, ended, *, at="", now=None):
+        started = time.time()
+        if at:
+            self.client.state.map.path = at
+            self.client.record_action("emergency-recall", "via rod")
+            self.client.state.map.path = HOME
+        self.agenda.finish(self.client, agenda.Choice(
+            agenda.EXPLORE, f"map:{path}", "", "", maps=(path,)), ended, "why",
+            since=started, now=now)
+        return self.client.state.outing_tries[f"map:{path}"]["until"] - (now or time.time())
+
+    def next_maps(self, now):
+        choice = agenda.Agenda(self.graph).choose(self.client, now=now)
+        return choice.maps if choice else ()
+
+    def test_a_dangerous_place_waits_as_a_whole(self):
+        # Live, on 2026-12-25 and 26: an emergency recall on one map of an
+        # island, then a death on the next one she chose.
+        self.isle()
+        first, _ = agenda.DANGER_WAIT_SECONDS
+        now = time.time()
+        self.assertAlmostEqual(self.end("/isle/north", agenda.DANGER, at="/isle/south"),
+                               first, delta=5)
+        self.assertEqual(self.next_maps(now + first - 60), ("/valley/mill",))
+        self.closed.add("/valley/mill")
+        self.assertEqual(self.next_maps(now + first - 60), ())
+        self.assertEqual(self.next_maps(now + first + 60), ("/isle/north",))
+        # The next danger there, on whichever map, waits twice as long.
+        self.assertAlmostEqual(self.end("/isle/south", agenda.DANGER, at="/isle/south"),
+                               2 * first, delta=5)
+        self.assertEqual(self.next_maps(now + first + 60), ())
+
+    def test_after_danger_she_goes_only_to_maps_not_above_her(self):
+        # Live: the island was two levels above her, the day after too.
+        self.isle()
+        self.closed.add("/valley/mill")
+        for path in ("/isle/north", "/isle/south"):
+            self.graph.nodes[path].difficulty = 52
+        self.assertEqual(self.next_maps(time.time()), ("/isle/north",))
+        self.end("/isle/north", agenda.DANGER, at="/isle/north")
+        later = time.time() + agenda.DANGER_WAIT_SECONDS[0] + 60
+        self.assertEqual(self.next_maps(later), ())
+        self.client.state.stats["combat"] = 52
+        self.assertEqual(self.next_maps(later), ("/isle/north",))
+
+    def test_every_danger_in_a_place_asks_for_more_levels(self):
+        self.isle()
+        self.closed.add("/valley/mill")
+        for path in ("/isle/north", "/isle/south"):
+            self.end(path, agenda.DANGER, at=path)
+        later = time.time() + agenda.FARM_STRETCH_SECONDS + 60
+        self.client.state.stats["combat"] += 2 * agenda.STRONGER_LEVELS - 1
+        self.assertNotIn("/isle/south", self.next_maps(later))
+        self.client.state.stats["combat"] += 1
+        self.assertTrue(self.next_maps(later))
+
+    def test_danger_on_the_way_does_not_close_the_place(self):
+        self.isle()
+        self.closed.add("/valley/mill")
+        first, _ = agenda.DANGER_WAIT_SECONDS
+        self.end("/isle/north", agenda.DANGER, at="/valley/farm")
+        later = time.time() + agenda.FARM_STRETCH_SECONDS + 60
+        self.assertEqual(self.next_maps(later), ("/isle/south",))
+        # Nor does it count for the next danger in the place itself.
+        self.assertAlmostEqual(self.end("/isle/south", agenda.DANGER, at="/isle/south"),
+                               first, delta=5)
+        self.assertEqual(self.next_maps(later), ())
 
     def test_a_place_she_has_heard_out_is_nothing_to_read(self):
         # Live, 2026-12-23: "something to read there", then 0 stops.

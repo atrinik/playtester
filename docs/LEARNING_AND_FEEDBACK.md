@@ -2153,9 +2153,10 @@ savebed by a ready rod of word of recall (`recall_first_walk`), the lead stays
 open (`lead-errand-later`) and is looked at again after six hours. When the
 recall was chosen but never took her home (a threat stayed near her, or the
 spell failed) and she is still on the map she started from, the errand goes
-again after five minutes at the earliest, up to three times in a row. Leads that failed for want of a way in earlier versions are
-opened again at a start. Any of her safety rules ends the walk as it ends any
-other, and so do ten minutes (`ERRAND_WALK_SECONDS`).
+again after five minutes at the earliest, up to three times in a row. Leads
+that failed for want of a way in earlier versions are opened again at a start.
+Any of her safety rules ends the walk as it ends any other, and so do ten
+minutes (`ERRAND_WALK_SECONDS`).
 
 **Exploring on her own (`reading.ExploreTask`; owner decision,
 2026-12-22).** Between farming stretches autoplay picks a map she has not
@@ -2304,7 +2305,9 @@ Nothing that decides what she does, and nothing on the feedback path.
 just happened (owner request, 2026-12-24). A rule takes the weightiest event of
 the last 20 minutes: a death, a narrow escape, a new level or a quest trip
 that worked, a trip that failed or an errand that went wrong, someone she met,
-then a book. Signs, ordinary errands and walks that went well get none, and nothing is told twice in a day.
+then a book. An errand went wrong only when 15 minutes pass without it: most
+are done from home minutes later, and her diary leaves out one done within an
+hour. Signs, ordinary errands and walks that went well get none, and nothing is told twice in a day.
 There is at most one thought every 10 minutes. The interpreter's small model
 gets that one note and says how she feels about it; the same checks drop a
 name or a figure the note does not have. Given all notes of the last hour and

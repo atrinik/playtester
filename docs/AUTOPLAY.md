@@ -170,8 +170,17 @@ replaces the mana-crystal timers and the flat seven-day block.
 | Death or emergency recall, also a lock trial's | 6 hours | doubles | 7 days |
 | Any other failure | 1 hour | doubles | 1 day |
 
-- A wait ends early once her combat level has risen by `STRONGER_LEVELS` (2),
-  times her deaths and emergency recalls on it.
+- After a death or an emergency recall the wait ends early once her combat
+  level has risen by `STRONGER_LEVELS` (2), times her deaths and emergency
+  recalls on it. After any other failure it does not: levels open no way that
+  is shut.
+- An exploring trip that ended in danger at the place itself makes all of that
+  place wait: every map of its name (`navigation.area_maps`; not a name that
+  covers a whole island or sea). Each danger there doubles the wait, on
+  whichever of its maps, and counts for the levels that end it early. After the
+  wait she goes only to those of its maps that are not above her combat level,
+  without the `NEAR_LEVELS`. Danger on the way there holds up only the map she
+  was going to.
 - On a trip she recalls by the farm's own emergency rule (`_trip_recall`): at
   35% health or less, or when the next burst would take her there. The recall
   ends the trip, and until it lands she only defends herself.

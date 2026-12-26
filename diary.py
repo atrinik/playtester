@@ -106,6 +106,10 @@ _TECHNICAL = re.compile(
     r"|avoiding every known hazard.*|reached none of its maps:?|for \d+s\b")
 
 
+# A failed errand in town done within this long after did not go wrong.
+ERRAND_AGAIN_SECONDS = 3600.0
+
+
 @dataclass
 class Records:
     """What an entry is written from: her records of ``since`` to ``until``."""
@@ -161,6 +165,32 @@ def _data(row: dict[str, Any]) -> dict[str, Any]:
     return found if isinstance(found, dict) else {}
 
 
+def _failed_errands(data: dict[str, Any]) -> set[str]:
+    """The errands that failed on a town trip (activity.py: "NAME: why; ...")."""
+    names = {str(name) for name in data.get("errands") or ()}
+    why = str(data.get("why") or "")
+    return {name for name in names if re.search(rf"(?:^|; ){re.escape(name)}: ", why)} or names
+
+
+def made_up_for(events: Iterable[dict[str, Any]]) -> set[int]:
+    """The town trips (by ``id()``) that failed but whose errands a later one
+    got done within ERRAND_AGAIN_SECONDS. Live, on 2026-12-26, she called
+    three errands broken that she did from home a few minutes later."""
+    town = [(float(event["at"]), event, _data(event)) for event in events
+            if event.get("kind") == "trip" and _data(event).get("kind") == "town"]
+    found = set()
+    for at, event, data in town:
+        if data.get("result") != "failed":
+            continue
+        done = {str(name) for later, _, other in town
+                if at < later <= at + ERRAND_AGAIN_SECONDS and other.get("result") == "done"
+                for name in other.get("errands") or ()}
+        failed = _failed_errands(data)
+        if failed and failed <= done:
+            found.add(id(event))
+    return found
+
+
 def _times(count: int) -> str:
     return "once" if count == 1 else "twice" if count == 2 else f"{count} times"
 
@@ -193,9 +223,10 @@ def _told(r: Records) -> list[str]:
         lines.append(f"- you nearly died at {where} and got away with a spell or rod that took "
                      "you home" + (f" ({_times(count)})" if count > 1 else ""))
     trips: dict[tuple, list[dict]] = defaultdict(list)
+    settled = made_up_for(r.events)
     for event in r.events:
         data = _data(event)
-        if event.get("kind") == "trip":
+        if event.get("kind") == "trip" and id(event) not in settled:
             trips[str(data.get("kind") or ""), _spot(data.get("label")),
                   data.get("result") == "done", _why(data.get("why"), r.place)].append(data)
     errands: Counter = Counter()

@@ -34,9 +34,10 @@ EXPLORE = "explore"
 NEAR_LEVELS = 5
 # She farms this long between exploring trips.
 FARM_STRETCH_SECONDS = 45 * 60.0
-# A wait after a failure doubles from the first to the last value; it ends
-# early once her combat level rose by STRONGER_LEVELS for each death or
-# emergency recall.
+# A wait after a failure doubles from the first to the last value. After a
+# death or an emergency recall it ends early once her combat level rose by
+# STRONGER_LEVELS for each of them; any other failure (a way that is shut, a
+# time-out) is not a matter of strength.
 DANGER_WAIT_SECONDS = (6 * 3600.0, 7 * 24 * 3600.0)
 FAILURE_WAIT_SECONDS = (3600.0, 24 * 3600.0)
 STRONGER_LEVELS = 2
@@ -146,10 +147,10 @@ class Agenda:
             return ""
         why = str(row.get("why") or "failed")
         until = float(row.get("until") or 0.0)
-        level = row.get("level")
+        level = row.get("level") if row.get("deaths") else None
         # Each death or recall asks for more: live, on 2026-12-24, two levels after her
         # third she went again, two hours early, and died the same way.
-        gain = STRONGER_LEVELS * max(1, int(row.get("deaths") or 0))
+        gain = STRONGER_LEVELS * max(1, int(row.get("times") or row.get("deaths") or 0))
         stronger = (level is not None and
                     quest_transit_level(client) >= int(level) + gain)
         if now < until and not stronger and not self._past_part(client, key, row):
@@ -157,6 +158,19 @@ class Agenda:
         if row.get("deaths") and not rested(client):
             return f"rests to full health and mana before another try: {why}"
         return ""
+
+    def _area(self, path: str) -> frozenset[str]:
+        """The maps of the place ``path`` is on, itself included
+        (navigation.area_maps: a name that covers a whole island is none)."""
+        areas = navigation.area_maps(self.graph)
+        return frozenset({path}).union(*(
+            areas[area] for area in navigation.map_areas(self.graph, (path,))))
+
+    def _dangers(self, client: Any) -> dict[str, int]:
+        """The maps where exploring trips ended in danger, and how often."""
+        return {key.removeprefix("map:"): int(row["deaths"])
+                for key, row in self.tries(client).items()
+                if key.startswith("map:") and row.get("deaths") and not row.get("elsewhere")}
 
     @staticmethod
     def _past_part(client: Any, key: str, row: dict[str, Any]) -> bool:
@@ -204,28 +218,48 @@ class Agenda:
             if row.get("part", part) != part:
                 row = {}
             row["part"] = part
-        count = "deaths" if ended == DANGER else "fails"
-        row[count] = int(row.get(count) or 0) + 1
+        kind = "deaths" if ended == DANGER else "fails"
+        row[kind] = times = int(row.get(kind) or 0) + 1
+        where = self._danger_map(client, since) if ended == DANGER else ""
+        if ended == DANGER and choice.kind == EXPLORE:
+            # The place is dangerous, not that one map. Live, on 2026-12-25
+            # and 26, she went to one island twice, each time to another map
+            # of it: an emergency recall, then a death.
+            goal = choice.maps[0]
+            if where and where not in self._area(goal):
+                row["elsewhere"] = True     # on the way there
+            else:
+                row.pop("elsewhere", None)
+                area = self._area(goal) - {goal}
+                times += sum(count for path, count in self._dangers(client).items()
+                             if path in area)
         first, most = DANGER_WAIT_SECONDS if ended == DANGER else FAILURE_WAIT_SECONDS
-        until = now + min(most, first * 2 ** min(20, row[count] - 1))
-        row.update(until=until, level=quest_transit_level(client), why=why[:300])
+        until = now + min(most, first * 2 ** min(20, times - 1))
+        row.update(until=until, why=why[:300],
+                   level=quest_transit_level(client) if ended == DANGER else None)
+        if ended == DANGER:
+            row["times"] = times    # with the dangers on the place's other maps
         self._keep(client, choice.key, row, now)
         if ended == DANGER:
-            self._avoid_danger_map(client, choice, since, until)
+            self._avoid_danger_map(client, choice, where, until)
         if self._past_part(client, choice.key, row):
             return "she got a step further, so it may go on at once"
         return f"tries again after {clock_text(until)}"
 
     @staticmethod
-    def _avoid_danger_map(client: Any, choice: Choice, since: float,
-                          until: float) -> None:
-        """The next try goes round the map she died on or recalled from,
-        when there is a way round (navigation relaxes a hazard only without
-        one)."""
-        path = next((str(record.get("map") or "")
+    def _danger_map(client: Any, since: float) -> str:
+        """The map she last died on or recalled from since ``since``, or ""."""
+        return next((str(record.get("map") or "")
                      for record in reversed(getattr(client, "decision_history", ()))
                      if trip_danger(record) and
                      float(record.get("time") or 0.0) >= since), "")
+
+    @staticmethod
+    def _avoid_danger_map(client: Any, choice: Choice, path: str,
+                          until: float) -> None:
+        """The next try goes round ``path``, the map she died on or recalled
+        from, when there is a way round (navigation relaxes a hazard only
+        without one)."""
         goals = set(choice.maps)
         if choice.quest:
             goals.update(quest_maps(client, choice.quest))
@@ -408,6 +442,13 @@ class Agenda:
                   map_level(self.graph, path) <= limit and
                   not self.waits(client, f"map:{path}", now) and
                   not self._map_refusal(client, path)}
+        # A place that nearly killed her waits as a whole, and after that she
+        # goes only to its maps that are not above her.
+        level = quest_transit_level(client)
+        for path in self._dangers(client):
+            waits = self.waits(client, f"map:{path}", now)
+            unseen -= {other for other in self._area(path) & unseen
+                       if waits or map_level(self.graph, other) > level}
         if not unseen:
             self.why += "; no unseen map near her strength is in reach"
             return None
