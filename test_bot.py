@@ -68917,7 +68917,7 @@ from .test_reading import (BookcaseTests, LibraryIndexTests,  # noqa: E402,F401
                            TripReturnTests)
 
 # Looking around a map she explores (test_looking.py).
-from .test_looking import LookAroundTests, SceneryNameTests  # noqa: E402,F401
+from .test_looking import LookAroundTests, RealGraphTests, SceneryNameTests  # noqa: E402,F401
 
 # Autoplay's chooser and its trips (test_agenda.py).
 from .test_agenda import (ExploreChoiceTests, OutingTests,  # noqa: E402,F401

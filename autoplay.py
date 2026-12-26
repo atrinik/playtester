@@ -495,6 +495,7 @@ class AutoplayTask(BotTask):
 
     async def _end_outing(self, client: AtrinikClient, ended: str, why: str = "") -> None:
         """Tell the agenda how her trip ended; she farms next."""
+        self._keep_sight(client)
         choice, self._outing = self._outing, None
         child, self.child = self.child, None
         self._trip_cures.task = None
@@ -962,6 +963,11 @@ class AutoplayTask(BotTask):
             waiting = bool(blockers) and self.child.waiting(client)
         return alerts, waiting
 
+    def _keep_sight(self, client: AtrinikClient) -> None:
+        """Keep what an exploring trip that ends now has seen."""
+        if isinstance(self.child, reading.ExploreTask):
+            self.child.keep_sight(client)
+
     async def _set_child(self, client: AtrinikClient, phase: str,
                          child: BotTask) -> None:
         if self._owner_hint and phase != "owner-hint":
@@ -978,6 +984,7 @@ class AutoplayTask(BotTask):
             # and the agenda picks it up again.
             client.record_action("autoplay-trip-interrupted",
                                  f"{self._outing.label}: {phase} took over")
+            self._keep_sight(client)
             self._outing = None
         if isinstance(self.child, FarmCircuitTask) and self.child is not child:
             # Likewise for a curious talk where a town trip ended.
@@ -1217,6 +1224,7 @@ class AutoplayTask(BotTask):
                         note_key_hunt(client, self.child, danger)
                     self.agenda.finish(client, self._outing, agenda.DANGER, danger,
                                        since=self._outing_epoch)
+                self._keep_sight(client)
                 self._outing = None
                 self._trip_cures.task = None
                 if self.phase == "owner-hint":

@@ -303,7 +303,7 @@ def day_notes(r: Records) -> str:
     if read:
         out.extend(["What you read for the first time:", *read[:LISTED]])
     if seen:
-        out.extend(["Places you explored for the first time, and what you saw there:",
+        out.extend(["Places you explored, and what you saw there:",
                     *seen[:LISTED]])
     return "\n".join(_fit(out))
 

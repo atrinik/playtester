@@ -641,6 +641,21 @@ class ExploreTask(ReadingTripTask):
         super().__init__(*args, **kwargs)
         # Maps she has looked around, or begun to.
         self.looked: set[str] = set()
+        self.counts["looks"] = 0
+        # Hurt or attacked as she looked around: the trip is over, at once.
+        self.fled = False
+
+    def keep_sight(self, client: Any) -> None:
+        """Autoplay ends the trip as it is: keep what she saw so far."""
+        if isinstance(self.child, looking.LookAroundTask):
+            self.child.keep(client, "the trip was cut short")
+
+    def _child_ended(self, client: Any, child: BotTask) -> None:
+        if isinstance(child, looking.LookAroundTask):
+            self.counts["looks"] += 1
+            self.fled = child.fled
+            return
+        super()._child_ended(client, child)
 
     async def tick(self, client: Any) -> None:
         if (self.walking_to and self.child is not None and
@@ -662,6 +677,13 @@ class ExploreTask(ReadingTripTask):
             self._finish(client, self._unreached_reason())
             return
         await super().tick(client)
+        if self.fled and self.status == TaskStatus.RUNNING:
+            # Not held here until she has healed (SafetyPolicy.enforce), with
+            # no walk to defend her: whatever comes next takes her away.
+            self._finish(client, "")
+
+    def detail(self) -> str:
+        return f"{super().detail()} · {self.counts['looks']} maps looked around"
 
     def _look(self, here: str) -> BotTask | None:
         if here not in self.maps or here in self.looked:
@@ -671,7 +693,7 @@ class ExploreTask(ReadingTripTask):
         return looking.LookAroundTask(self.graph, here, clock=self.clock, safety=self.safety)
 
     def summary_text(self) -> str:
-        return f"{super().summary_text()}; looked around {len(self.looked)} maps"
+        return f"{super().summary_text()}; looked around {self.counts['looks']} maps"
 
     def _next_map(self, here: str) -> str | None:
         if here in self.maps:

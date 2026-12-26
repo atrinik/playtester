@@ -1016,7 +1016,7 @@ class WorldGraph:
                     for visual in ("animation", "face"):
                         known = self._semantic_name(str(one(attrs, visual, "") or ""))
                         if known:
-                            self.scenery_names.setdefault(known, name)
+                            self.scenery_names.setdefault(known, name.replace("_", " "))
                 continue
             try:
                 level = int(one(attrs, "level", 0) or 0)

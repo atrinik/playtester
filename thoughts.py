@@ -134,7 +134,7 @@ def moments(memory: Any, character: str, since: float, place: Callable[[str], st
                                 f"You read a book{at_place(row.get('map'))}: {said}"))
         elif row["kind"] == knowledge.SIGHT:
             found.append(Moment(3, float(row["first_at"]),
-                                f"You explored a place you had never been to"
+                                f"You explored a place"
                                 f"{at_place(row.get('map'))} and saw: {said}"))
         elif row["kind"] == "scene":
             found.append(Moment(2, float(row["first_at"]),

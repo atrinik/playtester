@@ -8,12 +8,13 @@ nothing. So she now looks around each map she explores:
 - **She walks to where she has not looked yet**: the nearest square she can
   walk to on that map with no spot she stood on within ``SIGHT``, until none
   is left, at most ``SPOTS`` of them and for ``LOOK_SECONDS``.
-- **Only while it is safe enough.** She goes no further once a creature acts
-  on her, a hostile that is not far below her (``NavigateThenTask.outclassed_in``)
-  or a hostile player is in view, or her health is under ``MIN_HEALTH``. The
-  trip then goes on as it did before. Every walk is a ``NavigateThenTask``
-  with her safety policy, and her emergency recall watches this as it does
-  any trip.
+- **Only while it is safe enough.** She goes no further once her health is
+  under ``MIN_HEALTH``, a hostile that is not far below her
+  (``NavigateThenTask.outclassed_in``) or a hostile player is in view, or
+  something she cannot see acts on her. Hurt or attacked, she ends the trip
+  there (``fled``): only a walk defends her, so she must not stand still.
+  Every walk is a ``NavigateThenTask`` with her safety policy, and her
+  emergency recall watches this as it does any trip.
 - **She notes what she saw**: the creatures, the people who stand there and
   what tells the place (``navigation.SCENERY_TYPES``), as one ``sight`` row of her
   knowledge (knowledge.py), so her journal, diary, thoughts and the Sera chat
@@ -66,6 +67,9 @@ class LookAroundTask(BotTask):
         self.people: set[str] = set()
         self.scenery: dict[tuple[int, int, str], str] = {}
         self.cut_short = ""
+        # Hurt or attacked when it ended.
+        self.fled = False
+        self._kept = False
         self._named = {name for source, _, _, name, _ in
                        getattr(graph, "dialogue_npcs", ()) if source == path}
         self._foes = {spawn.named for spawn in
@@ -81,10 +85,9 @@ class LookAroundTask(BotTask):
     async def tick(self, client: Any) -> None:
         if self.status == TaskStatus.READY:
             await self.start(client)
-        if client.state.map.path != self.path:
-            await self.end(client, "she left the map")
-            return
-        self.see(client)
+        here = client.state.map.path == self.path
+        if here:
+            self.see(client)
         why = self.danger(client)
         if why:
             await self.end(client, why)
@@ -98,12 +101,16 @@ class LookAroundTask(BotTask):
                 self.child = None
                 self.settles_at = self.clock() + SETTLE_SECONDS
             return
+        if not here:
+            # Pushed over the edge, and no walk under way to bring her back.
+            await self.end(client, "she left the map")
+            return
         if self.clock() < self.settles_at:
             return
-        here = self._here(client)
-        if here not in self.stood:
-            self.stood.append(here)
-        spot = self._next_spot(here)
+        square = self._here(client)
+        if square not in self.stood:
+            self.stood.append(square)
+        spot = self._next_spot(square)
         if spot is None:
             await self.end(client, "")
             return
@@ -136,19 +143,25 @@ class LookAroundTask(BotTask):
         """Why she goes no further, or ""."""
         from .internals import _hostiles
         from .navigation import NavigateThenTask
-        if curiosity._attacked(client, self.began_at):
-            return "something attacked her"
         stats = client.state.stats
         most = float(stats.get("maxhp", 0) or 0)
         if most and float(stats.get("hp", 0) or 0) < MIN_HEALTH * most:
+            self.fled = True
             return "she was hurt"
         hostiles, players = _hostiles(client, self.graph, None)
+        attacked = curiosity._attacked(client, self.began_at)
         if players:
+            self.fled = attacked
             return "a hostile player was near"
         weak = NavigateThenTask.outclassed_in(client, hostiles, graph=self.graph)
         strong = next((obj for *_, obj in hostiles if obj.target_id not in weak), None)
         if strong is not None:
+            self.fled = attacked
             return f"{self._creature(client, strong) or 'something hostile'} was near"
+        if attacked and not hostiles:
+            self.fled = True
+            return "something out of sight attacked her"
+        # Weak ones alone: her walk deals with them.
         return ""
 
     def _creature(self, client: Any, obj: Any) -> str:
@@ -194,14 +207,21 @@ class LookAroundTask(BotTask):
             parts.append(f"She did not see all of it: {self.cut_short}.")
         return " ".join(parts)
 
+    def keep(self, client: Any, why: str) -> None:
+        """Keep what she saw, once."""
+        if self._kept:
+            return
+        self._kept, self.cut_short = True, why
+        note = self.note()
+        if note:
+            knowledge.capture_sight(client, self.path, self._name(), note)
+
     async def end(self, client: Any, why: str) -> None:
         child, self.child = self.child, None
         if child is not None:
             await client.clear_actions()
-        self.cut_short = why
+        self.keep(client, why)
         note = self.note()
-        if note:
-            knowledge.capture_sight(client, self.path, self._name(), note)
         client.record_action("look-around", f"{self.path}: {len(self.stood)} spots; "
                                             f"{note or 'nothing to note'}")
         log.info("looked around %s from %d spots%s", self.path, len(self.stood),

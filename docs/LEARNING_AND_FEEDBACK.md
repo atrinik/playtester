@@ -2019,8 +2019,9 @@ for a late answer (`LATE_WINDOW`) instead of re-examining at once.
 source and text: NPC dialogue (`npc:{map}:{name}`), books (authored ones,
 and the generated bestiary-style books; signed and player-written books
 are dropped), signs and magic mouths (from the attributed observation),
-paintings (`C_PAINTING`, only once deciphered) and item stories from her
-examinations. Each row keeps the map and square, first and last seen, a
+paintings (`C_PAINTING`, only once deciphered), item stories from her
+examinations, and what she saw on maps she explored (`sight`, `looking.py`;
+the lead reader skips it, since nobody said it). Each row keeps the map and square, first and last seen, a
 seen count and a hash of the text, so the same text again only raises
 the count. Text is cleaned as her recorder does (her name becomes
 `{activator.name}`, text naming another player is dropped) and screened

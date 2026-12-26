@@ -120,7 +120,7 @@ class LookAroundTests(unittest.TestCase):
         cases = {
             "bog beast was near": lambda: self.hostiles.append((1, 9, 9, beast)),
             "a hostile player was near": lambda: setattr(self, "players", 1),
-            "something attacked her": lambda: setattr(self, "attacked", True),
+            "something out of sight attacked her": lambda: setattr(self, "attacked", True),
             "she was hurt": lambda: self.client.state.stats.update(hp=69),
         }
         for reason, happens in cases.items():
@@ -132,6 +132,53 @@ class LookAroundTests(unittest.TestCase):
                 self.assertEqual((self.walks, self.task.cut_short), ([], reason))
                 self.assertIn("Creatures: bog beast.", self.notes()[0]["text"])
                 self.assertIn(reason, self.notes()[0]["text"])
+
+    def test_a_weak_creature_that_hits_her_ends_nothing(self):
+        beast = self.show(5, 5, 1, "Bog Beast", target=7)
+        self.hostiles, self.weak, self.attacked = [(1, 9, 9, beast)], {7}, True
+        self.assertEqual(self.task.danger(self.client), "")
+        self.weak = set()
+        self.assertEqual(self.task.danger(self.client), "bog beast was near")
+        self.assertTrue(self.task.fled)
+
+    def test_pushed_over_the_edge_her_walk_brings_her_back(self):
+        back = SimpleNamespace(status=TaskStatus.RUNNING, tick=mock.AsyncMock())
+        self.task._walk = lambda spot: back
+        for _ in range(4):
+            asyncio.run(self.task.tick(self.client))
+            self.now[0] += 1.0
+        self.client.state.map.path = "/moor/next"
+        self.show(2, 2, 2)
+        asyncio.run(self.task.tick(self.client))
+        self.assertIs(self.task.child, back)
+        self.assertEqual(self.task.scenery, {})
+        self.task.child = None
+        asyncio.run(self.task.tick(self.client))
+        self.assertEqual(self.task.cut_short, "she left the map")
+
+    def test_hurt_on_a_trip_she_is_not_held_without_a_walk(self):
+        """Her real safety policy holds her below its heal line; only a walk
+        would fight back or run."""
+        with mock.patch.object(reading, "plan", return_value=([], {})):
+            trip = reading.ExploreTask(self.graph, (RUIN, "/moor/next"),
+                                       clock=lambda: self.now[0])
+            asyncio.run(trip.tick(self.client))
+            self.client.state.stats.update(hp=50)
+            self.show(2, 2, 2)
+            asyncio.run(trip.tick(self.client))
+        self.assertEqual((trip.status, trip.reached), (TaskStatus.COMPLETE, {RUIN}))
+        self.assertEqual(trip.counts["looks"], 1)
+        self.assertIn("old well", self.notes()[0]["text"])
+
+    def test_a_trip_autoplay_ends_keeps_what_she_saw_once(self):
+        trip = reading.ExploreTask(self.graph, (RUIN,), clock=lambda: self.now[0])
+        trip.child = self.task
+        self.show(2, 2, 2)
+        asyncio.run(self.task.tick(self.client))
+        for _ in range(2):
+            trip.keep_sight(self.client)
+        note, = self.notes()
+        self.assertEqual((note["seen"], "old well" in note["text"]), (1, True))
 
     def test_a_danger_on_the_way_ends_the_walk(self):
         stuck = SimpleNamespace(status=TaskStatus.RUNNING, tick=mock.AsyncMock())
@@ -183,6 +230,8 @@ class LookAroundTests(unittest.TestCase):
         self.assertEqual(trip.status, TaskStatus.COMPLETE)
         self.assertIn("new knowledge: 1 sight", trip.summary_text())
         self.assertIn("looked around 1 maps", trip.summary_text())
+        from .activity import _Trip
+        self.assertEqual(_Trip.stops(SimpleNamespace(kind="explore", task=trip)), 1)
         # An owner's reading trip does not.
         self.assertIsNone(reading.ReadingTripTask(self.graph, (RUIN,))._look(RUIN))
 
@@ -207,6 +256,56 @@ class LookAroundTests(unittest.TestCase):
                                    lambda path: "Mossy Ruin")
         self.assertIn(f"at Mossy Ruin and saw: {SAW}", moment.note)
         self.assertNotIn(knowledge.SIGHT, knowledge.TEXTS)
+
+
+class RealGraphTests(unittest.TestCase):
+    """The real walk and the real threat list, on the game's own maps."""
+
+    HERE = "/shattered_islands/strakewood_island/underground_city/underground_city_2_3_-2"
+
+    def setUp(self):
+        from .test_bot import built_graph
+        self.graph = built_graph()
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.client = client = _KnowledgeClient(directory.name)
+        client.faces, client.animations = {}, {}
+        client.state.stats.update(hp=100, maxhp=100, level=100)
+        client.state.map.path = self.HERE
+        client.state.map.world_x, client.state.map.world_y = 12, 12
+        self.task = looking.LookAroundTask(self.graph, self.HERE)
+        self.task.began_at = time.time()
+
+    def test_every_spot_is_on_foot_and_her_walk_goes_there(self):
+        here, spots = (12, 12), []
+        while (spot := self.task._next_spot(here)) is not None:
+            self.assertTrue(self.graph.local_path(self.HERE, here, spot))
+            walk = self.task._walk(spot)
+            self.assertEqual((walk.navigation.destination, walk.navigation.destination_xy),
+                             (self.HERE, spot))
+            self.task.stood.append(here)
+            self.task.went.append(spot)
+            spots.append(spot)
+            here = spot
+        self.assertGreater(len(spots), 1)
+
+    def test_what_she_outclasses_does_not_stop_her(self):
+        levels = self.graph.map_monster_levels[self.HERE]
+        from .navigation import area_caster_identities, tiled_neighbours
+        node = self.graph.nodes[self.HERE]
+        # A caster counts at any level.
+        casters = area_caster_identities(node, tiled_neighbours(self.graph, node))
+        name = min(sorted(set(levels) - casters - node.peaceful_identities), key=levels.get)
+        obj = MapObject(5, 0, 0, 0, name=name, target_id=7, target_hp=100)
+        m = self.client.state.map
+        m.tiles[(m.width // 2 + 2, m.height // 2)] = tile = Tile()
+        tile.objects[0] = obj
+        self.client.state.stats["level"] = levels[name]
+        self.assertEqual(self.task.danger(self.client), f"{name} was near")
+        self.client.state.stats["level"] = 115
+        self.assertEqual(self.task.danger(self.client), "")
+        self.task.see(self.client)
+        self.assertEqual(self.task.creatures, {7: name})
 
 
 class SceneryNameTests(unittest.TestCase):
