@@ -11910,6 +11910,7 @@ class FarmTask(BotTask):
                 return True
             self._emergency_recall_apply_at = 0.0
             self._emergency_recall_source = 0
+            _set_client(client, "recall_waiting_until", 0.0)
             self._abandon_recall_home(client, "the rod was not readied")
         if not hostile_contact:
             return False

@@ -8570,12 +8570,12 @@ class NavigateThenTask(BotTask):
                             node.walkable(*point, allow_locked=allow_locked)):
                         self.navigation._threat_blocked.add(point)
 
-    def _rest_due(self, client: AtrinikClient, nearby, sp: int,
+    def _rest_due(self, client: AtrinikClient, in_view: bool, sp: int,
                   maxsp: int) -> bool:
         """Whether she rests now for a fight on this trip, before she walks
         on into the next: up to TRIP_SP_SHARE of her SP, once nothing hits
-        her or is near, for at most TRIP_REST_SECONDS. A fight she walked
-        out of owes it too: live, on 2026-12-26, she crossed from one
+        her or is ``in_view`` (a caster's bursts can lie 11 s apart), for at
+        most TRIP_REST_SECONDS. A fight she walked out of owes it too: live, on 2026-12-26, she crossed from one
         pack's map into the next one's with 125 of 290 SP, and died there.
         Farm walks and urgent trips keep the usual rest only."""
         if not self._rest_owed:
@@ -8588,7 +8588,9 @@ class NavigateThenTask(BotTask):
                 maxsp <= 0 or sp >= self.TRIP_SP_SHARE * maxsp):
             self._rest_owed = False
             return False
-        if nearby or recent_hostile_contact(client, 3.0):
+        # A heal just sent would be lost with the steps a rest clears.
+        if (in_view or recent_hostile_contact(client, 3.0) or
+                self.safety.heal_in_flight()):
             return False
         now = time.monotonic()
         self._rest_since = self._rest_since or now
@@ -10757,7 +10759,9 @@ class NavigateThenTask(BotTask):
                 return True
         maxsp = int(client.state.stats.get("maxsp", 0) or 0)
         sp = int(client.state.stats.get("sp", 0) or 0)
-        rest_due = self._rest_due(client, nearby, sp, maxsp)
+        rest_due = self._rest_due(client, any(
+            threat[3].target_id not in outclassed for threat in fight_threats),
+            sp, maxsp)
         if rest_due:
             # Standing still to rest is not being cornered: whatever comes
             # is walked away from as before.

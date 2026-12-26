@@ -3852,7 +3852,7 @@ even at one enemy.
   on with half her SP (`RESUME_SP_SHARE`; a caster build waits for 80%).
   A trip that is neither a farm walk (a key hunt's is one) nor urgent, so a
   quest or exploring, rests to `TRIP_SP_SHARE` (80%) once nothing hits her
-  or is near, for at most `TRIP_REST_SECONDS` (120), also after a fight she walked out
+  or is in view (creatures far below her aside), for at most `TRIP_REST_SECONDS` (120), also after a fight she walked out
   of (`_rest_due`): each fight on the way owes one rest.
 - **Lines.** In a walk's fight whose outlook holds, a build that is not a
   caster's heals and flees by the graded line, topping up before the next

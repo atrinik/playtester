@@ -16772,6 +16772,12 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         client, task, _ = after(125)
         task._rest_since -= task.TRIP_REST_SECONDS
         self.assertFalse(asyncio.run(task._defend_while_navigating(client)))
+        # Nor with a caster in view between two of its bursts.
+        client, task, _ = after(125)
+        self._place(client, (804, (16, 14), "lava golem"), hits="lava golem")
+        client.state.messages = [(time.time() - 4.0, 2, "cc66ff",
+                                  "lava golem hit you for 9 damage.")]
+        self.assertFalse(asyncio.run(task._defend_while_navigating(client)))
         # Resting is not being cornered: she walks away from what comes.
         client, task, _ = after(125)
         task._last_moved_at -= 60.0
@@ -31157,6 +31163,11 @@ class AnalyzerFarmSelectionTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertTrue(asyncio.run(circuit._transit_emergency_recall(client, farm)))
         self.assertEqual((client.applied, client.fired), ([77], []))
         self.assertTrue(recall_waiting(client))
+        # Given up as not readied, it holds her fights and spells no longer.
+        farm._emergency_recall_apply_at -= farm.RECALL_APPLY_WINDOW_SECONDS + 1.0
+        asyncio.run(farm.emergency_recall(
+            client, ratio=1.0, nearby_count=0, hostile_contact=False))
+        self.assertFalse(recall_waiting(client))
 
     def burst_on_the_road(self, *, sp: int):
         """The 2026-12-21 recall, scaled to her 244 health: at 68%, lines
