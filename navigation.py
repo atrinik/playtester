@@ -3667,6 +3667,10 @@ class NavigateTask(BotTask):
             self._gate_passage = None
             self._close_exit(client, edge, f"no walk to the gate: {exc}")
             return
+        if passage.plan.care is not None:
+            self._gate_passage = None
+            self._close_exit(client, edge, "the walk to the gate needs care")
+            return
         lever = passage.underfoot(client.state.ground)
         if (walk is PLANNING or lever is None or passage.resetting(client) or
                 not (self._urgent() or passage.rested(client.state.stats))):
@@ -3690,6 +3694,13 @@ class NavigateTask(BotTask):
         return m.path == edge.source and (m.world_x, m.world_y) in self.graph._component(
             edge.source, (edge.destination_x, edge.destination_y),
             allow_locked=self._allow_locked(client))
+
+    @property
+    def gate_run(self) -> bool:
+        """She has pulled a gate's switch and is on her way to it: nothing
+        drops her route, which would cost the try. She walks round a pack
+        by its halo alone (_click_path)."""
+        return self._gate_passage is not None and self._gate_passage.running
 
     async def _watch_gate(self, client: AtrinikClient) -> bool:
         """The switch is pulled: end the try once she is through, the gate
@@ -3715,6 +3726,8 @@ class NavigateTask(BotTask):
                      f"{m.path} at={m.world_x},{m.world_y} try={passage.tries} after={after}: "
                      f"{'the gate closed first' if steps else 'the way changed'}")
         passage.running = False
+        # The same way again on the next try is no loop (_note_crossing).
+        self._driven_at = time.monotonic()
         if passage.tries >= passage.TRIES:
             self._gate_passage = None
             self._close_exit(client, edge, f"tried {passage.tries} times")
@@ -7138,8 +7151,7 @@ class NavigateTask(BotTask):
             return
         self._record_progress(client)
         self._resume_after_trial(client)
-        gate_run = self._gate_passage is not None and self._gate_passage.running
-        if not self._urgent() and not self._planning and not gate_run:
+        if not self._urgent() and not self._planning and not self.gate_run:
             # The objects she passes (lock_trials.py): a shadow decision, or
             # with try_locks a trial the engine runs before her next step.
             lock_trials.offer(client, "navigation")
@@ -7156,7 +7168,7 @@ class NavigateTask(BotTask):
             return
         # Her route events: a crossing since the last tick, the edge ahead.
         route_events.note_tick(client, self)
-        if gate_run and await self._watch_gate(client):
+        if self.gate_run and await self._watch_gate(client):
             return
         if self._loop_replan:
             self._loop_replan = False
@@ -7861,7 +7873,7 @@ class NavigateThenTask(BotTask):
     async def _bypass_pack_blocked_exit(
             self, client: AtrinikClient) -> bool:
         """Abandon an exit whose approach stays occupied by a live pack."""
-        if not self.navigation.route:
+        if not self.navigation.route or getattr(self.navigation, "gate_run", False):
             self._pack_exit_stall = None
             return False
         edge = self.navigation.route[0]
@@ -10385,7 +10397,8 @@ class NavigateThenTask(BotTask):
                     return False
                 await client.clear_actions()
                 await client.set_combat(False)
-                self.navigation.route = []
+                if not getattr(self.navigation, "gate_run", False):
+                    self.navigation.route = []
                 self.navigation._issued_goal = None
                 self.navigation._issued_click = None
                 self.navigation._last_progress = now
@@ -10731,8 +10744,7 @@ class NavigateThenTask(BotTask):
         approach stand or lead-away holds her or she is hungry. Nobody
         loots while a gate she opened is closing again (_pass_gate).
         """
-        passage = getattr(self.navigation, "_gate_passage", None)
-        if passage is not None and passage.running:
+        if getattr(self.navigation, "gate_run", False):
             return None
         if isinstance(self.task, FarmTask):
             self.task._bind_looter(client)

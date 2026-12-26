@@ -17804,6 +17804,27 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertIn("navigation-pack-avoid",
                       [action for action, _ in client.decisions])
 
+    def test_a_pack_does_not_drop_the_route_to_an_open_gate(self):
+        """Planning again would lead her back to the switch and cost the
+        try (_pass_gate): she keeps clear of the pack by its halo alone."""
+        from types import SimpleNamespace
+        for running in (False, True):
+            client, task = self._exit_room(golem_level=30)
+            m = client.state.map
+            m.tiles.clear()
+            for target_id, (vx, vy) in ((901, (12, 8)), (902, (3, 8))):
+                m.tile(vx, vy).objects[3] = MapObject(
+                    3, 1, 0, 0, name="lava golem", target_id=target_id,
+                    target_hp=100)
+            client.state.messages = []
+            task.navigation._gate_passage = SimpleNamespace(running=running)
+            task.navigation.route = [MapEdge(m.path, m.path, 1, 1, 2, 2)]
+            self.assertFalse(asyncio.run(task._defend_while_navigating(client)))
+            self.assertIn("navigation-pack-avoid",
+                          [action for action, _ in client.decisions])
+            self.assertTrue(task.navigation._threat_blocked)
+            self.assertEqual(bool(task.navigation.route), running)
+
     def test_a_cornered_hold_fights_after_its_bound(self):
         """Two golems that never come closer, two and three tiles off at a
         dead end, nothing hitting her: she holds, combat off, for

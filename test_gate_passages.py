@@ -136,7 +136,7 @@ class GateWalkTests(unittest.TestCase):
         m = client.state.map
         m.path, m.world_x, m.world_y = "/hall", start, 0
         self.now, self.pulls, self.stepped, self.offers = 1000.0, [], 0.0, []
-        gate = {"until": float("-inf")}
+        gate, arriving = {"until": float("-inf")}, []
         task = NavigateTask(graph, "/hall", (goal, 0))
         task.essential = essential
 
@@ -167,7 +167,8 @@ class GateWalkTests(unittest.TestCase):
                 m.world_x = ahead
                 door = self.DOORS.get((m.path, m.world_x))
                 if door is not None and (x, m.path) == (m.world_x, task.route[0].source):
-                    m.path, m.world_x = door
+                    # The new map comes with the next update, not in the tick.
+                    arriving.append(door)
             return True
 
         def offer(task_client, kind):
@@ -186,12 +187,15 @@ class GateWalkTests(unittest.TestCase):
                              walk._plan_here(c, live=live)):
             for tick in range(4000):
                 self.now += 0.1
+                if arriving:
+                    m.path, m.world_x = arriving.pop()
                 if tick == healed_at:
                     client.state.stats["hp"] = 100
                 # A fight has the trip: the walk is not ticked.
                 if len(self.pulls) == 1 and 1 < self.now - self.pulls[0] < 1 + held:
                     continue
-                if taken_away and len(self.pulls) == 1 and m.path == "/annex":
+                if (taken_away and len(self.pulls) == 1 and
+                        (m.path, m.world_x) == ("/annex", 3)):
                     # A recall, or a death: back in the switch's room.
                     m.path, m.world_x, taken_away = "/hall", 1, False
                 asyncio.run(task.tick(client))
