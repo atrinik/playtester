@@ -537,6 +537,10 @@ class CostContext:
         prior = steps * self.pace + TRANSITION_SECONDS
         if getattr(edge, "kind", "") == "dialogue":
             prior += VOYAGE_SECONDS
+        gate = getattr(edge, "gate", None)
+        if gate is not None:
+            # A timed gate: the walk to it takes about as long as it is open.
+            prior += VOYAGE_SECONDS + gate.seconds
         measured = self.view.travel.get(self.subject(edge))
         if measured is None:
             return prior

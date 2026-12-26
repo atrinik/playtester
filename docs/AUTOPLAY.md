@@ -133,7 +133,10 @@ a running farm circuit. Its walk may cross hazard maps as a quest's walk does. A
 failed hunt waits like any other trip, but never less than the farm's own 6 hours:
 the two share that back-off (`note_key_hunt`).
 
-Not covered yet: levers, buttons and doors opened by what a sign says. She
+A gate that a switch opens for a short while is part of her routes where the
+owner approved it (ROUTING.md 1.8, `gate_passages.py`).
+
+Not covered yet: other levers, buttons and doors opened by what a sign says. She
 records what she would try at each one, and tries them only with the owner's
 `try_locks` flag (LEARNING_AND_FEEDBACK.md 4.4).
 
