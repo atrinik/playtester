@@ -16675,6 +16675,39 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertNotIn(True, client.combat)
         self.assertEqual(client.targets, [])
 
+    def _ordinary_box(self, **stats):
+        """_outpost_box with a pack of about her level that hits her."""
+        client, node, task = self._outpost_box(golem_level=36, giant_level=36)
+        client.state.stats.update(stats)
+        self._corner(task, client)
+        self._hit(client)
+        return client, node, task
+
+    def test_cornered_by_ordinary_attackers_at_low_health_she_fights(self):
+        """Live on 2026-12-26: below her heal line in a corner, the
+        low-health hold sent only clear and combat off for 25 seconds."""
+        client, _, task = self._ordinary_box(hp=180)
+        for _ in range(4):
+            task._last_defense_action = 0.0
+            self.assertTrue(asyncio.run(task._defend_while_navigating(client)))
+        self.assertNotIn(False, client.combat)
+        self.assertEqual(client.combat[-1], True)
+        self.assertEqual(client.direct_moves, [])
+        # A heal waiting for her action timer still holds the fight.
+        client, _, task = self._ordinary_box(hp=180, sp=40, maxsp=47, action_time=2.0)
+        client.state.stat_observed_at["action_time"] = time.monotonic()
+        client.state.inventory = [Item(
+            43, item_type=c.TYPE_SPELL, name="minor healing", extra={"cost": 4})]
+        self.assertTrue(asyncio.run(task._defend_while_navigating(client)))
+        self.assertNotIn(True, client.combat)
+        self.assertEqual(client.targets, [])
+        # A way out still wins at low health.
+        client, node, task = self._ordinary_box(hp=180)
+        node.blocked.clear()
+        self.assertTrue(asyncio.run(task._defend_while_navigating(client)))
+        self.assertNotIn(True, client.combat)
+        self.assertEqual(len(client.direct_moves), 1)
+
     def test_boxed_in_a_heal_just_sent_is_not_cleared(self):
         client, _, task = self._danger_box(hp=150)
         client.state.inventory = [
@@ -55844,6 +55877,21 @@ class HealsLandInMeleeTests(unittest.TestCase):
         self.assertEqual(len(server.fires), 2)
         self.clock.now += 20.0
         self.assertEqual(policy._usable_heal(client).tag, 26)
+
+    def test_under_attack_the_quick_spell_heals_before_a_slow_horn(self):
+        # A horn holds her action timer five seconds for one small heal.
+        horn = Item(26, item_type=c.TYPE_ROD, quality=100,
+                    name="horn of minor healing", flags=c.ITEM_APPLIED)
+        client, _ = self.melee(self.spell())
+        client.state.inventory.insert(0, horn)
+        policy = SafetyPolicy()
+        with patch("atrinik_bot.tasks.recent_hostile_contact", return_value=True):
+            self.assertEqual(policy._usable_heal(client).tag, 24)
+            # Short of SP, the horn is still there.
+            client.state.stats["sp"] = 0
+            self.assertEqual(policy._usable_heal(client).tag, 26)
+        with patch("atrinik_bot.tasks.recent_hostile_contact", return_value=False):
+            self.assertEqual(policy._known_heal(client).tag, 26)
 
     def test_an_empty_healing_wand_is_not_retried(self):
         from .tasks import wand_known_empty

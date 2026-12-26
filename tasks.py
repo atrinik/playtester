@@ -2447,15 +2447,19 @@ class SafetyPolicy:
         comes first, saving potions, balms and scrolls, except when it is
         truly critical (potions_first): then the consumables come first,
         since applying one waits for no action timer, while in melee a
-        cast waits for her swing (COMBAT.md, "Heals in melee").
+        cast waits for her swing (COMBAT.md, "Heals in melee"). Under
+        attack a spell comes before a rod or horn, whose fire holds her
+        action timer about five seconds (its last_grace) for one heal.
         Consumables go by the most health one use restores
         (heal_estimate), so greater healing before minor; otherwise
         inventory order."""
         critical = self.potions_first(client)
+        attacked = recent_hostile_contact(client)
 
-        def rank(item: Item) -> tuple[bool, float]:
+        def rank(item: Item) -> tuple[bool, bool, float]:
             consumable = item.item_type in (c.TYPE_POTION, c.TYPE_SCROLL)
             return (consumable != critical,
+                    attacked and item.item_type in (c.TYPE_ROD, c.TYPE_WAND),
                     -heal_estimate(item.name) if consumable else 0.0)
 
         return sorted(items, key=rank)

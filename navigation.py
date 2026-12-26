@@ -10229,8 +10229,18 @@ class NavigateThenTask(BotTask):
         # So does being boxed in by dangerous ones: between heals she fights.
         # A heal waiting for her action timer holds even then: a fight
         # below would restart the timer it waits for.
+        # And being cornered by ordinary attackers: with no step that gains
+        # distance from them, the hold only kept her combat off among them.
+        trapped = bool(
+            not safe and not boxed_in and contact and fight_nearby and
+            not hold_fire and not safety_action_issued and
+            not heal_waiting(client) and
+            any(not hitters or threat[3].target_id in hitters
+                for threat in fight_nearby) and
+            not await self._retreat_step(client, nearby, avoid_backtrack=True,
+                                         gain_only=True, probe=True))
         safety_hold = not safe and (
-            not (boxed_in or starving_without_food(client)) or
+            not (boxed_in or trapped or starving_without_food(client)) or
             heal_waiting(client))
         if (safety_hold and (safety_action_issued or heal_waiting(client)) and
                 time.monotonic() < self._pressed_pause_until):
