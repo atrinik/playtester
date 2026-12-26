@@ -11859,6 +11859,7 @@ class FarmTask(BotTask):
                 # The wand was empty ("The wand says poof."): no recall is
                 # coming, so the next candidate may be tried at once.
                 self._recall_wand_fired = None
+                self._recall_answered(client)
                 self._emergency_recall_cast_at = 0.0
                 self._emergency_recall_sent_at = 0.0
                 self._emergency_recall_source = 0
@@ -11873,6 +11874,7 @@ class FarmTask(BotTask):
             if answer is None and (now - self._emergency_recall_sent_at <=
                                    self.RECALL_CONFIRM_SECONDS):
                 # Awaiting the server's answer: keep retreating meanwhile.
+                self._hold_for_recall(client)
                 return False
             if answer is True:
                 self._confirm_recall(client)
@@ -12043,10 +12045,6 @@ class FarmTask(BotTask):
     async def _fire_recall(self, client: AtrinikClient, source: Item) -> None:
         """Send the recall fire from ``source``; its answer is read later."""
         self._emergency_recall_feedback = _message_position(client)
-        try:
-            client.recall_waiting_until = 0.0
-        except AttributeError:
-            pass
         if source.item_type in (c.TYPE_ROD, c.TYPE_WAND):
             await client.fire(0)
             self._recall_fired(client, source)
@@ -12059,9 +12057,21 @@ class FarmTask(BotTask):
         else:
             await client.fire(0, source.tag)
         self._emergency_recall_sent_at = time.monotonic()
+        # Until the server answers, nothing may clear its command buffer
+        # (AtrinikClient.send) and recall mode goes on: a cast behind the
+        # fire would meet the timer the recall sets.
+        _set_client(client, "recall_unanswered_until",
+                    self._emergency_recall_sent_at + self.RECALL_CONFIRM_SECONDS)
+        self._hold_for_recall(client)
         self._emergency_recall_apply_at = 0.0
         self._emergency_recall_source = source.tag
         self._emergency_recall_origin = client.state.map.path
+
+    @staticmethod
+    def _recall_answered(client: AtrinikClient) -> None:
+        """The sent fire is settled: clears and heals go again."""
+        _set_client(client, "recall_unanswered_until", 0.0)
+        _set_client(client, "recall_waiting_until", 0.0)
 
     def _recall_answer(self, client: AtrinikClient) -> bool | str | None:
         """True once the recall force builds, the refusal text if refused,
@@ -12084,6 +12094,7 @@ class FarmTask(BotTask):
 
         A trip home's recall (start_recall_home) is no emergency: it is
         recorded only once it lands her home (recall_home_step)."""
+        self._recall_answered(client)
         self._emergency_recall_cast_at = self._emergency_recall_sent_at
         self._emergency_recall_sent_at = 0.0
         source = client.state.items.get(self._emergency_recall_source)
@@ -12120,6 +12131,7 @@ class FarmTask(BotTask):
             if retry is None:
                 retry = client.recall_device_retry_at = {}
             retry[tag] = time.monotonic() + RECALL_DEVICE_RETRY_SECONDS
+        self._recall_answered(client)
         self._emergency_recall_sent_at = 0.0
         self._emergency_recall_cast_at = 0.0
         self._emergency_recall_source = 0
@@ -12280,10 +12292,7 @@ class FarmTask(BotTask):
         self._emergency_recall_apply_at = 0.0
         self._emergency_recall_sent_at = 0.0
         self._emergency_recall_cast_at = 0.0
-        try:
-            client.recall_waiting_until = 0.0
-        except AttributeError:
-            pass
+        self._recall_answered(client)
         recorder = getattr(client, "record_action", None)
         if dropped:
             log.warning("recall home via %s given up: %s", via, dropped)

@@ -654,6 +654,9 @@ class AtrinikClient:
         # whole command buffer, so a reader of an earlier buffered command
         # (an examine) knows its command may never have run.
         self.clears_sent = 0
+        # No clear goes out before this: a recall's fire awaits its answer
+        # (FarmTask._fire_recall).
+        self.recall_unanswered_until = 0.0
         # Whether the square recorded with the last cast (spell_cast) is
         # uncertain that way.
         self._spell_cast_uncertain = False
@@ -2486,6 +2489,12 @@ class AtrinikClient:
                 # drops a heal, a cast or food does.
                 self._other_sent_at = time.monotonic()
         if packet.packet_type == c.S_CLEAR:
+            if time.monotonic() < self.recall_unanswered_until:
+                # A clear empties the server's whole command buffer, the
+                # recall she just fired included. Live, 2026-12-26: a heal's
+                # clear 0.04 s after the fire, and no recall came.
+                self.record_action("clear-held", "a recall awaits its answer")
+                return
             self.clears_sent += 1
         writer = self.writer
         try:

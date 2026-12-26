@@ -3682,7 +3682,9 @@ class NavigateTask(BotTask):
             self._close_exit(client, edge, "the walk to the gate needs care")
             return
         lever = passage.underfoot(client.state.ground)
+        passage.walk = () if walk is PLANNING else walk
         if (walk is PLANNING or lever is None or passage.resetting(client) or
+                self.gate_held_by(client) or
                 not (self._urgent() or passage.rested(client.state.stats))):
             if passage.waited_out():
                 self._gate_passage = None
@@ -3704,6 +3706,41 @@ class NavigateTask(BotTask):
         return m.path == edge.source and (m.world_x, m.world_y) in self.graph._component(
             edge.source, (edge.destination_x, edge.destination_y),
             allow_locked=self._allow_locked(client))
+
+    def gate_held_by(self, client: AtrinikClient) -> int:
+        """The creature close to her that closes the only way on her walk to
+        a gate, on the switch before the pull or on the walk after it, or 0.
+        Live, 2026-12-26: one that had followed her stood on the only square
+        beside the switch through two of four tries, 13 and 21 s of 22.5."""
+        passage, m = self._gate_passage, client.state.map
+        if passage is None:
+            return 0
+        here = m.world_x, m.world_y
+        walk = self.route if passage.running else passage.walk
+        if (not walk or walk[0].source != m.path or
+                not passage.running and here != (passage.edge.x, passage.edge.y)):
+            return 0
+        cx, cy = m.width // 2, m.height // 2
+        close = {(m.world_x + x - cx, m.world_y + y - cy): obj.target_id
+                 for x, y, obj in m.targets(friendly=False)
+                 if obj.target_id and not self._passable(client, obj) and
+                 max(abs(x - cx), abs(y - cy)) <= passage.HELD_REACH}
+        if not close:
+            return 0
+        goal = walk[0].x, walk[0].y
+
+        def path(excluded):
+            try:
+                return self.graph.local_path(
+                    m.path, here, goal, allow_locked=self._allow_locked(client),
+                    excluded=excluded - {here})
+            except (AttributeError, ValueError):
+                return []
+
+        blocked = self._runtime_blocked - set(close)
+        if path(blocked | set(close)):
+            return 0
+        return next((close[point] for point in path(blocked) if point in close), 0)
 
     @property
     def gate_run(self) -> bool:
@@ -7657,6 +7694,7 @@ class NavigateThenTask(BotTask):
         self._rest_owed = False
         self._rest_since = 0.0
         self._resting = False
+        self._gate_blocker_id = 0
         self._transit_stall: tuple[
             int, str, int, int, int, int, int, float] | None = None
         # A critical escape (_critical_escape_due) under way: it holds until
@@ -9062,6 +9100,34 @@ class NavigateThenTask(BotTask):
         self._way_blocker_id = obj.target_id
         return entry
 
+    def _gate_blocker(self, client: AtrinikClient, threats,
+                      outclassed) -> tuple | None:
+        """The hostile that closes her walk to a gate (NavigateTask.
+        gate_held_by), fought at once whatever else is about: waiting for it
+        costs the try. Not below her flee line, in a critical escape, or one
+        out of her league."""
+        held = self.navigation.gate_held_by(client)
+        entry = next((entry for entry in threats
+                      if held and entry[3].target_id == held), None)
+        stats = client.state.stats
+        if (entry is None or self._escaping or
+                int(stats.get("hp", 0) or 0) <=
+                self.safety.flee_below * max(1, int(stats.get("maxhp", 1) or 1))):
+            self._gate_blocker_id = 0
+            return None
+        obj = entry[3]
+        if self._gate_blocker_id != held:
+            level = self.navigation.graph.highest_level(
+                obj.name, map_object_visual_name(client, obj),
+                map_path=client.state.map.path)
+            if held not in outclassed and not self._fair_fight(client, obj, level):
+                return None
+            self._gate_blocker_id = held
+            recorder = getattr(client, "record_action", None)
+            if recorder is not None:
+                recorder("navigation-gate-held", f"target={held} level={level}")
+        return entry
+
     def _fair_fight(self, client: AtrinikClient, obj, level: int) -> bool:
         """Whether one of this highest level is in her league: known, under
         DANGEROUS_LEVEL_GAP above hers, and not a kind that out-healed her."""
@@ -9937,6 +10003,10 @@ class NavigateThenTask(BotTask):
         passers, blocker = (
             self._passers_by(client, threats, outclassed, committed_id)
             if passers else (set(), None))
+        if blocker is None:
+            blocker = self._gate_blocker(client, threats, outclassed)
+            if blocker is not None:
+                passers = passers - {blocker[3].target_id}
         if blocker is None and passers_judged:
             blocker = self._hostile_in_way(client, threats, passers,
                                            committed_id)

@@ -9,7 +9,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from . import gate_passages, navigation, tasks
-from .client import AtrinikClient, ClientConfig
+from .client import AtrinikClient, ClientConfig, MapObject
 from .navigation import MapEdge, MapNode, NavigateTask, WorldGraph
 from .tasks import FarmTask, TaskStatus
 from .test_crossings import _authored
@@ -116,7 +116,7 @@ class GateWalkTests(unittest.TestCase):
 
     def walk(self, *, step_seconds=0.4, open_seconds=8.0, hp=100, held=0.0, works=True,
              healed_at=None, start=1, beside=False, taken_away=False, essential="",
-             crossing_held=False):
+             crossing_held=False, sp=100, rested_at=None, follower=None):
         graph = WorldGraph()
         for path, width in (("/hall", 11), ("/annex", 5)):
             node = graph.nodes[path] = MapNode(path, width=width, height=1)
@@ -133,7 +133,8 @@ class GateWalkTests(unittest.TestCase):
             gate=gate_passages.GateSwitch("switch", (near, 0), open_seconds)))
         client = AtrinikClient(ClientConfig())
         client.state.phase = "playing"
-        client.state.stats.update({"level": 60, "hp": hp, "maxhp": 100, "speed": 10})
+        client.state.stats.update({"level": 60, "hp": hp, "maxhp": 100, "sp": sp,
+                                   "maxsp": 100, "speed": 10})
         m = client.state.map
         m.path, m.world_x, m.world_y = "/hall", start, 0
         self.now, self.pulls, self.stepped, self.offers = 1000.0, [], 0.0, []
@@ -192,6 +193,14 @@ class GateWalkTests(unittest.TestCase):
                     m.path, m.world_x = arriving.pop()
                 if tick == healed_at:
                     client.state.stats["hp"] = 100
+                if tick == rested_at:
+                    client.state.stats["sp"] = 100
+                m.tiles.clear()
+                if (follower and self.now < 1000.0 + follower and
+                        (m.path, m.world_x) == ("/hall", 0)):
+                    # One that followed her stands beside the switch.
+                    m.tile(m.width // 2 + 1, m.height // 2).objects[3] = MapObject(
+                        3, 1, 0, 0, name="ghoul", target_id=77, target_hp=100)
                 # A fight has the trip: the walk is not ticked.
                 if len(self.pulls) == 1 and 1 < self.now - self.pulls[0] < 1 + held:
                     continue
@@ -257,6 +266,17 @@ class GateWalkTests(unittest.TestCase):
         client, task = self.walk(hp=50, beside=True, start=9, open_seconds=5.0)
         self.assertEqual(task.status, TaskStatus.COMPLETE, task.error)
         self.assertEqual(self.actions(client), self.THROUGH)
+
+    def test_she_waits_at_the_switch_for_her_sp(self):
+        client, task = self.walk(sp=50, rested_at=200)
+        self.assertEqual(task.status, TaskStatus.COMPLETE, task.error)
+        self.assertGreaterEqual(self.pulls[0], 1020.0)
+
+    def test_she_pulls_only_with_the_way_off_the_switch_free(self):
+        client, task = self.walk(follower=30.0)
+        self.assertEqual(task.status, TaskStatus.COMPLETE, task.error)
+        self.assertEqual(self.actions(client), self.THROUGH)
+        self.assertGreaterEqual(self.pulls[0], 1030.0)
 
     def test_a_wait_starts_afresh_after_a_fight(self):
         passage = gate_passages.GatePassage(MapEdge(

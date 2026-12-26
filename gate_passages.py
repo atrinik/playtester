@@ -70,12 +70,15 @@ class GatePassage:
     """One trip's tries at one gate (NavigateTask._pass_gate)."""
 
     # Pulls on one trip; then the passage is closed for the trip.
-    TRIES = 4
+    TRIES = 2
     # Before a walk of any length she pulls only with this share of her
-    # health, and waits at the switch this long for it, or for whatever
+    # health and of her SP, and waits at the switch this long for it, or for whatever
     # else is missing. A gap this long between two looks (a fight held the
     # trip) starts the wait afresh.
     HEALTH = 0.9
+    SP = 0.8
+    # A creature this close to her can close the way off the switch.
+    HELD_REACH = 2
     WAIT_SECONDS = 120.0
     WAIT_GAP_SECONDS = 5.0
     # A switch will not move until it has reset itself.
@@ -89,6 +92,8 @@ class GatePassage:
         self.running = False
         # Plans the walk to the gate before the pull.
         self.plan: Any = None
+        # That walk's edges, once planned.
+        self.walk: Any = ()
         # What was excluded when that found no walk: she waits for it.
         self.barred: set | None = None
         self.pulled_at = float("-inf")
@@ -131,13 +136,15 @@ class GatePassage:
         return now - self._waiting[0] > self.WAIT_SECONDS
 
     def rested(self, stats: dict) -> bool:
-        """Whether her health is good for the walk; a gate beside its
-        switch asks for none."""
+        """Whether her health and SP are good for the walk; a gate beside
+        its switch asks for none."""
         near = self.edge.gate.near
         if max(abs(self.edge.x - near[0]), abs(self.edge.y - near[1])) <= BESIDE:
             return True
         most = float(stats.get("maxhp", 0) or 0)
-        return most > 0 and float(stats.get("hp", 0) or 0) >= self.HEALTH * most
+        return (most > 0 and float(stats.get("hp", 0) or 0) >= self.HEALTH * most and
+                float(stats.get("sp", 0) or 0) >=
+                self.SP * float(stats.get("maxsp", 0) or 0))
 
     def underfoot(self, ground: Iterable[Any]) -> Any:
         """The switch she stands on, by name (the server sends no type for
