@@ -77,7 +77,7 @@ class GatePassage:
     # trip) starts the wait afresh.
     HEALTH = 0.9
     SP = 0.8
-    # A creature this close to her can close the way off the switch.
+    # She does not pull with a creature this close closing the way.
     HELD_REACH = 2
     WAIT_SECONDS = 120.0
     WAIT_GAP_SECONDS = 5.0
@@ -92,8 +92,8 @@ class GatePassage:
         self.running = False
         # Plans the walk to the gate before the pull.
         self.plan: Any = None
-        # That walk's edges, once planned.
-        self.walk: Any = ()
+        # That walk's edges, once planned (none: it stays on the map).
+        self.walk: Any = None
         # What was excluded when that found no walk: she waits for it.
         self.barred: set | None = None
         self.pulled_at = float("-inf")

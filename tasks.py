@@ -11874,7 +11874,6 @@ class FarmTask(BotTask):
             if answer is None and (now - self._emergency_recall_sent_at <=
                                    self.RECALL_CONFIRM_SECONDS):
                 # Awaiting the server's answer: keep retreating meanwhile.
-                self._hold_for_recall(client)
                 return False
             if answer is True:
                 self._confirm_recall(client)
@@ -12010,7 +12009,10 @@ class FarmTask(BotTask):
         loadout upkeep leaves it alone however long the timer) and False is
         returned, so the caller's retreat and potions still run.
         """
-        if effective_action_time(client):
+        # One server tick past the client's countdown, as heals wait: a
+        # device's fire that comes too early is dropped without a word.
+        if (float(client.state.stats.get("action_time", 0) or 0) > 0 and
+                effective_action_time(client, time.monotonic() - HEAL_TIMER_MARGIN)):
             self._emergency_recall_apply_at = time.monotonic()
             self._hold_for_recall(client)
             if getattr(client.state, "combat", False):
@@ -12058,18 +12060,18 @@ class FarmTask(BotTask):
             await client.fire(0, source.tag)
         self._emergency_recall_sent_at = time.monotonic()
         # Until the server answers, nothing may clear its command buffer
-        # (AtrinikClient.send) and recall mode goes on: a cast behind the
-        # fire would meet the timer the recall sets.
+        # (AtrinikClient.send). It runs commands in order, so a heal sent
+        # behind the fire does it no harm.
         _set_client(client, "recall_unanswered_until",
                     self._emergency_recall_sent_at + self.RECALL_CONFIRM_SECONDS)
-        self._hold_for_recall(client)
+        _set_client(client, "recall_waiting_until", 0.0)
         self._emergency_recall_apply_at = 0.0
         self._emergency_recall_source = source.tag
         self._emergency_recall_origin = client.state.map.path
 
     @staticmethod
     def _recall_answered(client: AtrinikClient) -> None:
-        """The sent fire is settled: clears and heals go again."""
+        """The sent fire is settled: clears go out again."""
         _set_client(client, "recall_unanswered_until", 0.0)
         _set_client(client, "recall_waiting_until", 0.0)
 

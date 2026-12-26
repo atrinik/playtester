@@ -2062,7 +2062,7 @@ class AtrinikClient:
             activities.acted(action, detail)
         self._route_events("decision", lambda recorder: recorder.on_decision(self, record))
         noisy = {
-            "step", "clear", "target", "combat", "fire", "pathfind",
+            "step", "clear", "clear-held", "target", "combat", "fire", "pathfind",
             "apply", "move item", "approach-step", "melee-dodge",
             "melee-position",
         }

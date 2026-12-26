@@ -278,6 +278,23 @@ class GateWalkTests(unittest.TestCase):
         self.assertEqual(self.actions(client), self.THROUGH)
         self.assertGreaterEqual(self.pulls[0], 1030.0)
 
+    def test_a_creature_on_the_gate_square_beside_the_switch_is_seen(self):
+        graph = WorldGraph()
+        node = graph.nodes["/hall"] = MapNode("/hall", width=5, height=1)
+        node.terrain = {(x, 0): 1 for x in range(5)}
+        client = AtrinikClient(ClientConfig())
+        m = client.state.map
+        m.path, m.world_x, m.world_y = "/hall", 1, 0
+        m.tile(m.width // 2 + 1, m.height // 2).objects[3] = MapObject(
+            3, 1, 0, 0, name="ghoul", target_id=77, target_hp=100)
+        task = NavigateTask(graph, "/hall", (4, 0))
+        passage = task._gate_passage = gate_passages.GatePassage(MapEdge(
+            "/hall", "/hall", 1, 0, 4, 0, "exit", "switch",
+            gate=gate_passages.GateSwitch("switch", (2, 0), 5.0)))
+        self.assertEqual(task.gate_held_by(client), 0)  # not planned yet
+        passage.walk = []
+        self.assertEqual(task.gate_held_by(client), 77)
+
     def test_a_wait_starts_afresh_after_a_fight(self):
         passage = gate_passages.GatePassage(MapEdge(
             "/hall", "/hall", 0, 0, 8, 0, "exit", "switch",

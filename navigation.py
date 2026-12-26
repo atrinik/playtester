@@ -3682,7 +3682,7 @@ class NavigateTask(BotTask):
             self._close_exit(client, edge, "the walk to the gate needs care")
             return
         lever = passage.underfoot(client.state.ground)
-        passage.walk = () if walk is PLANNING else walk
+        passage.walk = None if walk is PLANNING else walk
         if (walk is PLANNING or lever is None or passage.resetting(client) or
                 self.gate_held_by(client) or
                 not (self._urgent() or passage.rested(client.state.stats))):
@@ -3717,8 +3717,11 @@ class NavigateTask(BotTask):
             return 0
         here = m.world_x, m.world_y
         walk = self.route if passage.running else passage.walk
-        if (not walk or walk[0].source != m.path or
-                not passage.running and here != (passage.edge.x, passage.edge.y)):
+        if passage.running:
+            if not walk or walk[0].source != m.path:
+                return 0
+        elif (walk is None or passage.edge.source != m.path or
+              here != (passage.edge.x, passage.edge.y)):
             return 0
         cx, cy = m.width // 2, m.height // 2
         close = {(m.world_x + x - cx, m.world_y + y - cy): obj.target_id
@@ -3727,7 +3730,7 @@ class NavigateTask(BotTask):
                  max(abs(x - cx), abs(y - cy)) <= passage.HELD_REACH}
         if not close:
             return 0
-        goal = walk[0].x, walk[0].y
+        goal = (walk[0].x, walk[0].y) if walk else passage.edge.gate.near
 
         def path(excluded):
             try:
@@ -9102,13 +9105,14 @@ class NavigateThenTask(BotTask):
 
     def _gate_blocker(self, client: AtrinikClient, threats,
                       outclassed) -> tuple | None:
-        """The hostile that closes her walk to a gate (NavigateTask.
-        gate_held_by), fought at once whatever else is about: waiting for it
-        costs the try. Not below her flee line, in a critical escape, or one
+        """The hostile beside her that closes her walk to a gate
+        (NavigateTask.gate_held_by), fought at once and before any other:
+        waiting for it costs the try. Not below her flee line, in a critical escape, or one
         out of her league."""
         held = self.navigation.gate_held_by(client)
         entry = next((entry for entry in threats
-                      if held and entry[3].target_id == held), None)
+                      if held and entry[3].target_id == held and
+                      entry[0] <= 1), None)
         stats = client.state.stats
         if (entry is None or self._escaping or
                 int(stats.get("hp", 0) or 0) <=
@@ -10003,10 +10007,10 @@ class NavigateThenTask(BotTask):
         passers, blocker = (
             self._passers_by(client, threats, outclassed, committed_id)
             if passers else (set(), None))
-        if blocker is None:
-            blocker = self._gate_blocker(client, threats, outclassed)
-            if blocker is not None:
-                passers = passers - {blocker[3].target_id}
+        gate_blocker = self._gate_blocker(client, threats, outclassed)
+        if gate_blocker is not None:
+            blocker = gate_blocker
+            passers = passers - {blocker[3].target_id}
         if blocker is None and passers_judged:
             blocker = self._hostile_in_way(client, threats, passers,
                                            committed_id)
@@ -10452,7 +10456,7 @@ class NavigateThenTask(BotTask):
             if fight == "melee":
                 weapon_pack = True
                 # Trapped, only among those beside her: she closes in on none.
-                nearest = attack.pack_add_first(
+                nearest = gate_blocker or attack.pack_add_first(
                     client, besetting if trapped else pack)
         if pack_case and not weapon_pack:
             # No reason means she can no longer cast it (dry: the hold
@@ -10636,7 +10640,7 @@ class NavigateThenTask(BotTask):
                     self._defending = True
                     self._last_defense_action = time.monotonic()
                     return True
-            nearest = cornered
+            nearest = gate_blocker or cornered
         elif not escape_due and (safety_hold or split):
             if safety_action_issued:
                 # FIRE/APPLY was just sent by SafetyPolicy. Clearing in this
