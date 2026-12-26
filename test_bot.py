@@ -55882,8 +55882,7 @@ class HealsLandInMeleeTests(unittest.TestCase):
         # A horn holds her action timer five seconds for one small heal.
         horn = Item(26, item_type=c.TYPE_ROD, quality=100,
                     name="horn of minor healing", flags=c.ITEM_APPLIED)
-        client, _ = self.melee(self.spell())
-        client.state.inventory.insert(0, horn)
+        client, _ = self.melee(horn, self.spell())
         policy = SafetyPolicy()
         with patch("atrinik_bot.tasks.recent_hostile_contact", return_value=True):
             self.assertEqual(policy._usable_heal(client).tag, 24)

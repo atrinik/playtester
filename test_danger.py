@@ -55,28 +55,31 @@ class OutlookTests(unittest.TestCase):
         self.assertFalse(view.burst_headroom)
 
     def test_bursts_that_keep_coming_are_counted_at_their_pace(self):
-        # Live on 2026-12-26: a fire burst of 108 to 123 every 5 to 11 s,
-        # held at 62, 58 and 42% as if only one more could come.
-        fires = [hit(NOW - back, "fire", amount) for back, amount in
-                 ((30.0, 114), (24.4, 108), (13.7, 114), (5.7, 123), (0.0, 120))]
-        values = dict(hp=306, maxhp=726, sp=0, potions=(28.0, 28.0))
+        # Live on 2026-12-26, at 62% health: a fire burst of 108 to 123 came
+        # every 5 to 11 s, and the recall was held as if only one more could.
+        fires = [hit(NOW - 10.3, "fire", 114), hit(NOW - 4.4, "fire", 108)]
+        values = dict(hp=450, maxhp=726, sp=0, potions=(28.0, 28.0))
         view = live_outlook(messages=fires, **values)
-        self.assertEqual(view.burst, 123)
-        # 7.5 s apart: one more within the 12 s horizon.
-        self.assertGreater(view.repeated, 0)
+        self.assertEqual((view.burst, view.steady), (114, 0.0))
+        # 5.9 s apart: two more within the 12 s horizon.
+        self.assertAlmostEqual(view.repeated, 222)
         self.assertFalse(view.survives)
-        self.assertIn("repeated=", view.detail())
-        # One burst alone, or one the size of a scratch besides, adds none.
+        self.assertIn("repeated=222", view.detail())
+        # One burst alone, or a scratch besides it, adds none.
         self.assertEqual(live_outlook().repeated, 0.0)
         self.assertEqual(live_outlook(messages=fires[:1] + [
             hit(NOW - 5.0, "fire", 20)]).repeated, 0.0)
         # They stopped: the pace slows until none is expected.
-        self.assertEqual(live_outlook(messages=fires[:3], **values).repeated, 0.0)
-        # Never less than the steady reading of the same hits.
-        old = 306 - view.burst - view.steady * view.horizon + view.credit
-        self.assertLess(view.projected, old)
+        stopped = [hit(NOW - 29.0, "fire", 114), hit(NOW - 23.0, "fire", 108)]
+        self.assertEqual(live_outlook(messages=stopped, **values).repeated, 0.0)
+        # Two in the steady window: never less than that rate's reading.
+        both = [hit(NOW - 6.0, "fire", 114), hit(NOW, "fire", 108)]
+        view = live_outlook(messages=both, **values)
+        self.assertAlmostEqual(view.steady, 108 / 8.0)
+        self.assertAlmostEqual(view.repeated + view.steady * view.horizon, 222)
         # Heals that keep up still hold her there.
-        self.assertTrue(live_outlook(messages=fires, hp=420, maxhp=726, heal_amount=47.0).survives)
+        self.assertTrue(live_outlook(messages=fires, hp=450, maxhp=726, sp=155,
+                                     heal_amount=43.0).survives)
 
     def test_without_heals_the_same_burst_is_real_danger(self):
         view = live_outlook(sp=0, hp=300)
