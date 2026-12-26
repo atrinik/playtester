@@ -1437,8 +1437,8 @@ def recall_waiting(client: AtrinikClient) -> bool:
     This is recall mode (FarmTask.recall_pending_step): every swing or cast
     restarts the timer the recall waits for (the server's action_attack),
     so nothing that attacks or casts runs meanwhile: no combat mode, no
-    fight branch, no healing spell. Steps and potions, which leave the
-    timer alone, still run.
+    fight branch, no healing spell. Steps, potions and scrolls, which
+    leave the timer alone, still run.
     """
     return float(getattr(client, "recall_waiting_until", 0.0) or 0.0) > time.monotonic()
 
@@ -1469,8 +1469,8 @@ def offensive_cast_pending(client: AtrinikClient) -> bool:
 
 def install_caster_combat_guard(client: AtrinikClient) -> None:
     """Answer the server's retarget at once while a fielded cone caster
-    keeps combat off (caster_combat_hold), or a healing cast waits for her
-    action timer (heal_waiting).
+    keeps combat off (caster_combat_hold), or a healing cast (heal_waiting)
+    or a recall (recall_waiting) waits for her action timer.
 
     A damaging hit while her combat mode is off selects the attacker and
     turns it on (attack_player_retarget: no target is active with combat
@@ -1495,10 +1495,14 @@ def install_caster_combat_guard(client: AtrinikClient) -> None:
 
     async def guard(event) -> None:
         if (getattr(event, "kind", "") != "target" or
-                not getattr(client.state, "combat", False) or
-                not combat_allowed(client)):
+                not getattr(client.state, "combat", False)):
             return
-        if heal_waiting(client):
+        if recall_waiting(client):
+            # Live, 2026-12-26: a hit turned combat on 0.12 s before her
+            # timer ran out, the swing took it, and the recall fired 3 s
+            # later, 2.5 s before she died.
+            await client.set_combat(False)
+        elif heal_waiting(client):
             restore = getattr(client, "heal_combat_force", None)
             await client.set_combat(False)
             if restore is not None:
@@ -2508,8 +2512,8 @@ class SafetyPolicy:
         in the order she uses them (_heal_order).
 
         No spell, scroll, rod or wand on a square where the server blocks
-        spellcasting, nor while a recall waits for her action timer
-        (recall_waiting). Only a heal she can use (usable_heal_item); no
+        spellcasting, and no spell, rod or wand while a recall waits for
+        her action timer (recall_waiting). Only a heal she can use (usable_heal_item); no
         wand known empty, and no device that said it cannot fire now
         within RECALL_DEVICE_RETRY_SECONDS (the recall's back-off, shared),
         nor a spell or skill the server said is not hers.
@@ -2524,8 +2528,13 @@ class SafetyPolicy:
         if any(item.item_type in MAGIC_BLOCKED_TYPES for item in items):
             other = [item for item in items
                      if item.item_type not in MAGIC_BLOCKED_TYPES]
-            if recall_waiting(client) or spell_blocked_here(client):
+            if spell_blocked_here(client):
                 items = other
+            elif recall_waiting(client):
+                # A scroll is applied, not fired: like a potion it leaves
+                # her action timer alone.
+                items = [item for item in items if item in other or
+                         item.item_type == c.TYPE_SCROLL]
             else:
                 # A remembered no-magic square (persist_tile_facts) only puts
                 # another heal first; without one she casts, which tests it.
@@ -11679,19 +11688,32 @@ class FarmTask(BotTask):
     # to land, after her action timer allows the fire.
     RECALL_DAMAGE_WINDOW_SECONDS = 8.0
     RECALL_DAMAGE_HORIZON_SECONDS = 12.0
+    # Of that horizon, her timer is a recall's this long: the wait for it,
+    # then about 5 s the rod's fire holds it (its last_grace). No healing
+    # spell fits in. Of 97 recalls held on 2026-12-24 to 26 this calls 6,
+    # five of them within 70 s of a recall she made anyway.
+    RECALL_BUSY_SECONDS = 7.0
+    # More attackers than this around her, none clearly weaker, are a crowd
+    # (the owner's pull limit): hurt, or short of SP, she leaves.
+    CROWD_LIMIT = 6
+    # About two of her cone casts and the healing reserve (88 of 290 SP).
+    CROWD_SP_SHARE = 0.30
     # A held recall is recorded at most this often.
     RECALL_HELD_NOTE_SECONDS = 10.0
 
     def danger_outlook(self, client: AtrinikClient, ratio: float, *,
                        names: Iterable[str] = (),
-                       sp: int | None = None) -> "danger.Outlook":
+                       sp: int | None = None,
+                       recalling: bool = False) -> "danger.Outlook":
         """Her outlook (danger.outlook; owner decision 2026-12-21, "Survive
         the next burst"): one more of the worst burst of the last
         danger.BURST_MEMORY_SECONDS, or a learned kind's among ``names``
         when larger, plus the steady damage of RECALL_DAMAGE_WINDOW_SECONDS
         for RECALL_DAMAGE_HORIZON_SECONDS, against RECALL_HARD_FLOOR after
         the heals her SP (a healing spell, at her measured heal) and at
-        most danger.POTIONS_COUNTED potions or scrolls still pay for."""
+        most danger.POTIONS_COUNTED potions or scrolls still pay for.
+        ``recalling``: only the heals that fit beside a recall
+        (RECALL_BUSY_SECONDS), to decide whether to start one."""
         stats = client.state.stats
         maxhp = max(1, int(stats.get("maxhp", 1) or 1))
         now = time.time()
@@ -11726,7 +11748,8 @@ class FarmTask(BotTask):
             heal_cost=min(heal_costs, default=0),
             heal_amount=amount, heal_delay=delay, potions=potions,
             spells=not spell_blocked_here(client),
-            known_burst=danger.known_burst(kinds, names), sustained=sustained)
+            known_burst=danger.known_burst(kinds, names), sustained=sustained,
+            busy=self.RECALL_BUSY_SECONDS if recalling else 0.0)
 
     def fast_damage(self, client: AtrinikClient,
                     ratio: float) -> tuple[bool, int, int]:
@@ -11769,6 +11792,21 @@ class FarmTask(BotTask):
         weak = self.outclassed_ids(client, threats, packs=False)
         return sum(entry[3].target_id in weak for entry in threats)
 
+    def crowded(self, client: AtrinikClient, ratio: float, strong: int) -> bool:
+        """Whether ``strong`` attackers near her, none clearly weaker, are
+        more than she stays among: over CROWD_LIMIT with her at or below her
+        heal line, or below CROWD_SP_SHARE of her SP. With the SP her cone
+        may still win it. A crowd's casters outrun any estimate from the bursts so far: live, on
+        2026-12-26, eleven took her from 69% to 40% in four seconds, and a
+        recall takes about ten to land."""
+        if strong <= self.CROWD_LIMIT:
+            return False
+        if ratio <= self.safety.heal_below:
+            return True
+        stats = client.state.stats
+        return (int(stats.get("sp", 0) or 0) <
+                self.CROWD_SP_SHARE * int(stats.get("maxsp", 0) or 0))
+
     async def emergency_recall(self, client: AtrinikClient, *, ratio: float,
                                nearby_count: int,
                                hostile_contact: bool,
@@ -11787,8 +11825,8 @@ class FarmTask(BotTask):
         outlook (at most every RECALL_HELD_NOTE_SECONDS). Live, on
         2026-12-21, one fire burst projected as a rate recalled her at 68%
         and 78% health with 125 to 219 SP; on 2026-12-18, weak blockers at
-        87%. Each recall records its trigger: ``floor`` or ``damage``.
-        ``nearby_count`` and ``weak_count`` are only recorded now.
+        87%. A crowd around her (crowded) calls one at any health. Each
+        recall records its trigger: ``floor``, ``damage`` or ``crowd``.
 
         The server's recall force keeps building while the player moves and
         takes damage, so subsequent ticks continue normal retreat instead of
@@ -11893,7 +11931,8 @@ class FarmTask(BotTask):
         # longer keeps up.
         called = (lines_call(self.safety.flee_below, self.safety.heal_below) or
                   ratio <= self.safety.flee_below)
-        if not floor and not called:
+        crowd = self.crowded(client, ratio, nearby_count - weak_count)
+        if not floor and not called and not crowd:
             return False
         # Above the floor, only real danger recalls (owner decision,
         # 2026-12-21, "Survive the next burst"): her outlook
@@ -11901,8 +11940,8 @@ class FarmTask(BotTask):
         # rejoins: the caller's retreat and heals run on. Creatures clearly
         # weaker than her, or a strong one that does not hurt her fast,
         # never call it alone any more.
-        view = self.danger_outlook(client, ratio)
-        if not floor and view.survives:
+        view = self.danger_outlook(client, ratio, recalling=True)
+        if not floor and not crowd and view.survives:
             if now - self._recall_held_noted_at >= self.RECALL_HELD_NOTE_SECONDS:
                 self._recall_held_noted_at = now
                 recorder = getattr(client, "record_action", None)
@@ -11911,7 +11950,8 @@ class FarmTask(BotTask):
                              f"hp={ratio:.0%} nearby={nearby_count} "
                              f"weak={weak_count} sp={sp} {view.detail()}")
             return False
-        trigger = "floor" if floor else "damage"
+        trigger = ("floor" if floor else
+                   "crowd" if view.survives else "damage")
         candidates = self.emergency_recall_candidates(client)
         # Every recall source is magic: none works where magic is blocked.
         if not candidates or spell_blocked_here(client):
@@ -11923,6 +11963,7 @@ class FarmTask(BotTask):
         self._abandon_recall_home(client, "an emergency recall took over")
         self._emergency_recall_source = source.tag
         self._emergency_recall_trigger = trigger
+        install_caster_combat_guard(client)
         await client.clear_actions()
         await client.set_combat(False)
         if (source.item_type in (c.TYPE_ROD, c.TYPE_WAND) and
@@ -11971,7 +12012,7 @@ class FarmTask(BotTask):
         """One tick of recall mode: no combat, only potions and retreat.
 
         True while a recall waits for her action timer (recall_waiting):
-        combat mode stays off, safety may drink a potion (healing spells
+        combat mode stays off, safety may use a potion or scroll (spells
         are held back, SafetyPolicy._known_heal), and otherwise she steps
         away; low_health_retreat neither breaks out nor stands while
         combat_allowed is False. The recall fires on the first tick the

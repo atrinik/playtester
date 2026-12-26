@@ -16739,6 +16739,47 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertNotIn(True, client.combat)
         self.assertEqual(client.targets, [])
 
+    def test_after_a_fight_on_a_trip_she_rests_before_the_next(self):
+        """Live on 2026-12-26: she walked out of one pack's fight onto the
+        next one's map with 125 of 290 SP."""
+        def after(sp, *, essential="", quiet=5.0, fought=True, farm=False):
+            client, _, task = self._ordinary_box(hp=330)
+            client.state.stats.update(sp=sp, maxsp=290)
+            task.navigation.essential = essential
+            if fought:
+                asyncio.run(task._defend_while_navigating(client))
+            # She left them behind; the walk holds fire and goes on.
+            task._defending = False
+            client.state.map.tiles.clear()
+            client.state.messages = [(
+                time.time() - quiet, 2, "cc66ff", "lava golem hit you for 9 damage.")]
+            if farm:
+                task.task = FarmTask()
+            asyncio.run(task._defend_while_navigating(client))
+            return client, task, "navigation-recovery-hold" in [
+                action for action, _ in client.decisions]
+
+        client, task, held = after(125)
+        self.assertTrue(held)
+        self.assertEqual(client.direct_moves, [])
+        # Rested, she walks on, and rests no second time.
+        client.state.stats["sp"] = 232
+        asyncio.run(task._defend_while_navigating(client))
+        client.state.stats["sp"] = 100
+        self.assertFalse(asyncio.run(task._defend_while_navigating(client)))
+        # Nor for ever, should her SP not come back.
+        client, task, _ = after(125)
+        task._rest_since -= task.TRIP_REST_SECONDS
+        asyncio.run(task._defend_while_navigating(client))
+        self.assertFalse(task._rest_owed)
+        # Not under fire, on an urgent trip or a farm walk, with SP enough,
+        # or with no fight behind her.
+        self.assertFalse(after(125, quiet=1.0)[2])
+        self.assertFalse(after(125, essential="cure")[2])
+        self.assertFalse(after(125, farm=True)[2])
+        self.assertFalse(after(240)[2])
+        self.assertFalse(after(125, fought=False)[2])
+
     def test_boxed_in_a_heal_just_sent_is_not_cleared(self):
         client, _, task = self._danger_box(hp=150)
         client.state.inventory = [
@@ -30563,6 +30604,12 @@ class AnalyzerFarmSelectionTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertEqual(client.fired, [])
         self.assertTrue(recall_waiting(client))
         self.assertEqual(SafetyPolicy()._known_heal(client).tag, 73)
+        # A scroll is applied too, so it leaves the timer alone (live,
+        # 2026-12-26: none was read in the six seconds before she died).
+        scroll = Item(74, item_type=c.TYPE_SCROLL, quality=80, condition=80,
+                      name="scroll of minor healing")
+        client.state.place_item(scroll, client.state.player_tag)
+        self.assertEqual({item.tag for item in SafetyPolicy()._heals(client)}, {73, 74})
         # Longer than the apply window, the readied wand is neither
         # re-applied nor unreadied.
         farm._emergency_recall_apply_at -= FarmTask.RECALL_APPLY_WINDOW_SECONDS + 1
@@ -31029,6 +31076,29 @@ class AnalyzerFarmSelectionTests(RouteDeathReachIsolation, unittest.TestCase):
         client, circuit, farm, _ = self.blocked_by_weak(0.78, level=4, weak=False)
         self.assertFalse(asyncio.run(circuit._transit_emergency_recall(client, farm)))
         self.assertEqual(client.applied, [])
+
+    def test_a_crowd_around_her_is_left_when_she_is_hurt_or_short_of_sp(self):
+        """Live on 2026-12-26: eleven around her, 86% health and 73 of 290
+        SP; at 69% the outlook still held, and she died 13 s later."""
+        def called(ratio, sp, near, weak=0):
+            client, _, farm, _ = self.blocked_by_weak(ratio, level=4, weak=False)
+            farm.safety.heal_below = 0.70
+            client.state.stats.update(sp=sp, maxsp=290)
+            client.recall_guard = []
+            client.add_handler = client.recall_guard.append
+            asyncio.run(farm.emergency_recall(
+                client, ratio=ratio, nearby_count=near, weak_count=weak,
+                hostile_contact=True))
+            self.assertEqual(bool(client.applied), bool(client.recall_guard))
+            return client.applied and farm._emergency_recall_trigger
+
+        self.assertEqual(called(0.86, 73, 11), "crowd")
+        self.assertEqual(called(0.69, 290, 7), "crowd")
+        # With SP for her cone she may still win it.
+        self.assertFalse(called(0.86, 290, 11))
+        # Nor within her pull limit, or with the rest clearly weaker.
+        self.assertFalse(called(0.86, 73, 6))
+        self.assertFalse(called(0.86, 73, 11, weak=5))
 
     def burst_on_the_road(self, *, sp: int):
         """The 2026-12-21 recall, scaled to her 244 health: at 68%, lines
@@ -55162,6 +55232,21 @@ class HealsLandInMeleeTests(unittest.TestCase):
         asyncio.run(policy.enforce(client))
         self.assertFalse(server.combat)
         self.assertIsNone(getattr(client, "heal_combat_force", None))
+
+    def test_a_hit_does_not_swing_away_a_waiting_recall(self):
+        """Live on 2026-12-26: a hit turned combat back on 0.12 s before her
+        timer ran out, the swing restarted it, and the recall fired three
+        seconds later, too late."""
+        from .tasks import install_caster_combat_guard
+        client, server = self.melee(self.spell())
+        handlers = []
+        client.add_handler = handlers.append
+        install_caster_combat_guard(client)
+        client.recall_waiting_until = self.clock.now + 1.0
+        server.combat = client.state.combat = True
+        for handler in handlers:
+            asyncio.run(handler(types.SimpleNamespace(kind="target")))
+        self.assertFalse(server.combat)
 
     def test_a_dropped_cast_is_retried_and_not_counted(self):
         client, server = self.melee(self.spell())

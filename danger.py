@@ -181,14 +181,16 @@ def repeated_bursts(events: Sequence[tuple[float, int, str]], now: float,
 
 
 def heal_credit(*, sp: int, heal_cost: int, heal_amount: float, heal_delay: float,
-                potions: Sequence[float], horizon: float, spells: bool = True) -> int:
+                potions: Sequence[float], horizon: float, spells: bool = True,
+                busy: float = 0.0) -> int:
     """The health her heals can still restore within ``horizon``: healing
-    casts her timer allows and her SP pays for, plus at most
-    POTIONS_COUNTED potions or scrolls (``potions``: each one's estimate)."""
+    casts her timer allows and her SP pays for, none in the ``busy`` seconds
+    a recall takes her timer, plus at most POTIONS_COUNTED potions or scrolls
+    (``potions``: each one's estimate)."""
     credit = 0.0
     if spells and heal_cost > 0 and heal_amount > 0:
         delay = heal_delay if heal_delay > 0 else HEAL_DELAY_DEFAULT
-        casts = min(int(horizon / delay), max(0, sp) // heal_cost)
+        casts = min(int(max(0.0, horizon - busy) / delay), max(0, sp) // heal_cost)
         credit += casts * heal_amount
     credit += sum(sorted((max(0.0, amount) for amount in potions),
                          reverse=True)[:POTIONS_COUNTED])
@@ -250,11 +252,12 @@ def outlook(messages: Iterable[Sequence[Any]], *, now: float, hp: int, maxhp: in
             floor: float, window: float, horizon: float, sp: int, heal_cost: int,
             heal_amount: float, heal_delay: float, potions: Sequence[float],
             spells: bool = True, known_burst: int = 0,
-            sustained: Iterable[str] = ()) -> Outlook:
+            sustained: Iterable[str] = (), busy: float = 0.0) -> Outlook:
     """Her outlook (module docstring): the worst burst of the last
     BURST_MEMORY_SECONDS (or ``known_burst``, a kind near her she learned,
     when larger), the steady rate of the last ``window``, and the heals
-    she can pay for within ``horizon``. Hits of a ``sustained`` hitter (the
+    she can pay for within ``horizon`` (heal_credit; ``busy``: a recall's
+    share of it). Hits of a ``sustained`` hitter (the
     creatures in view, by plain name: a monster's spell line names the
     spell, never the monster) are steady damage, not summed into a burst;
     the single biggest of them is still a burst. Bursts that keep coming
@@ -283,7 +286,8 @@ def outlook(messages: Iterable[Sequence[Any]], *, now: float, hp: int, maxhp: in
         repeated=repeated, steady=steady, horizon=float(horizon),
         credit=heal_credit(sp=int(sp), heal_cost=int(heal_cost),
                            heal_amount=float(heal_amount), heal_delay=float(heal_delay),
-                           potions=potions, horizon=float(horizon), spells=spells),
+                           potions=potions, horizon=float(horizon), spells=spells,
+                           busy=float(busy)),
         window_damage=sum(amount for stamp, amount, _ in events if stamp >= now - window),
         first_heal=float(heal_delay) if heal_delay > 0 else HEAL_DELAY_DEFAULT)
 
