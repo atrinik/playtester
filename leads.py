@@ -476,7 +476,7 @@ class LeadReader:
         memory = self.store() if character else None
         if memory is None:
             return IDLE_SECONDS
-        rows = memory.knowledge(character, kinds=knowledge.KINDS, unread_by=self.tag,
+        rows = memory.knowledge(character, kinds=knowledge.TEXTS, unread_by=self.tag,
                                 limit=1, timeout=5.0)
         if not rows:
             return self._name_a_lead(memory, character)

@@ -108,7 +108,7 @@ SITUATION_KINDS = (SITUATION,)
 LORE_SOURCES = ("book", "scroll", "journal")
 # Her world knowledge (knowledge.py) indexed as lore; its NPC dialogue is
 # offered live from her dialog windows (Embeddings.offer), as before.
-KNOWLEDGE_LORE_KINDS = ("book", "sign", "painting", "item")
+KNOWLEDGE_LORE_KINDS = ("book", "sign", "painting", "item", "sight")
 # Fact kinds never embedded: a door's spoken password is a spoiler, and
 # the word must never sit near her own credentials.
 FACT_KINDS_LEFT_OUT = frozenset({"password"})

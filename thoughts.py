@@ -122,7 +122,7 @@ def moments(memory: Any, character: str, since: float, place: Callable[[str], st
             elif label and data.get("kind") == "quest":
                 found.append(Moment(4, at, f"Your quest trip \"{label}\" worked out."))
     for row in knowledge.told(memory.knowledge(
-            character, kinds=(knowledge.NPC, knowledge.BOOK), limit=100, timeout=timeout), content):
+            character, kinds=(knowledge.NPC, knowledge.BOOK, knowledge.SIGHT), limit=100, timeout=timeout), content):
         if float(row.get("first_at") or 0) < since:
             continue
         said = diary._cut(row.get("text"), SAID_CHARACTERS)
@@ -132,6 +132,10 @@ def moments(memory: Any, character: str, since: float, place: Callable[[str], st
         if row["kind"] == knowledge.BOOK:
             found.append(Moment(1, float(row["first_at"]),
                                 f"You read a book{at_place(row.get('map'))}: {said}"))
+        elif row["kind"] == knowledge.SIGHT:
+            found.append(Moment(3, float(row["first_at"]),
+                                f"You explored a place you had never been to"
+                                f"{at_place(row.get('map'))} and saw: {said}"))
         elif row["kind"] == "scene":
             found.append(Moment(2, float(row["first_at"]),
                                 f"This happened{at_place(row.get('map'))}: {said}"))

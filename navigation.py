@@ -118,6 +118,13 @@ def content_attr(attrs: dict, key: str, default=None):
     return value
 
 
+# What tells a place, by object type: a pedestal, an exit, an altar, a
+# decoration, a gate, a lever, a sign. Not floors, walls, corpses and chests,
+# nor what lies about to be taken; and not what covers a floor (grass, a
+# path), which is on a lower layer.
+SCENERY_TYPES = frozenset(map(str, (c.TYPE_PEDESTAL, 56, c.TYPE_EXIT, 79, 91, 93, 98)))
+SCENERY_LAYERS = frozenset({"4", "5", "6"})
+
 # Keep the graph compiler readable while avoiding world_content_audit.one(),
 # which is intentionally shaped for parse_blocks()' list-valued attributes.
 one = content_attr
@@ -857,6 +864,8 @@ class WorldGraph:
         # such as the free food a starving character can ask for.
         self.temple_priests: list[DialogueVendor] = []
         self.food_profiles: dict[str, FoodProfile] = {}
+        # What tells a place, by the visual the map shows it with (looking.py).
+        self.scenery_names: dict[str, str] = {}
         # Every spell's (level, price in copper) by name, from its
         # archetype: what a spell seller asks and the Wizardry it needs.
         self.spell_info: dict[str, tuple[int, int]] = {}
@@ -1000,6 +1009,14 @@ class WorldGraph:
                 except (TypeError, ValueError):
                     pass
             if one(attrs, "monster") != "1":
+                name = str(one(attrs, "name", "") or "")
+                if (name and str(one(attrs, "type", "")) in SCENERY_TYPES and
+                        str(one(attrs, "layer", "")) in SCENERY_LAYERS and
+                        str(one(attrs, "sys_object", "0")) != "1"):
+                    for visual in ("animation", "face"):
+                        known = self._semantic_name(str(one(attrs, visual, "") or ""))
+                        if known:
+                            self.scenery_names.setdefault(known, name)
                 continue
             try:
                 level = int(one(attrs, "level", 0) or 0)

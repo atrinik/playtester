@@ -163,6 +163,12 @@ One trip covers the map and up to two unseen neighbours. She walks there,
 talks to the NPCs whose pages are plain, and reads the signs and bookcases.
 What she reads goes into her knowledge, as on an owner's reading trip.
 
+Then she looks around the map (`looking.py`): she walks to up to `SPOTS`
+squares she has not been near, for at most `LOOK_SECONDS`, and notes the
+creatures, the people and the landmarks she saw as a `sight` in her knowledge.
+She goes no further once something attacks her, a hostile that is not far
+below her or a hostile player is in view, or her health is under `MIN_HEALTH`.
+
 ## Failures and deaths
 
 One record per quest or map (`GameState.outing_tries`), kept across restarts,

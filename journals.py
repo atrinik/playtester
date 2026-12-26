@@ -465,7 +465,8 @@ def subjects(graph: Any, mem: Memories) -> list[Subject]:
                 one.lines.append(f"You died at {names[key]}: {_cut(death.get('detail'), LINE)}")
         for key in keys:
             for row in texts[key][:LISTED]:
-                one.lines.append(f"- {row['kind']} at {names[key]}"
+                one.lines.append(("- what you saw at " if row["kind"] == knowledge.SIGHT else
+                                  f"- {row['kind']} at ") + names[key]
                                  + (f" ({row['name']})" if row.get("name") else "")
                                  + f": {_gist(row)}")
         for key in keys:

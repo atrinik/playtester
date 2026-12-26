@@ -275,7 +275,7 @@ def day_notes(r: Records) -> str:
     """The notes of a day entry; "" when nothing worth one happened."""
     lines = _told(r)
     people: dict[str, list[str]] = defaultdict(list)
-    read = []
+    read, seen = [], []
     for row in r.learned:
         name = str(row.get("name") or "")
         said = _cut(row.get("text"), 260)
@@ -284,12 +284,14 @@ def day_notes(r: Records) -> str:
         elif said and row.get("kind") == "scene":   # knowledge.told
             where = r.place(str(row.get("map") or ""))
             lines.append(f"- {name}{f' at {where}' if where else ''}: {said}")
+        elif said and row.get("kind") == "sight":
+            seen.append(f"- {r.place(str(row.get('map') or '')) or name}: {said}")
         elif said:
             where = r.place(str(row.get("map") or ""))
             read.append(f"- a {row.get('kind') or 'text'}{f' at {where}' if where else ''}"
                         f"{f' ({name})' if name else ''}: "
                         f"{_cut(row.get('summary') or row.get('text'), 200)}")
-    if not lines and not people and not read:
+    if not lines and not people and not read and not seen:
         return ""
     out = []
     if r.before:
@@ -300,6 +302,9 @@ def day_notes(r: Records) -> str:
         out.extend(f"- {name}: {' / '.join(said[:2])}" for name, said in list(people.items())[:LISTED])
     if read:
         out.extend(["What you read for the first time:", *read[:LISTED]])
+    if seen:
+        out.extend(["Places you explored for the first time, and what you saw there:",
+                    *seen[:LISTED]])
     return "\n".join(_fit(out))
 
 

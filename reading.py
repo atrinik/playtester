@@ -47,6 +47,7 @@ with that policy; a creature acting on her where she stands ends that stop
 The dashboard refuses a map above her level, the trip ends after
 ``TRIP_SECONDS`` and each stop after ``STOP_SECONDS``, and her own exploring
 gives up the maps left once a walk to one takes ``EXPLORE_WALK_SECONDS``.
+On each map she explores she also looks around (looking.py).
 """
 
 from __future__ import annotations
@@ -59,7 +60,7 @@ from pathlib import Path
 from typing import Any
 
 from . import constants as c
-from . import curiosity, knowledge
+from . import curiosity, knowledge, looking
 from .tasks import BotTask, SafetyPolicy, TaskStatus
 
 log = logging.getLogger(__name__)
@@ -468,12 +469,19 @@ class ReadingTripTask(BotTask):
             remaining.remove(stop)
             self.child = self._stop_task(stop)
             return
+        self.child = self._look(here)
+        if self.child is not None:
+            return
         path = self._next_map(here)
         if path is None:
             self._finish(client, self._unreached_reason())
             return
         self.walking_to = path
         self.child = self._walk(client, path)
+
+    def _look(self, here: str) -> BotTask | None:
+        """What she still does on this map after its stops: nothing."""
+        return None
 
     def _next_map(self, here: str) -> str | None:
         return next((path for path in self.maps
@@ -556,6 +564,8 @@ class ReadingTripTask(BotTask):
             await child.close(client)
         elif isinstance(child, curiosity.CuriosityTask):
             await child.abandon(client)
+        elif isinstance(child, looking.LookAroundTask):
+            await child.end(client, "the trip was over")
 
     def _finish(self, client: Any, reason: str) -> None:
         self._summary = self.summary(client)
@@ -621,10 +631,16 @@ class ReadingTripTask(BotTask):
 
 class ExploreTask(ReadingTripTask):
     """Her own trip to maps she has not seen (agenda.py): she walks to each,
-    with or without something to read there. A walk of EXPLORE_WALK_SECONDS
-    gives up the maps left: they lie together (agenda.Agenda._explore)."""
+    with or without something to read there, and looks around it once she has
+    read that (looking.py). A walk of EXPLORE_WALK_SECONDS gives up the maps
+    left: they lie together (agenda.Agenda._explore)."""
 
     walk_since = 0.0
+
+    def __init__(self, *args: Any, **kwargs: Any):
+        super().__init__(*args, **kwargs)
+        # Maps she has looked around, or begun to.
+        self.looked: set[str] = set()
 
     async def tick(self, client: Any) -> None:
         if (self.walking_to and self.child is not None and
@@ -646,6 +662,16 @@ class ExploreTask(ReadingTripTask):
             self._finish(client, self._unreached_reason())
             return
         await super().tick(client)
+
+    def _look(self, here: str) -> BotTask | None:
+        if here not in self.maps or here in self.looked:
+            return None
+        self.reached.add(here)
+        self.looked.add(here)
+        return looking.LookAroundTask(self.graph, here, clock=self.clock, safety=self.safety)
+
+    def summary_text(self) -> str:
+        return f"{super().summary_text()}; looked around {len(self.looked)} maps"
 
     def _next_map(self, here: str) -> str | None:
         if here in self.maps:
