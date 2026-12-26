@@ -1399,7 +1399,7 @@ class CuriosityTests(unittest.TestCase):
         ended = []
         with mock.patch.object(autoplay_module, "farming_unsafe_reason", return_value=""), \
                 mock.patch.object(curiosity, "errand_ended",
-                                  lambda client, ok, detail: ended.append((ok, detail))):
+                                  lambda client, ok, detail, **_: ended.append((ok, detail))):
             for since, ticks in ((task.ERRAND_WALK_SECONDS - 60, 1),
                                  (task.ERRAND_WALK_SECONDS + 1, 1)):
                 task.phase, task.child = "lead-errand", Walk("walk")
@@ -1836,6 +1836,12 @@ class CuriosityTests(unittest.TestCase):
                 self.assertIsNone(look(soon - 1))
                 lost(look(1))
             self.assertIsNone(look(curiosity.ERRAND_LOOK_SECONDS))
+        # A look that finds no way ends the row of retries.
+        lost(look(curiosity.ERRAND_RECHECK_SECONDS))
+        self.now[0] += soon
+        self.assertIsNone(curiosity.next_errand(
+            self.client, self.graph, lambda path: True, lambda maps, xy: None))
+        self.assertEqual(self.client.curiosity.errand_retries, {})
         # Lost on another map: she had set out, so it waits as before.
         lost(look(curiosity.ERRAND_RECHECK_SECONDS), at="/on/the/way")
         self.assertIsNone(look(curiosity.ERRAND_SECONDS))

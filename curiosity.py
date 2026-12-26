@@ -846,10 +846,10 @@ def next_errand(client: Any, graph: Any, usable, enters=lambda maps, xy: maps[0]
             recorder = getattr(client, "record_action", None)
             if recorder is not None:
                 recorder("lead-errand-later", f"{lead['id']}: no way found to {lead['subject']}")
-            continue
-        if _within(graph, path, level) and usable(path):
+        elif _within(graph, path, level) and usable(path):
             chosen = (lead, path, xy)
             break
+        cur.errand_retries.pop(int(lead["id"]), None)
     if updates or readings:
         try:
             memory.set_leads_status(character, updates, timeout=0.25)

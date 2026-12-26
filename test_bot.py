@@ -34707,6 +34707,21 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertEqual(self.details(client, "errand-recall-dropped"),
                          [f"to {self.HOME[0]}: a threat near her"])
         self.assertEqual(applied, [])
+        # So does a rod that is not ready any more while it waits.
+        client, _ = self.client()
+        self.rod_trip(client)
+        client.state.add_message(
+            2, "ff0000", "evil treant hit you for 4 (-4) impact damage.")
+        circuit, trip = self.town_trip(client)
+        with patch("atrinik_bot.navigation._recall_first_costs",
+                   return_value=(900.0, 40.0)):
+            asyncio.run(circuit._tick_running_service(client))
+            self.assertEqual(trip._recall_first_stage, "recall")
+            with patch("atrinik_bot.navigation.FarmTask.home_recall_rod",
+                       return_value=None):
+                asyncio.run(circuit._tick_running_service(client))
+        self.assertIsNone(trip.recall_first)
+        self.assertTrue(trip.recall_first_lost)
         # Refused: she walks the trip from the farm.
         client, _ = self.client()
         rod, applied, fired = self.rod_trip(client)

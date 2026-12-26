@@ -10757,6 +10757,10 @@ class NavigateThenTask(BotTask):
                 here == self.navigation.destination or
                 (self._recall_first_map and here != self._recall_first_map) or
                 FarmTask.home_recall_rod(client) is None):
+            if self._recall_first_stage == "recall" and here == self._recall_first_map:
+                # Chosen, and the rod is not ready any more (an emergency
+                # recall by it just failed).
+                self.recall_first_lost = True
             self._settle_recall_first()
             return False
         self._recall_first_map = here
