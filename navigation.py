@@ -10292,7 +10292,8 @@ class NavigateThenTask(BotTask):
             not (attack.neutral_targets and
                  m.path == self.navigation.destination) and not hold_fire and
             not safety_hold and not escape_due and
-            not safety_action_issued and
+            # Trapped, the cornered fight below keeps to the one beside her.
+            not trapped and not safety_action_issued and
             ratio > self._fight_line(client, attack, pack))
         cone_case = pack_case and cone_caster
         # The pack is her weapon's: the adds first (pack_add_first).

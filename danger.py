@@ -163,8 +163,10 @@ def repeated_bursts(events: Sequence[tuple[float, int, str]], now: float,
     worst count; two or more give a pace, which slows once they stop."""
     groups: list[list] = []
     for event in events:
-        # From the last line, not the first: one long burst is never two.
-        if groups and event[0] - groups[-1][-1][0] <= BURST_SECONDS:
+        # From the last line, so a burst lag draws out is never two; but at
+        # most twice as long, or small hits would chain separate bursts.
+        if (groups and event[0] - groups[-1][-1][0] <= BURST_SECONDS and
+                event[0] - groups[-1][0][0] <= 2 * BURST_SECONDS):
             groups[-1].append(event)
         else:
             groups.append([event])

@@ -16721,6 +16721,16 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertTrue(asyncio.run(task._defend_while_navigating(client)))
         self.assertEqual(client.targets[-1][2], 803)
         self.assertEqual(client.combat[-1], True)
+        # Nor, where her weapon takes a pack (attack_now), an ordinary one
+        # two tiles off before the caster beside her (pack_add_first).
+        client, node, task = self._ordinary_box(hp=180)
+        node.caster_identities.add("lava golem")
+        self._place(client, (801, (15, 8), "stone giant master guard"),
+                    (803, (16, 7), "lava golem"), hits="lava golem")
+        with (patch.object(FarmTask, "attack_now", AsyncMock(return_value="melee")),
+              patch.object(NavigateThenTask, "_fight_line", return_value=0.1)):
+            self.assertTrue(asyncio.run(task._defend_while_navigating(client)))
+        self.assertEqual(client.targets[-1][2], 803)
         # One that hits her from afar: closing in opens a way back, and she
         # would step to and fro.
         client, _, task = self._ordinary_box(hp=180)
@@ -55917,8 +55927,8 @@ class HealsLandInMeleeTests(unittest.TestCase):
         # Out of the fight the horn saves her SP.
         hit_ago(16.0)
         self.assertEqual(policy._usable_heal(client).tag, 26)
-        # Short of SP, the horn is still there.
-        client.state.stats["sp"] = 0
+        # Short of SP, the horn is still there, above the flee line too.
+        client.state.stats.update(sp=0, hp=205)
         for seconds in (1.0, 11.0):
             hit_ago(seconds)
             self.assertEqual(policy._usable_heal(client).tag, 26)

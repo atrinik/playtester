@@ -83,6 +83,12 @@ class OutlookTests(unittest.TestCase):
         self.assertEqual(live_outlook(messages=long).repeated, 0.0)
         pair = [hit(NOW - 3.0, "fire", 50), hit(NOW - 1.0, "ice", 50)]
         self.assertAlmostEqual(live_outlook(messages=pair, window=0.5).repeated, 100)
+        # Small hits between them (a guard just killed) do not chain them
+        # into one: more damage never makes her outlook better.
+        guard = [hit(NOW - 9.6 + 1.2 * i, "guard", 10) for i in range(7)]
+        view = live_outlook(messages=sorted(fires + guard), **values)
+        self.assertGreater(view.repeated, 0)
+        self.assertFalse(view.survives)
         # Heals that keep up still hold her there.
         self.assertTrue(live_outlook(messages=fires, hp=450, maxhp=726, sp=155,
                                      heal_amount=43.0).survives)

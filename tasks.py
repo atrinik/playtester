@@ -2459,15 +2459,16 @@ class SafetyPolicy:
         inventory order."""
         critical = self.potions_first(client)
         sp = int(client.state.stats.get("sp", 0) or 0)
-        quick = (recent_hostile_contact(client, QUICK_HEAL_SECONDS) and
-                 any(item.item_type == c.TYPE_SPELL and
-                     int(item.extra.get("cost", 0) or 0) <= sp
-                     for item in items))
+        quick = recent_hostile_contact(client, QUICK_HEAL_SECONDS)
+
+        def slow(item: Item) -> bool:
+            return not (item.item_type == c.TYPE_SPELL and
+                        int(item.extra.get("cost", 0) or 0) <= sp)
 
         def rank(item: Item) -> tuple[bool, bool, float]:
             consumable = item.item_type in (c.TYPE_POTION, c.TYPE_SCROLL)
             return (consumable != critical,
-                    quick and item.item_type in (c.TYPE_ROD, c.TYPE_WAND),
+                    quick and slow(item),
                     -heal_estimate(item.name) if consumable else 0.0)
 
         return sorted(items, key=rank)

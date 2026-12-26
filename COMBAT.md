@@ -2312,7 +2312,7 @@ Now (`SafetyPolicy.enforce`, `_heal`):
   5.8 s and no cast or swing for 25 s, beside a spell for about 43 every
   1.5 s at 4 SP. Within `QUICK_HEAL_SECONDS` (15 s, as a caster's bursts
   can be 11 s apart) of a hit or miss at her, `_heal_order` puts a spell she
-  can pay for first; short of SP the device is. After that the order is
+  can pay for first; short of SP the inventory's order decides. After that the order is
   unchanged, so a device still saves SP out of a fight.
 - **Combat comes back with the cast.** Right after the fire, combat goes
   back on as it was (with its force flag): the fire set her timer before
