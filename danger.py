@@ -159,26 +159,25 @@ def steady_rate(events: Sequence[tuple[float, int, str]], now: float,
 def repeated_bursts(events: Sequence[tuple[float, int, str]], now: float,
                     horizon: float) -> tuple[float, list]:
     """What the bursts that keep coming add within ``horizon`` beyond the
-    next one, and the events of those bursts. Bursts of at least half the
-    worst count; two or more give a pace, which slows once they stop."""
-    groups: list[list] = []
-    for event in events:
-        # From the last line, so a burst lag draws out is never two; but at
-        # most twice as long, or small hits would chain separate bursts.
-        if (groups and event[0] - groups[-1][-1][0] <= BURST_SECONDS and
-                event[0] - groups[-1][0][0] <= 2 * BURST_SECONDS):
-            groups[-1].append(event)
-        else:
-            groups.append([event])
-    sizes = [sum(amount for _, amount, _ in group) for group in groups]
-    kept = [(group, size) for group, size in zip(groups, sizes)
-            if 2 * size >= max(sizes)]
+    next one, and the events of those bursts. The worst burst and each next
+    worst of at least half its size count, more than BURST_SECONDS apart,
+    so one drawn out by lag is one; two or more give a pace, which slows
+    once they stop."""
+    left, kept, counted = list(events), [], []
+    while left:
+        size, start, end = worst_burst(left)
+        if size <= 0 or kept and 2 * size < kept[0][1]:
+            break
+        kept.append((start, size))
+        counted += [event for event in left if start <= event[0] <= end]
+        left = [event for event in left if event[0] < start - BURST_SECONDS or
+                event[0] > end + BURST_SECONDS]
     if len(kept) < 2:
         return 0.0, []
-    first, last = kept[0][0][0][0], kept[-1][0][0][0]
+    first, last = min(kept)[0], max(kept)[0]
     pace = max((last - first) / (len(kept) - 1), now - last, BURST_PACE_LEAST)
     mean = sum(size for _, size in kept) / len(kept)
-    return int(horizon / pace) * mean, [event for group, _ in kept for event in group]
+    return int(horizon / pace) * mean, counted
 
 
 def heal_credit(*, sp: int, heal_cost: int, heal_amount: float, heal_delay: float,

@@ -89,6 +89,10 @@ class OutlookTests(unittest.TestCase):
         view = live_outlook(messages=sorted(fires + guard), **values)
         self.assertGreater(view.repeated, 0)
         self.assertFalse(view.survives)
+        # Nor do scratches just before one burst cut it into two.
+        single = [hit(NOW - 3.5, "rat", 5), hit(NOW - 2.1, "rat", 5),
+                  hit(NOW - 0.7, "fire", 60), hit(NOW - 0.4, "fire", 60)]
+        self.assertEqual(live_outlook(messages=single).repeated, 0.0)
         # Heals that keep up still hold her there.
         self.assertTrue(live_outlook(messages=fires, hp=450, maxhp=726, sp=155,
                                      heal_amount=43.0).survives)

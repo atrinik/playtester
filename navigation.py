@@ -10292,8 +10292,7 @@ class NavigateThenTask(BotTask):
             not (attack.neutral_targets and
                  m.path == self.navigation.destination) and not hold_fire and
             not safety_hold and not escape_due and
-            # Trapped, the cornered fight below keeps to the one beside her.
-            not trapped and not safety_action_issued and
+            not safety_action_issued and
             ratio > self._fight_line(client, attack, pack))
         cone_case = pack_case and cone_caster
         # The pack is her weapon's: the adds first (pack_add_first).
@@ -10341,7 +10340,9 @@ class NavigateThenTask(BotTask):
             self._cone_holding = False
             if fight == "melee":
                 weapon_pack = True
-                nearest = attack.pack_add_first(client, pack)
+                # Trapped, only among those beside her: she closes in on none.
+                nearest = attack.pack_add_first(
+                    client, besetting if trapped else pack)
         if pack_case and not weapon_pack:
             # No reason means she can no longer cast it (dry: the hold
             # found no cone).
