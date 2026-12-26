@@ -159,6 +159,16 @@ def reaches_world(graph: Any, map_path: str, x: int, y: int, lock_id: str) -> bo
     return False
 
 
+def _hostile_carriers(graph: Any) -> dict[str, list[Any]]:
+    """The key carriers that fight back. A door whose key only a peaceful
+    creature holds stays out of scope, also where she may take it
+    (navigation.PEACEFUL_KEY_CARRIERS)."""
+    return {lock_id: hostile
+            for lock_id, found in (getattr(graph, "key_carriers", {}) or {}).items()
+            if (hostile := [carrier for carrier in found
+                            if not getattr(carrier, "peaceful", False)])}
+
+
 def obtainable_locks(graph: Any, lock_ids: Iterable[str]) -> dict[str, bool]:
     """Whether she can likely get a key of each lock id: a hostile monster
     drops one, or one lies loose, on a square that reaches the open world
@@ -166,7 +176,7 @@ def obtainable_locks(graph: Any, lock_ids: Iterable[str]) -> dict[str, bool]:
     (client.AtrinikClient.lock_index): on a worker, ``graph`` is the
     worker's planner view, with caches of its own."""
     found: dict[str, bool] = {}
-    carriers = getattr(graph, "key_carriers", {}) or {}
+    carriers = _hostile_carriers(graph)
     loose = getattr(graph, "loose_keys", {}) or {}
     for lock_id in lock_ids:
         points = [*((carrier.map_path, carrier.x, carrier.y)
@@ -205,7 +215,7 @@ class LockIndex:
         sources_by_map: dict[str, list[Any]] = defaultdict(list)
         for (map_path, _x, _y), found in (getattr(content, "sources", {}) or {}).items():
             sources_by_map[map_path].extend(found)
-        carriers = getattr(graph, "key_carriers", {}) or {}
+        carriers = _hostile_carriers(graph)
         loose = getattr(graph, "loose_keys", {}) or {}
         doors_by_map: dict[str, dict[tuple[int, int], str]] = defaultdict(dict)
         for (map_path, x, y), lock_id in (getattr(graph, "key_doors", {}) or {}).items():
