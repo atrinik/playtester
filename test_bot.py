@@ -17980,6 +17980,30 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
                     self.assertEqual((8, 9, 901) in client.targets, gate)
                     self.assertEqual(client.targets[1:], [])
 
+    def test_one_two_squares_ahead_on_the_way_to_a_gate_is_fought_after_the_pull(self):
+        from types import SimpleNamespace
+        for running in (True, False):
+            client, task = self._exit_room(golem_level=16)
+            m = client.state.map
+            m.tiles.clear()
+            task.navigation.graph.nodes["/outpost"].terrain = {
+                (5, y): 1 for y in range(19, 24)}
+            for target_id, (vx, vy) in ((901, (8, 10)), (902, (11, 8))):
+                m.tile(vx, vy).objects[3] = MapObject(
+                    3, 1, 0, 0, name="lava golem", target_id=target_id,
+                    target_hp=100)
+            client.state.messages = []
+            way = MapEdge("/outpost", "/pool", 5, 23, 5, 0)
+            task.navigation.route = [way]
+            task.navigation._gate_passage = SimpleNamespace(
+                running=running, HELD_REACH=2, walk=[way],
+                edge=MapEdge("/outpost", "/outpost", 5, 19, 2, 2))
+            task._last_defense_action = 0.0
+            asyncio.run(task._defend_while_navigating(client))
+            self.assertEqual([action for action, _ in client.decisions].count(
+                "navigation-gate-held"), int(running))
+            self.assertEqual((8, 10, 901) in client.targets, running)
+
     def test_a_cornered_hold_fights_after_its_bound(self):
         """Two golems that never come closer, two and three tiles off at a
         dead end, nothing hitting her: she holds, combat off, for

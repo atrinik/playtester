@@ -513,8 +513,9 @@ Dungeon maps are never pack hazards, however dense: Underground City
   (`navigation-gate-passed`) and ends a try once the gate has shut or another
   route replaced the walk (`navigation-gate-missed`): the way is planned again
   from where she stands, up to `GatePassage.TRIES` (2) pulls a trip; then it is
-  closed for the trip. A hostile beside her that closes the way, before the pull or
-  after it, is fought at once and before any other (`navigation-gate-held`), unless
+  closed for the trip. A hostile that closes the way, beside her before the pull or
+  within `HELD_REACH` after it, is fought at once, and once beside her before
+  the others there (she still steps back from a pack where she can) (`navigation-gate-held`), unless
   it is out of her league or she is below her flee line: live, one stood on the
   only square beside the switch for 13 and 21 of the gate's 22.5 seconds. While the gate is open she neither loots nor starts a
   lock trial, and a pack she avoids does not drop her route: she walks round

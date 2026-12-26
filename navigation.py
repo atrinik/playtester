@@ -9105,14 +9105,17 @@ class NavigateThenTask(BotTask):
 
     def _gate_blocker(self, client: AtrinikClient, threats,
                       outclassed) -> tuple | None:
-        """The hostile beside her that closes her walk to a gate
-        (NavigateTask.gate_held_by), fought at once and before any other:
-        waiting for it costs the try. Not below her flee line, in a critical escape, or one
+        """The hostile that closes her walk to a gate (NavigateTask.
+        gate_held_by), fought at once, and once beside her before any other:
+        waiting for it costs the try. Before the pull only one beside her:
+        a step towards it would take her off the switch. Not below her flee line, in a critical escape, or one
         out of her league."""
         held = self.navigation.gate_held_by(client)
+        passage = self.navigation._gate_passage
+        reach = passage.HELD_REACH if held and passage.running else 1
         entry = next((entry for entry in threats
                       if held and entry[3].target_id == held and
-                      entry[0] <= 1), None)
+                      entry[0] <= reach), None)
         stats = client.state.stats
         if (entry is None or self._escaping or
                 int(stats.get("hp", 0) or 0) <=
@@ -10011,6 +10014,9 @@ class NavigateThenTask(BotTask):
         if gate_blocker is not None:
             blocker = gate_blocker
             passers = passers - {blocker[3].target_id}
+            if blocker[0] > 1:
+                # Those beside her come before one she has to walk up to.
+                gate_blocker = None
         if blocker is None and passers_judged:
             blocker = self._hostile_in_way(client, threats, passers,
                                            committed_id)
@@ -10636,7 +10642,8 @@ class NavigateThenTask(BotTask):
                     await attack.hold_caster_combat_off(client, now)
                     attack._settle_cone_effect(client, now)
                 if await attack.cone_stand(
-                        client, beside, "navigation-cornered", ratio):
+                        client, [gate_blocker] if gate_blocker else beside,
+                        "navigation-cornered", ratio):
                     self._defending = True
                     self._last_defense_action = time.monotonic()
                     return True
