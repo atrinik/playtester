@@ -617,9 +617,9 @@ steps away and keeps her distance. A fielded cone caster casts at packs by
   before her action timer has run out. While it waits she is in recall
   mode (`recall_waiting`, checked by `combat_allowed` at every combat
   entry point): combat mode is kept off (a hit turns it back on server
-  side), and no fight branch, cornered breakout, pursued stand, transit
+  side, and the combat guard answers that at once, since 2026-12-26), and no fight branch, cornered breakout, pursued stand, transit
   defence or healing spell runs, since each would restart the timer. She
-  still steps away and drinks potions, which leave it alone, and the
+  still steps away, drinks potions and reads scrolls, which leave it alone, and the
   readied device stays readied however long the wait. The fire is noted
   where she stands, so a "Something blocks" or countermagic answer marks
   that square or map. A fire counts only when the server answers "You feel a force
@@ -2782,11 +2782,24 @@ The rules (`danger.py`, `tasks.FarmTask`):
 - **Recall only for real danger.** At or below the floor under hostile
   contact she recalls, as before. Above it, at or below her flee line, or
   the heal line with healing outpaced, she recalls only when the outlook
-  fails (`trigger=damage`). Otherwise `emergency-recall-held` records the
+  fails (`trigger=damage`), counting only the heals that fit beside a
+  recall: for `RECALL_BUSY_SECONDS` (7 s) her timer is the recall's, so no
+  spell heals (since 2026-12-26; of 97 holds in three days this calls 6,
+  five of them within 70 s of a recall she made anyway). Her fights'
+  outlook still counts every heal. Otherwise `emergency-recall-held` records the
   outlook (at most every 10 s) and the retreat, heals and potions run on:
   she steps back, heals and rejoins. Weak creatures, and a strong one
   that does not hurt her fast, no longer call a recall alone; the
   `threat` and `margin` triggers are gone.
+- **Leave a crowd** (`crowded`, `trigger=crowd`; owner go, 2026-12-26).
+  More than `CROWD_LIMIT` (6, the owner's pull limit) attackers near her
+  that are not clearly weaker, under hostile contact, call a recall at any
+  health once she is at or below `CROWD_HEALTH` (70%, a fixed share: lessons
+  raise her heal line, and a crowd recall teaches one) or below
+  `CROWD_SP_SHARE` (30%) of her SP. Above both, her cone may still win. Live, eleven stood
+  around her at 86% health and 73 of 290 SP; the bursts so far let the
+  outlook hold at 69%, four seconds later she was at 40%, and the recall
+  landed too late. Seven or more came near her five times in three days.
 - **Heal before the next burst** (`heal_first`). When the next burst
   would leave her at or below the floor before any heal, a fielded cone
   caster under hostile contact raises her heal line for that tick
@@ -2857,7 +2870,8 @@ Accepted limits: the heal credit assumes she heals rather than casts
 during the horizon (the outlook decides whether she recalls, not what
 she does next); a recall waiting on her action timer casts no healing
 spell (`recall_waiting`), so a recall the outlook calls has only potions
-until it lands; the burst slice groups hits by time, so two casters
+and scrolls until her timer is free again; the burst slice groups hits by
+time, so two casters
 bursting in the same 1.5 s read as one larger burst; the caster rule now
 lets a pack with an authored caster be fought, though the cone's target
 choice still ranks by hits, not by the caster; with no heal spell and no
@@ -3836,6 +3850,10 @@ even at one enemy.
   she has begun; otherwise it stays a passer-by (below).
 - **Mana.** Every cast leaves the healing reserve. After a fight she walks
   on with half her SP (`RESUME_SP_SHARE`; a caster build waits for 80%).
+  A trip that is neither a farm walk (a key hunt's is one) nor urgent, so a
+  quest or exploring, rests to `TRIP_SP_SHARE` (80%) once nothing hits her
+  or is in view (creatures far below her aside), for at most `TRIP_REST_SECONDS` (120), also after a fight she walked out
+  of (`_rest_due`): each fight on the way owes one rest.
 - **Lines.** In a walk's fight whose outlook holds, a build that is not a
   caster's heals and flees by the graded line, topping up before the next
   burst (`heal_first`), as on the farm; not while her heals lose, nor on a

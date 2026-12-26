@@ -7378,6 +7378,10 @@ class NavigateThenTask(BotTask):
     PRESSED_KILL_SECONDS = 60.0
     PRESSED_PAUSE_SECONDS = 30.0
     RESUME_SP_SHARE = 0.5
+    # A trip that is neither a farm walk nor urgent rests longer after a
+    # fight, also one it walked away from, but no longer than this.
+    TRIP_SP_SHARE = 0.80
+    TRIP_REST_SECONDS = 120.0
     # A held-fire halo that alone leaves no route yields after this long.
     HALO_YIELD_SECONDS = 5.0
     # A pack whose avoidance alone has closed her way this long is fought
@@ -7648,6 +7652,11 @@ class NavigateThenTask(BotTask):
         # each was first kept (PACK_EXIT_KEEP_SECONDS).
         self._pack_exit_kept: dict[tuple[str, str, int, int], float] = {}
         self._recovering_after_combat = False
+        # A fight on this trip she has not rested after (_rest_due), and
+        # when that rest began.
+        self._rest_owed = False
+        self._rest_since = 0.0
+        self._resting = False
         self._transit_stall: tuple[
             int, str, int, int, int, int, int, float] | None = None
         # A critical escape (_critical_escape_due) under way: it holds until
@@ -8560,6 +8569,35 @@ class NavigateThenTask(BotTask):
                     if (point != (m.world_x, m.world_y) and
                             node.walkable(*point, allow_locked=allow_locked)):
                         self.navigation._threat_blocked.add(point)
+
+    def _rest_due(self, client: AtrinikClient, in_view: bool, sp: int,
+                  maxsp: int) -> bool:
+        """Whether she rests now for a fight on this trip, before she walks
+        on into the next: up to TRIP_SP_SHARE of her SP, once nothing hits
+        her or is ``in_view`` (a caster's bursts can lie 11 s apart), for at
+        most TRIP_REST_SECONDS. A fight she walked out of owes it too: live, on 2026-12-26, she crossed from one
+        pack's map into the next one's with 125 of 290 SP, and died there.
+        Farm walks and urgent trips keep the usual rest only."""
+        if not self._rest_owed:
+            return False
+        if (isinstance(self.task, FarmTask) or self.navigation._urgent() or
+                self.navigation.is_essential(client) or
+                self.navigation.care is not None or
+                getattr(self.navigation, "gate_run", False) or
+                starving_without_food(client) or
+                maxsp <= 0 or sp >= self.TRIP_SP_SHARE * maxsp):
+            self._rest_owed = False
+            return False
+        # A heal just sent would be lost with the steps a rest clears.
+        if (in_view or recent_hostile_contact(client, 3.0) or
+                self.safety.heal_in_flight()):
+            return False
+        now = time.monotonic()
+        self._rest_since = self._rest_since or now
+        if now - self._rest_since >= self.TRIP_REST_SECONDS:
+            self._rest_owed = False
+            return False
+        return True
 
     def _attack_task(self, client: AtrinikClient) -> FarmTask:
         """Whose attack rules the walk fights by (FarmTask.attack_now): a
@@ -9949,6 +9987,9 @@ class NavigateThenTask(BotTask):
         contact = (recent_hostile_contact(client, 3.0) and
                    (self._escaping or
                     not passer_contact(client, threats, passers, 3.0)))
+        if contact and fight_threats:
+            # A fight on this trip: a rest is due after it (_rest_due).
+            self._rest_owed, self._rest_since = True, 0.0
         pack_way = self._pack_in_way(client, threats, pull_pack, (
             client.state.stats.get("hp", 0) /
             max(1, client.state.stats.get("maxhp", 1))))
@@ -10716,9 +10757,30 @@ class NavigateThenTask(BotTask):
             if await self._unseen_attacker_retreat(
                     client, may_cast=not safety_action_issued):
                 return True
+        maxsp = int(client.state.stats.get("maxsp", 0) or 0)
+        sp = int(client.state.stats.get("sp", 0) or 0)
+        rest_due = self._rest_due(client, any(
+            threat[3].target_id not in outclassed for threat in fight_threats),
+            sp, maxsp)
+        if rest_due:
+            # Standing still to rest is not being cornered: whatever comes
+            # is walked away from as before.
+            self._last_moved_at = time.monotonic()
+            if not self._resting:
+                self._resting = True
+                recorder = getattr(client, "record_action", None)
+                if recorder is not None:
+                    recorder("navigation-trip-rest",
+                             f"hp={hp}/{maxhp} sp={sp}/{maxsp}")
+                # Her queued steps would carry her on, over a seam even.
+                await client.clear_actions()
+                await client.set_combat(False)
+                self.navigation._issued_goal = None
+                self.navigation._issued_click = None
+            self.navigation._last_progress = time.monotonic()
+            return True
+        self._resting = False
         if self._defending:
-            maxsp = int(client.state.stats.get("maxsp", 0) or 0)
-            sp = int(client.state.stats.get("sp", 0) or 0)
             # Starving with nothing to eat, resting is futile: hunger drains
             # health faster than she recovers it, so she keeps walking, to
             # food above all. Live: Sera held four squares from Saruthar with
@@ -18456,8 +18518,11 @@ class FarmCircuitTask(BotTask):
                 client, ratio=hp / maxhp, nearby_count=len(threats),
                 hostile_contact=hostile_contact,
                 healing_outpaced=hostile_contact and healing_outpaced(client),
-                weak_count=(farm.weak_threat_count(client, threats)
-                            if hostile_contact else 0)):
+                # A quest trip's guard has no walk to lend it the levels.
+                weak_count=(farm.weak_threat_count(
+                    client, threats, functools.partial(
+                        NavigateThenTask.outclassed_in, graph=self.graph))
+                    if hostile_contact else 0)):
             farm._last_action = time.monotonic()
             return True
         return False

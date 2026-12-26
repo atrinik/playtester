@@ -76,14 +76,14 @@ KIT_HAZARD_CAUSES = frozenset({"pack", "out-damaged"})
 # failures were one short of the hazard.
 ROUTE_PACK_ATTACKERS = 3
 # An emergency recall called by real danger (its trigger, recorded since
-# 2026-12-21: the hard floor, or an outlook that failed, tasks.FarmTask.
-# danger_outlook) is a repulse, on the spot or on the way. This many in an
+# 2026-12-21: the hard floor, an outlook that failed, tasks.FarmTask.
+# danger_outlook, or a crowd around her, CROWD_LIMIT) is a repulse, on the spot or on the way. This many in an
 # area within KIT_HAZARD_WINDOW_SECONDS, with her kit the same, make it
 # hazardous for that kit until she is stronger (owner request, 2026-12-21:
 # not the same trip again). Live, on 2026-12-21, she walked back into the
 # Underground City's second level three minutes after a recall, to the
 # same casters.
-REPULSE_TRIGGERS = frozenset({"floor", "damage"})
+REPULSE_TRIGGERS = frozenset({"floor", "damage", "crowd"})
 REPULSE_FAILURES = 2
 # A map she died on while travelling to a farm spot stays a farm-selection
 # hazard this long (route_death_maps): every spot routed through it is

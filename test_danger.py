@@ -156,6 +156,10 @@ class OutlookTests(unittest.TestCase):
                                             potions=(), horizon=12.0), 80)
         self.assertEqual(danger.heal_credit(sp=999, heal_cost=4, heal_amount=40,
                                             heal_delay=6.0, potions=(), horizon=12.0), 80)
+        # While a recall holds her timer no spell fits in.
+        self.assertEqual(danger.heal_credit(sp=999, heal_cost=4, heal_amount=40,
+                                            heal_delay=1.5, potions=(), horizon=12,
+                                            busy=7), 120)
         self.assertEqual(danger.heal_credit(sp=0, heal_cost=4, heal_amount=40, heal_delay=1.5,
                                             potions=(10, 50, 30), horizon=12.0), 80)
         # No spell where magic is blocked; potions still count.
