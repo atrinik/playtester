@@ -2305,6 +2305,15 @@ Now (`SafetyPolicy.enforce`, `_heal`):
   applied once (it readies it; applying it again would unready it), then
   fired by its tag. A potion or scroll is applied at once, with combat
   left as it is.
+- **Under attack, the spell before a rod or horn.** Firing a rod or horn
+  holds her action timer for its `last_grace` (40 ticks, 5 s), and nothing
+  else that waits for the timer can go meanwhile. Live on 2026-12-26 a
+  minor healing horn came first in her inventory: about 28 health every
+  5.8 s and no cast or swing for 25 s, beside a spell for about 43 every
+  1.5 s at 4 SP. Within `QUICK_HEAL_SECONDS` (15 s, as a caster's bursts
+  can be 11 s apart) of a hit or miss at her, `_heal_order` puts a spell she
+  can pay for first; short of SP the inventory's order decides. After that the order is
+  unchanged, so a device still saves SP out of a fight.
 - **Combat comes back with the cast.** Right after the fire, combat goes
   back on as it was (with its force flag): the fire set her timer before
   the combat packet arrives, so the next swing follows the cast's
@@ -2760,6 +2769,16 @@ The rules (`danger.py`, `tasks.FarmTask`):
   above `RECALL_HARD_FLOOR` (35%), and the burst itself, with the steady
   rate until her first heal lands, leaves her at least `BURST_MARGIN`
   (10%) of her health: no heal follows a burst that kills her.
+- **Bursts that keep coming** (`repeated_bursts`; owner decision,
+  2026-12-26). One more burst was all the outlook ever expected. Live that
+  day a fire burst of about 115 came every 5 to 11 s while she healed
+  slowly, and the recall was held at 62, 58 and 42%, until the floor took
+  over at 19%. Two or more bursts of the last 30 s, each at least half the worst,
+  now give a pace (their mean spacing, or the time since the last one if
+  longer, so it fades once they stop; never under `BURST_PACE_LEAST`, 5 s), and as many more as fit the
+  horizon at that pace count as well, at their mean size. This only ever
+  adds to the damage expected (`repeated=` in the recorded outlook), and
+  a single burst counts as before.
 - **Recall only for real danger.** At or below the floor under hostile
   contact she recalls, as before. Above it, at or below her flee line, or
   the heal line with healing outpaced, she recalls only when the outlook
@@ -3665,8 +3684,8 @@ below it was never reached; 100 of the 102 attacks on her missed.
   hitting her also holds it; with no name in the text any hit does). The
   target is dropped as soon as she is no longer overwhelmed or it is not
   within 4 tiles; until then the pack avoidance (combat off and a replan)
-  does not interrupt that fight. The safety's low-health hold and the critical
-  escape still come first.
+  does not interrupt that fight. A heal, and the critical escape, still
+  come first.
 - **Boxed in by dangerous ones, she fights too.** She steps away, combat
   off, from a creature `DANGEROUS_LEVEL_GAP` or more levels above her
   within two tiles. Live, on 2026-12-24, six of them held her in a corner
@@ -3685,6 +3704,17 @@ below it was never reached; 100 of the 102 attacks on her missed.
   gains distance is taken again.
   A key hunt of the farm circuit also asks for the emergency recall on its
   walk, as a farm walk does.
+- **Cornered by ordinary attackers at low health, she fights too**
+  (2026-12-26). Below her heal line the safety's hold sent a clear and
+  combat off every tick, with no square to step to. With no step that
+  gains distance from the attackers within four tiles, one that hits or
+  misses her beside her, and no hold-fire, the hold now stands aside. One
+  farther off does not count: closing in would open a way back, and she
+  would step to and fro. She fights the one beside her, whatever she was
+  committed to: her heal goes first, a tick that sent one or waits for her action
+  timer starts no fight, and otherwise the pack rules below go first
+  above the pack's flee line, her weapon only at those beside her, and then
+  the cornered rules, her cone before her weapon. A step that gains distance is still taken instead.
 - **No resent hold.** A pack split that repeats the last tick's (same
   square, same creatures within 4 tiles) sends neither its clear nor
   combat off again, unless combat was turned back on meanwhile; a retreat

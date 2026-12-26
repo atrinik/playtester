@@ -10229,8 +10229,23 @@ class NavigateThenTask(BotTask):
         # So does being boxed in by dangerous ones: between heals she fights.
         # A heal waiting for her action timer holds even then: a fight
         # below would restart the timer it waits for.
+        # And being cornered by ordinary attackers: with no step that gains
+        # distance from them, the hold only kept her combat off among them.
+        # Only with one beside her: closing in on one farther off would open
+        # the square she came from as a way out again, back and forth.
+        besetting = [threat for threat in fight_nearby if threat[0] <= 1 and
+                     (not hitters or threat[3].target_id in hitters)]
+        trapped = bool(
+            not safe and not boxed_in and contact and besetting and
+            not hold_fire and not safety_action_issued and
+            not heal_waiting(client) and
+            not await self._retreat_step(client, nearby, avoid_backtrack=True,
+                                         gain_only=True, probe=True))
+        if trapped and (nearest is None or nearest[0] > 1):
+            # That one, not a committed one farther off.
+            nearest = besetting[0]
         safety_hold = not safe and (
-            not (boxed_in or starving_without_food(client)) or
+            not (boxed_in or trapped or starving_without_food(client)) or
             heal_waiting(client))
         if (safety_hold and (safety_action_issued or heal_waiting(client)) and
                 time.monotonic() < self._pressed_pause_until):
@@ -10325,7 +10340,9 @@ class NavigateThenTask(BotTask):
             self._cone_holding = False
             if fight == "melee":
                 weapon_pack = True
-                nearest = attack.pack_add_first(client, pack)
+                # Trapped, only among those beside her: she closes in on none.
+                nearest = attack.pack_add_first(
+                    client, besetting if trapped else pack)
         if pack_case and not weapon_pack:
             # No reason means she can no longer cast it (dry: the hold
             # found no cone).

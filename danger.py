@@ -73,6 +73,9 @@ SAME_TICK_SECONDS = 0.06
 # The worst burst is remembered this long: the caster that threw it is
 # still there between its casts.
 BURST_MEMORY_SECONDS = 30.0
+# Bursts that keep coming are never expected faster than this: the pace may
+# rest on a single gap, and two casters can fire close together once.
+BURST_PACE_LEAST = 5.0
 # At most this many healing potions or scrolls count toward the heals she
 # can still pay for within the horizon.
 POTIONS_COUNTED = 2
@@ -153,6 +156,30 @@ def steady_rate(events: Sequence[tuple[float, int, str]], now: float,
     return (steady + max(0, rest)) / window
 
 
+def repeated_bursts(events: Sequence[tuple[float, int, str]], now: float,
+                    horizon: float) -> tuple[float, list]:
+    """What the bursts that keep coming add within ``horizon`` beyond the
+    next one, and the events of those bursts. The worst burst and each next
+    worst of at least half its size count, more than BURST_SECONDS apart,
+    so one a little drawn out by lag is one; two or more give a pace, which slows
+    once they stop."""
+    left, kept, counted = list(events), [], []
+    while left:
+        size, start, end = worst_burst(left)
+        if size <= 0 or kept and 2 * size < kept[0][1]:
+            break
+        kept.append((start, size))
+        counted += [event for event in left if start <= event[0] <= end]
+        left = [event for event in left if event[0] < start - BURST_SECONDS or
+                event[0] > end + BURST_SECONDS]
+    if len(kept) < 2:
+        return 0.0, []
+    first, last = min(kept)[0], max(kept)[0]
+    pace = max((last - first) / (len(kept) - 1), now - last, BURST_PACE_LEAST)
+    mean = sum(size for _, size in kept) / len(kept)
+    return int(horizon / pace) * mean, counted
+
+
 def heal_credit(*, sp: int, heal_cost: int, heal_amount: float, heal_delay: float,
                 potions: Sequence[float], horizon: float, spells: bool = True) -> int:
     """The health her heals can still restore within ``horizon``: healing
@@ -181,10 +208,14 @@ class Outlook:
     credit: int
     window_damage: int
     first_heal: float = HEAL_DELAY_DEFAULT
+    # What further bursts add over the horizon beyond ``steady``, when they
+    # keep coming (repeated_bursts).
+    repeated: float = 0.0
 
     @property
     def projected(self) -> float:
-        return self.hp - self.burst - self.steady * self.horizon + self.credit
+        return (self.hp - self.burst - self.repeated -
+                self.steady * self.horizon + self.credit)
 
     @property
     def floor_hp(self) -> float:
@@ -211,7 +242,7 @@ class Outlook:
 
     def detail(self) -> str:
         return (f"hp={self.hp}/{self.maxhp} burst={self.burst} "
-                f"steady={self.steady:.1f}/s credit={self.credit} "
+                f"repeated={self.repeated:.0f} steady={self.steady:.1f}/s credit={self.credit} "
                 f"projected={self.projected:.0f} floor={self.floor_hp:.0f}")
 
 
@@ -226,7 +257,9 @@ def outlook(messages: Iterable[Sequence[Any]], *, now: float, hp: int, maxhp: in
     she can pay for within ``horizon``. Hits of a ``sustained`` hitter (the
     creatures in view, by plain name: a monster's spell line names the
     spell, never the monster) are steady damage, not summed into a burst;
-    the single biggest of them is still a burst."""
+    the single biggest of them is still a burst. Bursts that keep coming
+    (repeated_bursts) count as often as their pace lands them within the
+    horizon; that only ever adds to the damage expected."""
     events = damage_events(messages, now, max(window, BURST_MEMORY_SECONDS))
     keep = {str(name).strip().casefold()[:KIND_CHARACTERS] for name in sustained}
     # A sustained hitter's blows are steady, not summed into a burst, but
@@ -237,9 +270,17 @@ def outlook(messages: Iterable[Sequence[Any]], *, now: float, hp: int, maxhp: in
                      if name in keep and stamp >= now - BURST_MEMORY_SECONDS),
                     default=0),
                 int(known_burst))
+    steady = steady_rate(events, now, window, keep)
+    more, counted = repeated_bursts(
+        [event for event in events if event[2] not in keep], now, float(horizon))
+    # The steady rate already holds a second burst of its window: the
+    # larger of the two readings, never both.
+    rest = (sum(amount for stamp, amount, _ in events if stamp >= now - window) -
+            sum(amount for stamp, amount, _ in counted if stamp >= now - window))
+    repeated = max(0.0, more + (rest / window - steady) * horizon) if more else 0.0
     return Outlook(
         hp=int(hp), maxhp=max(1, int(maxhp)), floor=float(floor), burst=burst,
-        steady=steady_rate(events, now, window, keep), horizon=float(horizon),
+        repeated=repeated, steady=steady, horizon=float(horizon),
         credit=heal_credit(sp=int(sp), heal_cost=int(heal_cost),
                            heal_amount=float(heal_amount), heal_delay=float(heal_delay),
                            potions=potions, horizon=float(horizon), spells=spells),

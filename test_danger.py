@@ -54,6 +54,49 @@ class OutlookTests(unittest.TestCase):
         # she tops up first (heal_first), then rejoins.
         self.assertFalse(view.burst_headroom)
 
+    def test_bursts_that_keep_coming_are_counted_at_their_pace(self):
+        # Live on 2026-12-26, at 62% health: a fire burst of 108 to 123 came
+        # every 5 to 11 s, and the recall was held as if only one more could.
+        fires = [hit(NOW - 10.3, "fire", 114), hit(NOW - 4.4, "fire", 108)]
+        values = dict(hp=450, maxhp=726, sp=0, potions=(28.0, 28.0))
+        view = live_outlook(messages=fires, **values)
+        self.assertEqual((view.burst, view.steady), (114, 0.0))
+        # 5.9 s apart: two more within the 12 s horizon.
+        self.assertAlmostEqual(view.repeated, 222)
+        self.assertFalse(view.survives)
+        self.assertIn("repeated=222", view.detail())
+        # One burst alone, or a scratch besides it, adds none.
+        self.assertEqual(live_outlook().repeated, 0.0)
+        self.assertEqual(live_outlook(messages=fires[:1] + [
+            hit(NOW - 5.0, "fire", 20)]).repeated, 0.0)
+        # They stopped: the pace slows until none is expected.
+        stopped = [hit(NOW - 29.0, "fire", 114), hit(NOW - 23.0, "fire", 108)]
+        self.assertEqual(live_outlook(messages=stopped, **values).repeated, 0.0)
+        # Two in the steady window: never less than that rate's reading.
+        both = [hit(NOW - 6.0, "fire", 114), hit(NOW, "fire", 108)]
+        view = live_outlook(messages=both, **values)
+        self.assertAlmostEqual(view.steady, 108 / 8.0)
+        self.assertAlmostEqual(view.repeated + view.steady * view.horizon, 222)
+        # One burst drawn out by lag is one, and two casters firing close
+        # together once are not expected every second or two.
+        long = [hit(NOW - back, "fire", 63) for back in (3.0, 2.2, 1.4)]
+        self.assertEqual(live_outlook(messages=long).repeated, 0.0)
+        pair = [hit(NOW - 3.0, "fire", 50), hit(NOW - 1.0, "ice", 50)]
+        self.assertAlmostEqual(live_outlook(messages=pair, window=0.5).repeated, 100)
+        # Small hits between them (a guard just killed) do not chain them
+        # into one: more damage never makes her outlook better.
+        guard = [hit(NOW - 9.6 + 1.2 * i, "guard", 10) for i in range(7)]
+        view = live_outlook(messages=sorted(fires + guard), **values)
+        self.assertGreater(view.repeated, 0)
+        self.assertFalse(view.survives)
+        # Nor do scratches just before one burst cut it into two.
+        single = [hit(NOW - 3.5, "rat", 5), hit(NOW - 2.1, "rat", 5),
+                  hit(NOW - 0.7, "fire", 60), hit(NOW - 0.4, "fire", 60)]
+        self.assertEqual(live_outlook(messages=single).repeated, 0.0)
+        # Heals that keep up still hold her there.
+        self.assertTrue(live_outlook(messages=fires, hp=450, maxhp=726, sp=155,
+                                     heal_amount=43.0).survives)
+
     def test_without_heals_the_same_burst_is_real_danger(self):
         view = live_outlook(sp=0, hp=300)
         self.assertEqual(view.credit, 0)

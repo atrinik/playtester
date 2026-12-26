@@ -2352,6 +2352,9 @@ def usable_heal_item(client: AtrinikClient, item: Item,
 # Below this share of her health (or her flee threshold, if lower) under
 # attack, a potion comes before a healing spell (SafetyPolicy.potions_first).
 POTION_FIRST_HEALTH = 0.60
+# A spell heals before a slow device this long after a hit or miss at her:
+# a caster's bursts can be 11 s apart (SafetyPolicy._heal_order).
+QUICK_HEAL_SECONDS = 15.0
 # Hostiles this close to her count as attackers on her (potions_first).
 POTION_FIRST_REACH = 2
 
@@ -2447,15 +2450,25 @@ class SafetyPolicy:
         comes first, saving potions, balms and scrolls, except when it is
         truly critical (potions_first): then the consumables come first,
         since applying one waits for no action timer, while in melee a
-        cast waits for her swing (COMBAT.md, "Heals in melee").
+        cast waits for her swing (COMBAT.md, "Heals in melee"). Hit at
+        within QUICK_HEAL_SECONDS, a spell she can pay for comes before a
+        rod or horn, whose fire holds her action timer about five seconds
+        (its last_grace) for one heal.
         Consumables go by the most health one use restores
         (heal_estimate), so greater healing before minor; otherwise
         inventory order."""
         critical = self.potions_first(client)
+        sp = int(client.state.stats.get("sp", 0) or 0)
+        quick = recent_hostile_contact(client, QUICK_HEAL_SECONDS)
 
-        def rank(item: Item) -> tuple[bool, float]:
+        def slow(item: Item) -> bool:
+            return not (item.item_type == c.TYPE_SPELL and
+                        int(item.extra.get("cost", 0) or 0) <= sp)
+
+        def rank(item: Item) -> tuple[bool, bool, float]:
             consumable = item.item_type in (c.TYPE_POTION, c.TYPE_SCROLL)
             return (consumable != critical,
+                    quick and slow(item),
                     -heal_estimate(item.name) if consumable else 0.0)
 
         return sorted(items, key=rank)
