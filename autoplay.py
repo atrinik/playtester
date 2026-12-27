@@ -35,7 +35,8 @@ from .hunger import food_obsolete
 from .quest_tasks import EscapingDesertedIslandTask
 from .route_blocks import active_subjects, map_subject
 from .tasks import (BotTask, FarmTask, InventoryCapabilityTask, SafetyPolicy,
-                    TaskStatus, recent_hostile_contact, unprepared_for_trips)
+                    TaskStatus, recent_hostile_contact, recent_player_kill,
+                    unprepared_for_trips)
 
 log = logging.getLogger(__name__)
 
@@ -182,7 +183,7 @@ class AutoplayTask(BotTask):
     # After a failed walk home before farming (farm_home_first), she farms
     # from where she stands for this long.
     FARM_HOME_FIRST_RETRY = 15 * 60
-    # A farm circuit with no XP or map change, and no step further
+    # A farm circuit with no XP, kill or map change, and no step further
     # than FARM_STALL_RADIUS squares from where that began, for this long
     # is stuck (_end_stalled_farm): twice the circuit's own no-XP check
     # (FarmCircuitTask.FARM_NO_PROGRESS_SECONDS). Looks further apart than
@@ -998,9 +999,10 @@ class AutoplayTask(BotTask):
 
     async def _end_stalled_farm(self, client: AtrinikClient) -> bool:
         """End a farm circuit that has changed nothing for
-        FARM_STALL_SECONDS: no XP or map change, and no step
+        FARM_STALL_SECONDS: no XP or map change, no kill (weak creatures
+        farmed for their loot pay no XP), and no step
         further than FARM_STALL_RADIUS squares from where that began. No
-        farm, rest, trip or wait is known to do that for 20 minutes. Her
+        farm, fight, rest, trip or wait is known to do that for 20 minutes. Her
         health and mana count for nothing: live, on 2026-12-27, an attacker
         she could not see kept changing them while she stood for 64 minutes.
 
@@ -1037,7 +1039,8 @@ class AutoplayTask(BotTask):
         gap = now - self._stall_seen_at > self.FARM_STALL_GAP_SECONDS
         self._stall_seen_at = now
         if (self._stall_child is not self.child or mark != self._stall_mark or
-                moved or gap):
+                moved or gap or
+                recent_player_kill(client, self.FARM_STALL_GAP_SECONDS)):
             self._stall_child = self.child
             self._stall_mark, self._stall_since = mark, now
             self._stall_anchor = here

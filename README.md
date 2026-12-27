@@ -1525,7 +1525,7 @@ City and never came. Every plan to the Muddy Pit failed, and she stepped
 between the same two squares for an hour.
 
 Autoplay also watches each farm circuit as a whole. After twenty minutes in
-which nothing changes (no XP or map change, and no step more than
+which nothing changes (no XP, kill or map change, and no step more than
 three squares from where that began, so stepping back and forth does not
 count, nor do her health and mana) it runs one more circuit tick under a trace and records
 `autoplay-farm-stall` with the last lines that tick and its farm's tick

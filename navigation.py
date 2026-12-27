@@ -18180,7 +18180,8 @@ class FarmCircuitTask(BotTask):
             self.spot = spot
             self._note_encounter(client, spot)
             return False
-        if busy:
+        if busy and not (farm.patrol_given_up(client) and
+                         self._only_the_unseen_fights(client, farm)):
             return False
         self.legs = desired
         self.spot = spot
@@ -18941,9 +18942,7 @@ class FarmCircuitTask(BotTask):
             farm.restart_sweep()
         if live or busy or self._current_exp > visit.exp:
             visit.active_at, visit.exp = now, self._current_exp
-        if busy and not (farm.patrol_given_up(client) and
-                         self._only_the_unseen_fights(client, farm) and
-                         not self._farm_resting(client, farm)):
+        if busy and not self._may_leave_given_up(client, farm):
             return
         if self._unprepared_hold.holding():
             self._end_visit(client, "unprepared")
@@ -22733,6 +22732,17 @@ class FarmCircuitTask(BotTask):
                 farm.unseen_farm_on(client, time.monotonic()))
 
     @staticmethod
+    def _may_leave_given_up(client: AtrinikClient, farm: FarmTask) -> bool:
+        """Whether she moves on from a farm whose patrol was given up now:
+        with no fight, loot or rest to finish, or none but the blows of one
+        she cannot see (_only_the_unseen_fights), under which no rest she is
+        due ever starts."""
+        return farm.patrol_given_up(client) and (
+            FarmCircuitTask._only_the_unseen_fights(client, farm) or
+            not (FarmCircuitTask._busy_finishing_fight_or_loot(client, farm) or
+                 FarmCircuitTask._farm_resting(client, farm)))
+
+    @staticmethod
     def _busy_reasons(client: AtrinikClient, farm: FarmTask, *,
                       held: bool = False) -> list[str]:
         """What _busy_finishing_fight_or_loot counts as a fight or loot
@@ -24158,10 +24168,8 @@ class FarmCircuitTask(BotTask):
         if self._visit is not None:
             # Its end is _watch_visit's; her spot's checks and dwell wait.
             return
-        if (isinstance(farm, FarmTask) and farm.patrol_given_up(client) and
-                (not self._busy_finishing_fight_or_loot(client, farm) or
-                 self._only_the_unseen_fights(client, farm)) and
-                not self._farm_resting(client, farm) and
+        if (isinstance(farm, FarmTask) and
+                self._may_leave_given_up(client, farm) and
                 not self._unprepared_hold.holding()):
             # As the dwell exit: never mid-fight, mid-loot or mid-rest.
             await self._leave_stalled_patrol(client, farm, level)
