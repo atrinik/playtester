@@ -3179,6 +3179,23 @@ class CorpseLooter:
             self.ignored_tiles = {key for key in self.ignored_tiles
                                   if key[0] == path}
 
+    def wanted(self, client: AtrinikClient, host, contents: list[Item]) -> list[Item]:
+        """What of a corpse's ``contents`` she still takes, one by one."""
+        junk_food = {item.tag for item in obsolete_food(client, contents)}
+        return [item for item in contents
+                if host.loot.wants(item) and item.tag not in junk_food and
+                self.move_attempts.get(item.tag, 0) < 3]
+
+    def unfinished(self, client: AtrinikClient, host, tag: int) -> bool:
+        """Whether a corpse on her square still has loot for her: she is not
+        done with it, or wants something of what is left. What she leaves
+        (obsolete food) stays listed for as long as she stands on it."""
+        contents = [client.state.items[item]
+                    for item in client.state.inventories.get(tag, ())
+                    if item in client.state.items]
+        return bool(contents) and (tag not in self.take_all_done or
+                                   bool(self.wanted(client, host, contents)))
+
     async def loot_here_and_adjacent(self, client: AtrinikClient,
                                      host: Any, *, open_new: bool = True,
                                      step: bool = True) -> bool | None:
@@ -3319,10 +3336,7 @@ class CorpseLooter:
                 # behind (too heavy, say): the open corpse keeps it listed.
                 self.take_all.pop(corpse.tag, None)
                 self.take_all_done.add(corpse.tag)
-            junk_food = {item.tag for item in obsolete_food(client, contents)}
-            wanted = [item for item in contents
-                      if host.loot.wants(item) and item.tag not in junk_food and
-                      self.move_attempts.get(item.tag, 0) < 3]
+            wanted = self.wanted(client, host, contents)
             if wanted:
                 for item in wanted[:5]:
                     await client.move_item(

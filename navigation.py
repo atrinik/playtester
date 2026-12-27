@@ -16797,6 +16797,8 @@ class FarmCircuitTask(BotTask):
         # Apartment containers that said they are full (by square), until
         # when storage tries another one first (_storage_spot).
         self._full_spots: dict[tuple[int, int], float] = {}
+        # When _note_held_patrol may record again.
+        self._held_patrol_note_at = float("-inf")
         # The bow taken out for her training kit (_bow_kit_wants), whose
         # arrows may follow in a later batch.
         self._kit_bow = 0
@@ -22990,6 +22992,22 @@ class FarmCircuitTask(BotTask):
                 FarmCircuitTask._busy_reasons(client, farm) == ["fighting"] and
                 farm.unseen_farm_on(client, time.monotonic()))
 
+    def _note_held_patrol(self, client: AtrinikClient, farm: BotTask | None) -> None:
+        """Say once a minute what keeps her on a farm whose patrol was given
+        up (``patrol-stall-held``): she may stand there for long."""
+        if not isinstance(farm, FarmTask) or not farm.patrol_given_up(client):
+            return
+        record = getattr(client, "record_action", None)
+        if record is None or self.clock() < self._held_patrol_note_at:
+            return
+        self._held_patrol_note_at = self.clock() + 60.0
+        reasons = self._busy_reasons(client, farm)
+        if self._farm_resting(client, farm):
+            reasons.append("resting")
+        if self._unprepared_hold.holding():
+            reasons.append("not prepared to go on")
+        record("patrol-stall-held", ", ".join(reasons) or "nothing named")
+
     @staticmethod
     def _may_leave_given_up(client: AtrinikClient, farm: FarmTask) -> bool:
         """Whether she moves on from a farm whose patrol was given up now:
@@ -23012,7 +23030,7 @@ class FarmCircuitTask(BotTask):
             for _, _, obj in client.state.map.targets(friendly=False))
         corpse_with_contents = any(
             "corpse" in item.name.casefold() and
-            bool(client.state.inventories.get(item.tag))
+            farm._looter.unfinished(client, farm, item.tag)
             for item in client.state.ground)
         ground_corpse_tags = {
             item.tag for item in client.state.ground
@@ -24457,6 +24475,7 @@ class FarmCircuitTask(BotTask):
             # As the dwell exit: never mid-fight, mid-loot or mid-rest.
             await self._leave_stalled_patrol(client, farm, level)
             return
+        self._note_held_patrol(client, farm)
         if (isinstance(farm, FarmTask) and
                 (self._observe_stalled_farm(client, farm) or
                  self._observe_underperforming_spot(client, farm))):

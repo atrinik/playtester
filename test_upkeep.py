@@ -676,6 +676,51 @@ class RepeatedItemTests(unittest.TestCase):
         self.assertIn(("", 0, 0), task._ignored_corpse_tiles)
         self.assertNotIn(80, task._corpse_take_all)
 
+    def test_food_left_in_a_corpse_holds_no_given_up_patrol(self):
+        # Live: up to ten minutes on a corpse in a walled-off corner, 20
+        # times in three days, for food she does not take.
+        for gem, leaves in ((False, True), (True, False)):
+            with self.subTest(gem=gem):
+                client = self.corpse_client(
+                    Item(81, item_type=c.TYPE_FOOD, quality=100, name="white grapes"))
+                client.records = []
+
+                async def nothing(*args, **kwargs):
+                    pass
+                client.clear_actions = client.set_combat = nothing
+                client.record_action = (
+                    lambda action, detail="", **_: client.records.append((action, detail)))
+                client.state.map.path = "/a"
+                graph = WorldGraph()
+                for path in ("/a", "/b"):
+                    graph.nodes[path] = MapNode(path, width=20, height=20)
+                circuit = FarmCircuitTask(graph, [("/a", "rat"), ("/b", "rat")],
+                                          clock=lambda: 1000.0)
+                asyncio.run(circuit.start(client))
+                circuit.child.navigation.complete()
+                circuit.child.status = TaskStatus.RUNNING
+                circuit.child.tick = nothing
+                farm = circuit.child.task
+                asyncio.run(farm.loot_nearby(client))
+                self.assertIn("corpse with contents on the ground",
+                              circuit._busy_reasons(client, farm))
+                farm._corpse_take_all[80] = (0, 0)
+                farm._last_action = 0
+                asyncio.run(farm.loot_nearby(client))
+                self.assertEqual((client.commands, client.moved), ([], []))
+                asyncio.run(circuit.tick(client))
+                self.assertEqual(circuit.leg_index, 0)
+                if gem:
+                    client.state.place_item(Item(82, item_type=c.TYPE_GEM, quality=255,
+                                                 name="gem"), 80)
+                farm.patrol_stalled = True
+                asyncio.run(circuit.tick(client))
+                self.assertEqual(circuit.leg_index, int(leaves))
+                self.assertEqual([detail for action, detail in client.records
+                                  if action == "patrol-stall-held"],
+                                 [] if leaves else ["corpse with contents on the ground"])
+                self.assertEqual("patrol-stall-leave" in dict(client.records), leaves)
+
     def test_without_food_or_where_food_matters_she_takes_all(self):
         gem = Item(82, item_type=c.TYPE_GEM, quality=255, name="gem")
         client = self.corpse_client(gem)

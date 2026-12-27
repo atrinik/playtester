@@ -113,7 +113,9 @@ or kill step therefore ends in the room with most of the step's patrol
 squares, going round through other maps if it must, and she patrols that room
 only. With no way into it the step fails with that reason. So does a step
 whose patrol finds no way to any of its squares for `PATROL_STALL_SECONDS`
-(3 minutes), once no fight, loot or rest is under way.
+(3 minutes), once no fight, loot or rest is under way. Food she leaves in a
+corpse is no loot under way. While something does hold her on a farm whose
+patrol was given up, `patrol-stall-held` names it once a minute.
 
 ## Keys for locked quest doors
 
