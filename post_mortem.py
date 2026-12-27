@@ -214,12 +214,15 @@ def _within(stamp: Any, start: float, end: float) -> bool:
 def build(when: float, path: str, x: int, y: int, vitals: Iterable[list],
           messages: Iterable[tuple], actions: Iterable[dict],
           decisions: Iterable[dict], *, since: float = 0.0,
-          name: str = "", recorded: float | None = None) -> dict[str, Any]:
+          name: str = "", recorded: float | None = None,
+          graph: Any = None) -> dict[str, Any]:
     """The post-mortem of ``name``'s death at ``when`` on ``path`` (x, y).
 
     ``since`` is the previous death: nothing from that earlier life counts.
     ``recorded`` is when the death's own bookkeeping (its death and depletion
     records, written after the notice) ended: records count up to it.
+    ``graph``, the world graph, traces spells to their casters
+    (self_improvement.review_failure).
     """
     # A previous death at or after this one (a clock stepped back, a bad
     # record) bounds nothing: the normal window applies.
@@ -250,7 +253,7 @@ def build(when: float, path: str, x: int, y: int, vitals: Iterable[list],
         [record for record in decisions
          # Decisions stop at the death: work after it never sets the cause.
          if isinstance(record, dict) and _within(record.get("time"), start, booked)],
-        {"time": when, "action": "death", "map": path}, [path])
+        {"time": when, "action": "death", "map": path}, [path], graph=graph)
     texts = [(float(entry[0]), str(entry[-1])) for entry in messages
              if _within(entry[0], start, end)]
     cause, detail = review.cause, review.detail

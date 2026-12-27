@@ -2154,7 +2154,7 @@ class AtrinikClient:
             _after(self.action_history, self._life_marks.get("actions")),
             _after(self.decision_history, self._life_marks.get("decisions")),
             since=previous, name=self.state.player_name or self.config.character,
-            recorded=time.time()))
+            recorded=time.time(), graph=getattr(self, "world_graph", None)))
         if self.metrics is not None and self.post_mortems[-1] is not None:
             self.metrics.death(self.post_mortems[-1].get("cause"))
         # A death in transit: written at once, waiting at most the

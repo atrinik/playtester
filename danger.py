@@ -51,7 +51,7 @@ import time
 from dataclasses import dataclass
 from typing import Any, Callable, Iterable, Sequence
 
-from . import self_improvement
+from . import damage_sources, self_improvement
 from .local_model import (BACKGROUND_GATE, BACKGROUND_MAX_TOKENS,
                           BACKGROUND_TEMPERATURE, BACKGROUND_TIMEOUT,
                           BackgroundGate, NoAnswer, Refused, RetryableError,
@@ -400,7 +400,7 @@ def known_burst(kinds: dict, names: Iterable[str]) -> int:
 
 # -- Lessons between fights (the local model) ---------------------------------
 
-PROMPT_VERSION = "c2"
+PROMPT_VERSION = "c3"
 TACTICS = ("split", "engage", "heal_first")
 # A tactic that holds her back needs a kind that took this share of her
 # health in one burst, or was in a fight that ended in CLOSE_CALLS.
@@ -430,10 +430,14 @@ ERROR_LIMIT = 160
 
 SYSTEM_PROMPT = (
     "You coach a fantasy role-playing game character between fights. You get her "
-    "recent fights as JSON lines: the place, the creature kinds that hit her with "
-    "their hits, their worst burst and the share of her full health it took "
-    "(burst_share), her full health, the outcome (won, retreated, recalled, held, "
-    "died), her lowest health, her mana and the tactic she used. Judge damage by "
+    "recent fights as JSON lines: the place, the creature kinds that hit her (kinds) "
+    "with their hits, the spells and missiles they used (with), their worst burst and "
+    "the share of her full health it took (burst_share), her full health, the outcome "
+    "(won, retreated, recalled, held, died), her lowest health, her mana and the tactic she used. other_damage lists "
+    "what no single creature is known to be behind: a spell or missile, with the "
+    "creatures that may have sent it (from); a trap, sprung on a square, a door or a "
+    "container such as a corpse; or an illness. Those are not creatures: never give "
+    "one a tactic, only a creature that sent it. Judge damage by "
     "burst_share, never by the number alone: under 0.10 is harmless unless many "
     "attack at once (peak_attackers), and a kind she "
     "beats safely needs no tactic or \"engage\". A retreat alone is no danger. "
@@ -473,27 +477,51 @@ def _clean(text: Any, limit: int) -> str:
 
 def fight_note(row: dict[str, Any], messages: Iterable[Sequence[Any]], *,
                area: str = "", tactic: str = "", min_ratio: float | None = None,
-               sp_ratio: float | None = None, maxhp: int = 0) -> dict[str, Any]:
+               sp_ratio: float | None = None, maxhp: int = 0,
+               trace: Callable[[str], damage_sources.Source] | None = None
+               ) -> dict[str, Any]:
     """One fight for the lessons: counts and kinds only (no player's name:
-    the fight recorder never counts a player as an attacker)."""
+    the fight recorder never counts a player as an attacker). With
+    ``trace`` (damage_sources.tracer) only creatures are kinds: a spell or
+    missile counts for the one creature that can have sent it, and any
+    other, a trap and an illness go under ``other_damage``."""
     started, ended = _number(row.get("started")), _number(row.get("ended"))
     events = [event for event in damage_events(messages, ended + 1.0,
                                                max(1.0, ended - started + 2.0))
               if event[0] >= started - 1.0]
-    kinds: dict[str, dict[str, float]] = {}
-    for name in {event[2] for event in events}:
+    kinds: dict[str, dict[str, Any]] = {}
+    others: dict[str, dict[str, Any]] = {}
+    for name in sorted({event[2] for event in events}):
         own = [event for event in events if event[2] == name]
-        kinds[name] = {"hits": len(own), "damage": sum(e[1] for e in own),
-                       "burst": worst_burst(one_hitter(own))[0]}
+        source = trace(name) if trace is not None else damage_sources.Source("")
+        part, who = kinds, name
+        if source.what in (damage_sources.SPELL, damage_sources.MISSILE) and \
+                len(source.casters) == 1:
+            who = source.casters[0][:KIND_CHARACTERS]
+        elif source.what not in ("", damage_sources.CREATURE):
+            part = others
+        entry = part.setdefault(who, {"hits": 0, "damage": 0, "burst": 0})
+        entry["hits"] += len(own)
+        entry["damage"] += sum(e[1] for e in own)
+        entry["burst"] = max(entry["burst"], worst_burst(one_hitter(own))[0])
         if maxhp > 0:
-            kinds[name]["burst_share"] = round(kinds[name]["burst"] / maxhp, 2)
-    top = sorted(kinds.items(), key=lambda item: -item[1]["damage"])[:NOTE_KINDS]
+            entry["burst_share"] = round(entry["burst"] / maxhp, 2)
+        if part is others:
+            entry["what"] = source.what
+            if source.casters:
+                entry["from"] = [caster[:KIND_CHARACTERS] for caster in source.casters]
+        elif who != name:
+            entry.setdefault("with", []).append(name)
+
+    def top(part: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+        return dict(sorted(part.items(), key=lambda item: -item[1]["damage"])[:NOTE_KINDS])
+
     note = {"ended": ended, "place": _clean(area or row.get("map", ""), 80),
             "outcome": _clean(row.get("outcome", ""), 20),
             "seconds": round(_number(row.get("seconds")), 1),
             "peak_attackers": int(_number(row.get("peak_attackers"))),
             "damage": int(_number(row.get("damage_taken"))),
-            "kinds": {name: value for name, value in top}}
+            "kinds": top(kinds), "other_damage": top(others)}
     if maxhp > 0:
         note["full_health"] = int(maxhp)
     if tactic:
@@ -528,6 +556,15 @@ def build_request(model: str, notes: Sequence[dict[str, Any]]) -> dict[str, Any]
     }
 
 
+def _entries(note: dict[str, Any], kind: str) -> list[dict[str, Any]]:
+    """What a fight note holds of ``kind``: its own hits, and each spell or
+    missile it may have sent."""
+    own = (note.get("kinds") or {}).get(kind)
+    return ([own] if own is not None else []) + [
+        entry for entry in (note.get("other_damage") or {}).values()
+        if kind in entry.get("from", ())]
+
+
 def harmless(kind: str, notes: Iterable[dict[str, Any]]) -> bool:
     """Whether every fight with ``kind`` shows it cannot hurt her: known
     bursts under CAUTIOUS_BURST_SHARE of her health, under
@@ -536,8 +573,7 @@ def harmless(kind: str, notes: Iterable[dict[str, Any]]) -> bool:
     Live, on 2026-12-23, the model told her every few minutes to avoid or
     heal before two kinds whose worst burst was 29 of her 614 health: it
     was never told how much health she has."""
-    fights = [(note, note["kinds"][kind]) for note in notes
-              if kind in (note.get("kinds") or {})]
+    fights = [(note, entry) for note in notes for entry in _entries(note, kind)]
     return bool(fights) and all(
         "burst_share" in entry and
         _number(entry["burst_share"]) < CAUTIOUS_BURST_SHARE and
@@ -549,8 +585,9 @@ def harmless(kind: str, notes: Iterable[dict[str, Any]]) -> bool:
 def validate(answer: str, notes: Sequence[dict[str, Any]], now: float
              ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int]:
     """The tactics and line suggestions of an answer that pass, and how
-    many items did not. A tactic's kind must be one of the fights' kinds,
-    and one that holds her back not on a ``harmless`` one;
+    many items did not. A tactic's kind must be one of the fights' kinds or
+    a creature that may have sent a spell or missile, never an effect, a
+    trap or an illness, and one that holds her back not on a ``harmless`` one;
     a line change must be within LINE_DELTA_MAX."""
     try:
         data = json.loads(answer)
@@ -558,7 +595,11 @@ def validate(answer: str, notes: Sequence[dict[str, Any]], now: float
         return [], [], 1
     if not isinstance(data, dict):
         return [], [], 1
-    seen_kinds = {name for note in notes for name in (note.get("kinds") or {})}
+    seen_kinds = {name for note in notes for name in (note.get("kinds") or {})
+                  if not damage_sources.no_creature(name)}
+    seen_kinds |= {name for note in notes
+                   for entry in (note.get("other_damage") or {}).values()
+                   for name in entry.get("from", ())}
     tactics, lines, rejected, kinds = [], [], 0, set()
     for item in (data.get("tactics") if isinstance(data.get("tactics"), list) else [])[:16]:
         kind = _clean(item.get("kind") if isinstance(item, dict) else "",
@@ -587,7 +628,8 @@ def validate(answer: str, notes: Sequence[dict[str, Any]], now: float
 
 def load_lessons(value: Any, now: float | None = None) -> dict[str, Any]:
     """Stored lessons, validated: unexpired tactics (the newest per kind,
-    at most MAX_TACTICS) and the last SUGGESTIONS line suggestions."""
+    at most MAX_TACTICS; none for a spell, a trap or an illness, which older
+    versions kept) and the last SUGGESTIONS line suggestions."""
     now = time.time() if now is None else now
     value = value if isinstance(value, dict) else {}
     tactics: dict[str, dict[str, Any]] = {}
@@ -596,7 +638,8 @@ def load_lessons(value: Any, now: float | None = None) -> dict[str, Any]:
             continue
         kind = _clean(entry.get("kind"), KIND_CHARACTERS).casefold()
         until, at = _number(entry.get("until")), _number(entry.get("at"))
-        if (not kind or entry.get("tactic") not in TACTICS or until <= now or
+        if (not kind or damage_sources.no_creature(kind) or
+                entry.get("tactic") not in TACTICS or until <= now or
                 until - at > TACTIC_SECONDS + 1.0):
             continue
         if kind in tactics and tactics[kind]["at"] > at:

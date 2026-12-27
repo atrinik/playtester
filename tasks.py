@@ -25,7 +25,7 @@ except ModuleNotFoundError:
 
 from . import ailments
 from . import constants as c
-from . import danger, self_improvement
+from . import damage_sources, danger, self_improvement
 from .targeting import select_target, target_set_aside
 from .client import (COIN_VALUES, FIRE_NOT_HERS_MESSAGE,
                      FIRE_RECOVERING_MESSAGE, MAGIC_CAST_TYPES, AtrinikClient,
@@ -295,7 +295,7 @@ def ailment_hit(client: AtrinikClient, text: str,
                 names: list | None = None) -> bool:
     """Whether a "<who> hit you" line is no creature's attack: internal
     damage (her own forces, map hazards), or a hitter named as one of her
-    forces or an authored disease (own_force_names). Live on 2026-12-21 a
+    forces, an authored disease or a trap she sprang (own_force_names). Live on 2026-12-21 a
     parasite's tick every two minutes, at full health, read as hostile
     contact and sent her retreating from a creature eight squares away she
     was not fighting. ``names``: a one-slot list a caller passes to compute
@@ -309,7 +309,7 @@ def ailment_hit(client: AtrinikClient, text: str,
         names = []
     if not names:
         state = client.state
-        names.append(disease_names()
+        names.append(disease_names() | damage_sources.trap_names()
                      if getattr(state, "inventory", None) is None
                      else own_force_names(state))
     return plain(match.group("who")) in names[0]
@@ -16648,10 +16648,11 @@ def disease_names() -> frozenset[str]:
 
 
 def own_force_names(state: Any) -> frozenset[str]:
-    """The folded names damage over time hits her under, which are no
-    attacker: an authored disease (its symptoms carry its name,
-    disease_names) or a force she carries (OWN_FORCE_TYPES)."""
-    return disease_names() | frozenset(
+    """The folded names that hit her but are no attacker: an authored
+    disease (its symptoms carry its name, disease_names), an authored trap
+    or rune she sprang (damage_sources.trap_names) or a force she carries
+    (OWN_FORCE_TYPES)."""
+    return disease_names() | damage_sources.trap_names() | frozenset(
         plain(item.name) for item in state.inventory
         if item.item_type in OWN_FORCE_TYPES and item.name)
 
@@ -16691,7 +16692,9 @@ def fight_view(client: AtrinikClient, recorder: terrain.FightRecorder
             semantic = map_object_semantic(client, obj).casefold()
             ranged = (any(marker in semantic for marker in RANGED_RESIDENT_MARKERS) or
                       any(_same_semantic_identity(identity, semantic) for identity in casters))
-            hostiles.append(terrain.Hostile(m.world_x + x - cx, m.world_y + y - cy, ranged))
+            hostiles.append(terrain.Hostile(
+                m.world_x + x - cx, m.world_y + y - cy, ranged,
+                plain(obj.name or map_object_visual_name(client, obj))))
         return hostiles, players
 
     # Damage over time names its force as the hitter: an authored disease
@@ -16756,9 +16759,14 @@ def learn_from_fight(client: AtrinikClient, row: dict) -> None:
         row, messages,
         area=str(row.get("map", "")).rsplit("/", 1)[-1],
         sp_ratio=(int(state.stats.get("sp", 0) or 0) / sp_max) if sp_max else None,
-        maxhp=maxhp)
-    note["kinds"] = {name: value for name, value in note["kinds"].items()
-                     if authored(name)}
+        maxhp=maxhp,
+        trace=damage_sources.tracer(
+            getattr(client, "world_graph", None), str(row.get("map", "")),
+            [*(row.get("creatures") or ()),
+             *(event[2] for event in danger.damage_events(messages, ended, seconds))]))
+    for part in ("kinds", "other_damage"):
+        note[part] = {name: value for name, value in note[part].items()
+                      if authored(name)}
     lessons.offer(note)
     recorder = getattr(client, "record_action", None)
     for action, detail in lessons.drain():

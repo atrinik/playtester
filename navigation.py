@@ -40,6 +40,7 @@ except ModuleNotFoundError:
 
 from . import ailments
 from . import constants as c
+from . import damage_sources
 from . import dialogue_edges
 from . import farm_visits
 from . import gate_passages
@@ -448,6 +449,9 @@ class MapNode:
     automatic_exits: set[tuple[int, int]] = field(default_factory=set)
     peaceful_identities: set[str] = field(default_factory=set)
     caster_identities: set[str] = field(default_factory=set)
+    # What the map's creatures cast and shoot: the name it strikes under to
+    # the names of its casters (damage_sources.py).
+    damage_sources: dict[str, set[str]] = field(default_factory=dict)
     # The map header's ``pvp 1``: players may attack each other here.
     pvp: bool = False
     # The map header's ``unique 1`` (per-player maps that keep what is
@@ -1107,6 +1111,21 @@ class WorldGraph:
                 base = archetypes.get(obj["arch"], {}).get("attrs", {})
                 obj_type = one(attrs, "type", base.get("type"))
                 name = one(attrs, "name", base.get("name")) or ""
+                if parent is not None and obj_type in (
+                        damage_sources.ABILITY_TYPE, str(c.TYPE_ARROW)):
+                    holder = parent["attrs"]
+                    held_by = archetypes.get(parent["arch"], {}).get("attrs", {})
+                    if one(holder, "monster", held_by.get("monster")) == "1":
+                        caster = plain(str(one(holder, "name", held_by.get("name")) or
+                                           parent["arch"].replace("_", " ")))
+                        strikes = (
+                            damage_sources.ability_hits(
+                                one(attrs, "sp", base.get("sp")),
+                                one(attrs, "hp", base.get("hp")))
+                            if obj_type == damage_sources.ABILITY_TYPE else
+                            {plain(str(name or obj["arch"]))})
+                        for strike in strikes:
+                            node.damage_sources.setdefault(strike, set()).add(caster)
                 x, y = _coord(obj, parent, "x"), _coord(obj, parent, "y")
                 terrain = int(one(attrs, "terrain_type",
                                   base.get("terrain_type")) or 0)
@@ -17224,7 +17243,7 @@ class FarmCircuitTask(BotTask):
             spot_paths.append(str(failure.get("map", "")))
         review = self_improvement.review_failure(
             messages, this_life, failure, spot_paths,
-            monster=self.graph.is_monster)
+            monster=self.graph.is_monster, graph=self.graph)
         # Hits stamped before she entered the death map were taken elsewhere:
         # only damage taken on it makes that map the hazard.
         entered = self._entered_map_at(client, review.map, review.time)

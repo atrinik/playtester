@@ -197,6 +197,7 @@ class Hostile:
     x: int
     y: int
     ranged: bool = False
+    name: str = ""
 
 
 @dataclass(slots=True)
@@ -217,7 +218,7 @@ class FightView:
     # a fight never looks at the creatures in view.
     scan: Callable[[], tuple[Sequence[Hostile], int]] | None = None
     # Hitter names (folded by observations.plain) that are no attacker:
-    # authored diseases and her own carried forces (DAMAGE_OVER_TIME is
+    # authored diseases, traps and her own carried forces (DAMAGE_OVER_TIME is
     # always ignored).
     ignored: frozenset[str] = frozenset()
 
@@ -239,6 +240,9 @@ class Fight:
     hostiles: int = 0
     players: int = 0
     second_attacker: bool = False
+    # The names of the creatures seen during it: who may have cast a spell
+    # that hit her (damage_sources.tracer).
+    seen: set[str] = field(default_factory=set)
     recalled: bool = False
     # The map she fights on now, and the maps tiled to it: crossing a
     # tile seam keeps the fight.
@@ -261,7 +265,7 @@ class Fight:
             "hostiles_in_view": self.hostiles, "players_in_view": self.players,
             "kills": self.kills, "damage_taken": self.damage,
             "seconds": round(max(0.0, ended - self.started), 3),
-            "outcome": outcome,
+            "outcome": outcome, "creatures": sorted(self.seen),
         }
 
 
@@ -407,6 +411,7 @@ class FightRecorder:
         ranged = [hostile for hostile in view.hostiles if hostile.ranged]
         fight.hostiles = max(fight.hostiles, len(view.hostiles))
         fight.ranged = max(fight.ranged, len(ranged))
+        fight.seen.update(hostile.name for hostile in view.hostiles if hostile.name)
         fight.players = max(fight.players, int(view.players))
         if fight.pending_snapshot:
             fight.pending_snapshot = False

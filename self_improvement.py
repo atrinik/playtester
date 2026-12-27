@@ -242,13 +242,37 @@ def peak_individuals(hits: Iterable[tuple],
     return peak
 
 
+def _teller(graph: Any, map_path: str, names: set[str],
+            messages: Iterable[tuple]) -> Callable[[str], str]:
+    """What a review calls each hit's name: itself without a ``graph``.
+    ``messages``: the server's lines of its window, for who was there."""
+    if graph is None:
+        return lambda name: name
+    from . import damage_sources
+    trace = damage_sources.tracer(
+        graph, map_path, names | damage_sources.present_names(messages))
+    told: dict[str, str] = {}
+    for name in names:
+        source = trace(name)
+        if len(source.casters) == 1:
+            told[name] = source.casters[0]
+        elif source.what in ("", damage_sources.CREATURE):
+            told[name] = name
+        else:
+            told[name] = f"{name} ({source.what})"
+    return told.__getitem__
+
+
 def review_failure(messages: Iterable[tuple], decisions: Iterable[dict],
                    failure: dict, spot_paths: Iterable[str], *,
-                   monster: Callable[[str], bool] | None = None) -> FailureReview:
+                   monster: Callable[[str], bool] | None = None,
+                   graph: Any = None) -> FailureReview:
     """Classify a failure from the combat messages and decisions before it.
 
     ``monster`` says which hit names are authored monster kinds, for
-    peak_individuals."""
+    peak_individuals. With the world ``graph``, a spell or missile is told
+    under the creature that can have sent it, and a trap or an illness as
+    what it is (damage_sources.py); the cause is judged as without it."""
     when = float(failure.get("time", 0.0) or 0.0)
     start = when - REVIEW_WINDOW_SECONDS
     # Scanned twice (hits, then starvation): a one-shot iterable must not
@@ -262,10 +286,12 @@ def review_failure(messages: Iterable[tuple], decisions: Iterable[dict],
         hit = parse_hit(text)
         if hit:
             hits.append((stamp, *hit))
+    tell = _teller(graph, str(failure.get("map", "")), {who for _, who, _, _ in hits}, [
+        entry for entry in messages if start <= float(entry[0]) <= when + 2.0])
     attackers: dict[str, int] = {}
     damage_by_type: dict[str, int] = {}
     for _, who, amount, kind in hits:
-        attackers[who] = attackers.get(who, 0) + 1
+        attackers[tell(who)] = attackers.get(tell(who), 0) + 1
         damage_by_type[kind] = damage_by_type.get(kind, 0) + amount
     peak = peak_attackers((stamp, who) for stamp, who, _, _ in hits)
     individuals = peak_individuals(
@@ -290,7 +316,15 @@ def review_failure(messages: Iterable[tuple], decisions: Iterable[dict],
     elif failure_map and failure_map not in set(spot_paths):
         cause, detail = "route", f"failed on {failure_map}, on the way to the spot"
     elif peak >= 2:
-        cause, detail = "pack", f"{peak} attackers at once: " + ", ".join(sorted(attackers))
+        cause = "pack"
+        if len(attackers) >= 2:
+            detail = (f"{min(peak, len(attackers))} attackers at once: " +
+                      ", ".join(sorted(attackers)))
+        else:
+            # One caster under several names: its own and its spells'.
+            only = next(iter(attackers))
+            detail = f"{only}, with " + ", ".join(sorted(
+                {who for _, who, _, _ in hits if who != only}))
     elif starved:
         cause, detail = "resources", "not enough spell points left for the next heal"
     elif top_elemental and damage and top_elemental[1] >= 0.4 * damage:

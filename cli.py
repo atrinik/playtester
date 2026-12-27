@@ -1162,14 +1162,14 @@ def build_chat(client: Any, graph: Any, args: argparse.Namespace) -> Any:
 def authored_tables() -> tuple[Callable[[], Any], ...]:
     """Every table read once from the content and kept: each one reads and
     parses files, which on the event loop is a stall at its first use."""
-    from . import ailments, equipment, quests, tasks
+    from . import ailments, damage_sources, equipment, quests, tasks
     return (
         equipment.archetypes_by_face, equipment.archetype_values_by_face,
         quests.quest_item_names, ailments.disease_costs,
         tasks.equipment_face_catalog, tasks.authored_monster_speeds,
         tasks.authored_cone_immunities, tasks.authored_cone_protections,
         tasks.ordinary_provision_names, tasks.authored_plurals,
-        tasks.disease_names)
+        tasks.disease_names, damage_sources.authored_kinds)
 
 
 def load_authored_tables() -> None:
