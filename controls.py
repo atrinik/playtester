@@ -801,7 +801,8 @@ TOOLS: tuple[Tool, ...] = (
           "apart under 'hypotheses' (label 'hypothesis', parser 'llm/...', with "
           "their confidence), the offline interpreter's unconfirmed guesses; "
           "her world knowledge under 'world' (NPC dialogue, books, signs, "
-          "paintings and item stories she met, newest first, with 'world_counts' "
+          "paintings and item stories she met, and the sights of maps she "
+          "explored, newest first, with 'world_counts' "
           "by kind) and her 'leads' (places, quests and item hints a local "
           "model drew from it, label 'lead'). A row's 'map' is the place it "
           "belongs to; 'read_on' is only where she happened to read or examine "
@@ -812,7 +813,7 @@ TOOLS: tuple[Tool, ...] = (
               "fact_kind": _string("Only facts of this kind (see 'fact_counts')."),
               "fact_limit": _integer("Newest facts to return.", minimum=1, maximum=200),
               "world_kind": _string("Only world knowledge of this kind: npc, book, sign, "
-                                    "painting or item."),
+                                    "painting, item or sight."),
               "world_limit": _integer("Newest world knowledge rows to return.",
                                       minimum=1, maximum=100),
               "lead_limit": _integer("Newest leads to return.", minimum=1, maximum=100),

@@ -73,8 +73,8 @@ two on tablets and one on phones. The cards, in reading order:
 5. **Her journal**: her own pages, one open at a time (see "Her journal"
    below).
 6. **Knowledge and lore**: the same knowledge as cards grouped by kind
-   (leads, journal, quests, NPC dialogue, books, paintings, signs, items,
-   combat lessons, facts and readings), with one search box over all of
+   (leads, journal, quests, NPC dialogue, books, paintings, signs, sights,
+   items, combat lessons, facts and readings), with one search box over all of
    them. Each card says where it was read as "Region · Place".
 7. **Combat**: her danger outlook, the hostiles she rates, her combat
    lessons (tactic, reason and how long it lasts) and her recent deaths.

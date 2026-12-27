@@ -1962,7 +1962,7 @@ function renderMindGuidance() {
 
 // ----- Knowledge: one model for the graph and the cards -----
 const KNOW_KINDS = {
-  region: ["Regions", "region"], place: ["Places", "place"], npc: ["NPC dialogue", "npc"], item: ["Items", "item"], book: ["Books", "book"], painting: ["Paintings", "painting"], sign: ["Signs", "sign"],
+  region: ["Regions", "region"], place: ["Places", "place"], npc: ["NPC dialogue", "npc"], item: ["Items", "item"], book: ["Books", "book"], painting: ["Paintings", "painting"], sign: ["Signs", "sign"], sight: ["Sights", "sight"],
   lead: ["Leads", "lead"], quest: ["Quests", "quest"], lesson: ["Combat lessons", "lesson"], fact: ["Facts", "fact"], reading: ["Readings", "reading"], topic: ["Topics", "topic"],
 };
 const LEAD_KINDS = { item: "Item", place: "Place", npc_need: "Someone needs", quest: "Quest", npc: "NPC" };
@@ -1970,7 +1970,7 @@ const LEAD_KINDS = { item: "Item", place: "Place", npc_need: "Someone needs", qu
 const TOPICS = { people: "People", places: "Places", items: "Items", creatures: "Creatures", quests: "Quests", texts: "Texts" };
 function topicOf(v) {
   if (v.kind === "npc" || (v.kind === "lead" && /^npc/.test(v.leadKind))) return "people";
-  if (v.kind === "place" || v.kind === "region" || (v.kind === "lead" && v.leadKind === "place")) return "places";
+  if (v.kind === "place" || v.kind === "region" || v.kind === "sight" || (v.kind === "lead" && v.leadKind === "place")) return "places";
   if (v.kind === "item" || v.examined || (v.kind === "lead" && v.leadKind === "item")) return "items";
   if (v.kind === "lesson") return "creatures";
   if (v.kind === "quest" || (v.kind === "lead" && v.leadKind === "quest")) return "quests";
@@ -2848,7 +2848,7 @@ function renderGraphDetail() {
 }
 
 // ----- Knowledge and lore: the same nodes as grouped cards -----
-const LORE_ORDER = ["lead", "quest", "npc", "book", "painting", "sign", "item", "lesson", "fact", "reading"];
+const LORE_ORDER = ["lead", "quest", "npc", "book", "painting", "sign", "sight", "item", "lesson", "fact", "reading"];
 const loreOpen = new Set(["lead"]), loreAll = new Set();
 function renderLore() {
   const model = mind.model;

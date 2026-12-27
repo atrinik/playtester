@@ -3,7 +3,7 @@ item stories, kept privately (owner request, 2026-12-20).
 
 **What is kept.** One ``knowledge`` row in her memory (BotMemory) per
 source and text, with where and when she last met it; a repeat only raises
-its seen count. Five kinds:
+its seen count. Six kinds:
 
 - ``npc``: every NPC dialog page she gets (the interface packet's title
   and text), whoever opened it: her errands, quests and curiosity talks;
@@ -16,7 +16,9 @@ its seen count. Five kinds:
 - ``painting``: the text on a painting she looked at (CLIENT_CMD_PAINTING,
   types/painting.c), only once identified;
 - ``item``: the story an authored item's examine tells ("The object has a
-  story:").
+  story:");
+- ``sight``: what she saw when she looked around a map she explored
+  (looking.py).
 
 At most ``CAPS[kind]`` rows a kind; the least recently seen go first.
 
@@ -31,8 +33,8 @@ screens what it sends: a text the screen cannot clean is not kept.
 
 **What belongs to a place** (owner request, 2026-12-22). A row stores
 where she was when she met it, which says where it belongs only for what
-stands there: an NPC, a sign, a magic mouth, a door, gate or lever, or a
-line about the map itself (``FIXED``). An item belongs to a map only when
+stands there: an NPC, a sign, a magic mouth, a door, gate or lever, what
+she saw there, or a line about the map itself (``FIXED``). An item belongs to a map only when
 the content confirms it, wherever she examined it: a key or special drop
 (``AuthoredContent.item_home``). A book, a painting and any other item
 belong to none. ``placed`` decides this when rows are read, so rows kept
@@ -63,9 +65,12 @@ from .observations import ACTIVATOR, normalize, parse_book, text_hash
 log = logging.getLogger(__name__)
 
 NPC, BOOK, SIGN, PAINTING, ITEM = "npc", "book", "sign", "painting", "item"
-KINDS = (NPC, BOOK, SIGN, PAINTING, ITEM)
+SIGHT = "sight"
+# What someone said or wrote: only this is read for leads (leads.py).
+TEXTS = (NPC, BOOK, SIGN, PAINTING, ITEM)
+KINDS = (*TEXTS, SIGHT)
 # Rows kept a kind.
-CAPS = {NPC: 3000, BOOK: 2000, SIGN: 1000, PAINTING: 300, ITEM: 2000}
+CAPS = {NPC: 3000, BOOK: 2000, SIGN: 1000, PAINTING: 300, ITEM: 2000, SIGHT: 1000}
 # Characters kept of a text.
 TEXT_LIMIT = 4000
 # Shortest text worth keeping.
@@ -76,8 +81,9 @@ SAVE_TIMEOUT = 0.25
 SIGN_SOURCES = frozenset({"sign", "magic_mouth"})
 STORY = "The object has a story:"
 # Source kinds that stand where she met them (module docstring): NPCs, the
-# authored map objects, and the server's lines about the map itself.
-FIXED = frozenset({NPC, SIGN, "magic_mouth", "door", "gate", "lever", "system"})
+# authored map objects, what she saw there, and the server's lines about
+# the map itself.
+FIXED = frozenset({NPC, SIGN, SIGHT, "magic_mouth", "door", "gate", "lever", "system"})
 # Items: the story kept here, and a whole examine answer (observations.py).
 EXAMINED = frozenset({ITEM, "examine"})
 # The preambles of the books the server writes itself (readable.c:
@@ -228,6 +234,15 @@ def capture_dialogue(client: Any, title: str, text: str) -> int | None:
     where = _where(client)
     return store(client, Entry(NPC, f"npc:{where['map']}:{name.casefold()}", name, "live",
                                body, **where))
+
+
+def capture_sight(client: Any, path: str, name: str, text: str) -> int | None:
+    """What she saw on a map she looked around (looking.py)."""
+    body = clean(client, text)
+    if body is None:
+        return None
+    return store(client, Entry(SIGHT, f"sight:{path}", clean_name(client, name), "live",
+                               body, map=path, at=time.time()))
 
 
 def book_origin(client: Any, body: str) -> str:

@@ -305,7 +305,7 @@ class _Trip:
         counts = getattr(self.task, "counts", None)
         if not isinstance(counts, dict):
             return None
-        return sum(int(counts.get(name, 0) or 0) for name in ("npcs", "signs", "bookcases"))
+        return sum(int(counts.get(name, 0) or 0) for name in ("npcs", "signs", "bookcases", "looks"))
 
 
 class _Scene:
