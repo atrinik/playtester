@@ -586,13 +586,28 @@ class BowStorageTests(Clocked):
         self.assertEqual(self.wants(Server(skill(1), short_bow(), arrows(90)), *chest), {})
 
     def test_a_second_bow_does_not_take_the_place_of_the_one_put_away(self):
-        circuit = self.circuit()
-        circuit._bow_spot_safe(types.SimpleNamespace())
         chest = (short_bow(50), arrows(254, 52))
-        self.assertEqual(self.wants(Server(skill(5)), *chest, circuit=circuit), {})
+        # Nor on the new circuit autoplay makes after a trip.
+        client = Server(skill(5))
+        self.circuit()._bow_spot_safe(client)
+        self.assertEqual(self.wants(client, *chest), {})
         # Arrows for the bow she still has, yes.
-        self.assertEqual(self.wants(Server(skill(5), short_bow(), arrows(60)), *chest,
-                                    circuit=circuit), {52: 40})
+        client = Server(skill(5), short_bow(), arrows(60))
+        self.circuit()._bow_spot_safe(client)
+        self.assertEqual(self.wants(client, *chest), {52: 40})
+
+    def test_a_plain_training_bow_goes_home_and_is_not_sold(self):
+        for count in (19, 1):
+            client = Server(skill(5), arrows(count, quality=80),
+                            short_bow(name="spruce short bow", quality=80, condition=80))
+            client.state.apartment_storage = [{
+                "name": "spruce long bow", "type": c.TYPE_BOW, "quantity": 1,
+                "quality": 95, "condition": 95, "weight": 1.5, "identified": True,
+                "cursed": False, "magical": False, "required_level": 0, "sets": []}]
+            circuit = self.circuit()
+            self.assertNotIn(BOW, {item.tag for item in circuit._identified_junk(client)})
+            self.assertEqual({item.tag for item in circuit._find_storable(client, False)},
+                             {BOW, ARROWS})
 
     def test_looted_arrows_beyond_the_hundred_go_home(self):
         client = Server(skill(5), short_bow(), arrows(100), arrows(200, 30), arrows(150, 31))

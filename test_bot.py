@@ -21156,6 +21156,12 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
                 book = client.state.items[59]
                 client.state.remove_item(59)
                 self.assertFalse(circuit._needs_junk_sale(client))
+                # So do looted throwing weapons and empty bags.
+                client.state.place_item(Item(90, item_type=c.TYPE_ARROW, quality=80,
+                                             name="throwing dagger"), 7)
+                self.assertIn(90, {item.tag for item in circuit._identified_junk(client)})
+                self.assertFalse(circuit._needs_junk_sale(client))
+                client.state.remove_item(90)
                 for tag in range(80, 80 + circuit.STORE_BATCH - 5):
                     client.state.place_item(Item(
                         tag, item_type=c.TYPE_PEARL, quality=80,

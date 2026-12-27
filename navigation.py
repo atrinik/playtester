@@ -16799,8 +16799,6 @@ class FarmCircuitTask(BotTask):
         self._full_spots: dict[tuple[int, int], float] = {}
         # Those of them that still took small things (_tick_running_service).
         self._small_room: set[tuple[int, int]] = set()
-        # She had her bow training kit this session (_bow_spot_safe).
-        self._bow_trained = False
         # A failed apartment upgrade (_upgrade_due) waits until then.
         self._upgrade_retry_at = 0.0
         # A failed sack purchase or placement (_sack_due) waits until then.
@@ -19078,8 +19076,9 @@ class FarmCircuitTask(BotTask):
         rated, no."""
         rate = getattr(getattr(client, "farm_analyzer", None), "spot_ratings", None)
         rating = (rate(self.spot) if callable(rate) else {}).get("bow")
-        # Asked only with the whole kit in her pack (bow_training_shot).
-        self._bow_trained = True
+        # Asked only with the whole kit in her pack (bow_training_shot). On
+        # the client: autoplay makes a new circuit after most trips.
+        _set_attr(client, "bow_trained", True)
         return bool(rating) and farm_analyzer_plan.encounter_cleared(rating)
 
     def _farm_trip(self, zone: str, target: str, *,
@@ -20709,7 +20708,7 @@ class FarmCircuitTask(BotTask):
             return {}
         wants: dict[int, int] = {}
         if builds.training_bow(state.inventory, level) is None:
-            if self._bow_trained:
+            if getattr(client, "bow_trained", False):
                 return {}       # put away: no other bow takes its place
             bow = builds.training_bow(chest, level)
             if bow is None or bow.weight > room:
@@ -21728,12 +21727,17 @@ class FarmCircuitTask(BotTask):
         what she does not use goes home for later use or is sold), so it
         joins sell_tags, which JunkPolicy sells although preserve() keeps."""
         surplus = self._surplus_equipment(client)
+        # Bow training's bow, also while she has too few arrows for the kit:
+        # it goes home, though a plain one's name reads as junk.
+        archery = builds.training_level(client.state)
+        bow = builds.training_bow(client.state.inventory, archery) if archery else None
         policy = InventoryPolicy(plus_n_effect=live_plus_n_effect(client))
         valuable = {item.tag for item in surplus if policy.preserve(item)}
         return self._junk_policy((item.tag for item in surplus),
                                  sell_tags=self._sell_tags(client) | valuable,
                                  keep_tags=(self._best_tags(client) |
-                                            builds.training_tags(client.state)),
+                                            builds.training_tags(client.state) |
+                                            ({bow.tag} if bow is not None else set())),
                                  plus_n_effect=policy.plus_n_effect)
 
     def _stored_gear(self, client: AtrinikClient) -> list[Item]:
@@ -21871,8 +21875,9 @@ class FarmCircuitTask(BotTask):
     def _needs_junk_sale(self, client: AtrinikClient) -> bool:
         """A sale once STORE_BATCH items wait, she carries much, or she is
         short of the cure. On the cure-funding farm, gems sold only for
-        money (_valuable_sale_tags) do not send her alone until
-        STORE_BATCH stacks wait: each looted gem would otherwise walk her
+        money (_valuable_sale_tags), and throwing weapons and empty bags
+        (tasks.unused_stock), do not send her alone until
+        STORE_BATCH stacks wait: each looted one would otherwise walk her
         to the shop, past the farm's own spacing of trips home
         (CURE_FUNDING_FARM_HOME_SECONDS). They ride along with any other
         junk, and sell at her next break home (cure_funding_farm_home)."""
@@ -21880,7 +21885,8 @@ class FarmCircuitTask(BotTask):
             return False
         junk = self._identified_junk(client)
         if junk and cure_funding_farm(client):
-            funding = self._valuable_sale_tags(client)
+            funding = self._valuable_sale_tags(client) | {
+                item.tag for item in unused_stock(client)}
             if (all(item.tag in funding for item in junk) and
                     len(junk) < self.STORE_BATCH):
                 return False
