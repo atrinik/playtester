@@ -295,7 +295,7 @@ def ailment_hit(client: AtrinikClient, text: str,
                 names: list | None = None) -> bool:
     """Whether a "<who> hit you" line is no creature's attack: internal
     damage (her own forces, map hazards), or a hitter named as one of her
-    forces, an authored disease or a trap she sprang (own_force_names). Live on 2026-12-21 a
+    forces or an authored disease (own_force_names). Live on 2026-12-21 a
     parasite's tick every two minutes, at full health, read as hostile
     contact and sent her retreating from a creature eight squares away she
     was not fighting. ``names``: a one-slot list a caller passes to compute
@@ -309,7 +309,7 @@ def ailment_hit(client: AtrinikClient, text: str,
         names = []
     if not names:
         state = client.state
-        names.append(disease_names() | damage_sources.trap_names()
+        names.append(disease_names()
                      if getattr(state, "inventory", None) is None
                      else own_force_names(state))
     return plain(match.group("who")) in names[0]
@@ -16648,11 +16648,10 @@ def disease_names() -> frozenset[str]:
 
 
 def own_force_names(state: Any) -> frozenset[str]:
-    """The folded names that hit her but are no attacker: an authored
-    disease (its symptoms carry its name, disease_names), an authored trap
-    or rune she sprang (damage_sources.trap_names) or a force she carries
-    (OWN_FORCE_TYPES)."""
-    return disease_names() | damage_sources.trap_names() | frozenset(
+    """The folded names damage over time hits her under, which are no
+    attacker: an authored disease (its symptoms carry its name,
+    disease_names) or a force she carries (OWN_FORCE_TYPES)."""
+    return disease_names() | frozenset(
         plain(item.name) for item in state.inventory
         if item.item_type in OWN_FORCE_TYPES and item.name)
 

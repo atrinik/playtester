@@ -68987,7 +68987,7 @@ from .test_danger import (FightNoteTests, LearnedKindsTests,  # noqa: E402,F401
 # What hit her: creatures, their spells, traps, illnesses (damage_sources.py).
 from .test_damage_sources import (AuthoredContentTests, FightNoteSourceTests,  # noqa: E402,F401
                                   LearnFromFightTests, ReviewSourceTests,
-                                  TracerTests, TrapContactTests)
+                                  TracerTests, TrapSafetyTests)
 
 # The Mind page's knowledge graph (test_mind_graph.py).
 from .test_mind_graph import (MindGraphTests, MindLibraryTests,  # noqa: E402,F401

@@ -125,6 +125,12 @@ class ReviewSourceTests(Authored):
             told = self.review([hit(NOW - 1, "flame", 90), (NOW, 0, "", line)], graph)
             self.assertEqual(told.attackers, {"witch": 1}, line)
 
+    def test_a_capitalised_caster_is_one_attacker(self):
+        told = self.review([hit(NOW - 2, "Grand Seer", 9), hit(NOW - 1, "flame", 90)],
+                           world(m={"flame": {"grand seer"}}))
+        self.assertEqual(told.attackers, {"Grand Seer": 2})
+        self.assertEqual(told.detail, "Grand Seer, with flame")
+
     def test_a_trap_is_told_as_one(self):
         told = self.review([hit(NOW - 1, "glyph", 300)], world(m={}))
         self.assertEqual(told.attackers, {"glyph (trap)": 1})
@@ -156,14 +162,30 @@ class LearnFromFightTests(Authored):
         self.assertEqual(client.state.combat_kinds["@m"]["burst"], 200)
 
 
-class TrapContactTests(Authored):
-    def test_a_sprung_trap_is_no_attacker(self):
-        client = types.SimpleNamespace(state=types.SimpleNamespace(
-            inventory=[], messages=[hit(time.time(), "glyph", 200)]))
-        self.assertFalse(tasks.recent_hostile_contact(client))
-        self.assertEqual(tasks.recent_hostile_attackers(client), set())
-        client.state.messages.append(hit(time.time(), "flame", 20))
+class TrapSafetyTests(Authored):
+    """Telling a trap as one loosens nothing."""
+
+    def test_a_trap_alone_is_still_contact_and_teaches_its_burst(self):
+        client = types.SimpleNamespace(
+            world_graph=world(m={}), authored_content=types.SimpleNamespace(names={"glyph"}),
+            state=types.SimpleNamespace(
+                player_name="Sera", stats={"maxhp": 500}, combat_kinds={}, inventory=[],
+                messages=[hit(time.time(), "glyph", 300)]))
         self.assertTrue(tasks.recent_hostile_contact(client))
+        self.assertNotIn("glyph", tasks.own_force_names(client.state))
+        recorder = tasks.terrain.FightRecorder()
+        now = time.time()
+
+        def view(at, messages):
+            return tasks.terrain.FightView(
+                now=at, character="Sera", map="m", x=1, y=1, node=None, messages=messages,
+                ignored=tasks.own_force_names(client.state))
+
+        recorder.observe(view(now, client.state.messages))
+        row, = recorder.observe(view(now + tasks.terrain.QUIET_SECONDS + 1, []))
+        tasks.learn_from_fight(client, row)
+        self.assertEqual({name: entry["burst"] for name, entry in client.state.combat_kinds.items()},
+                         {"glyph": 300, "@m": 300})
 
 
 class AuthoredContentTests(unittest.TestCase):
@@ -177,7 +199,7 @@ class AuthoredContentTests(unittest.TestCase):
                            ("asteroid", SPELL), ("cause light wounds", SPELL),
                            ("arrow", MISSILE), ("rune of fire", TRAP),
                            ("poison needle", TRAP), ("poison", AILMENT),
-                           ("tapeworms", AILMENT)):
+                           ("tapeworms", AILMENT), ("falling", damage_sources.HAZARD)):
             self.assertEqual(kinds.get(name), kind, name)
         self.assertNotIn("ghoul", kinds)
         self.assertTrue(set(name for names in damage_sources.SPELL_HITS.values()

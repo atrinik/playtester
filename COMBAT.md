@@ -2878,10 +2878,9 @@ The rules (`danger.py`, `tasks.FarmTask`):
   in that fight, else one of that map or the maps tiled to it. With several
   candidates the note names them (`other_damage`, `from`), and any may get
   a tactic. A trap or rune, on a square, a door or a container such as a
-  corpse, is told as a trap; it is no attacker, so springing one starts no
-  fight and reads as no hostile contact (`own_force_names`). Her health
-  lines, outlook, learned bursts and the cause a failure is filed under
-  still count every hit as before.
+  corpse, is told as a trap. This changes only what she tells and learns
+  tactics from: her health lines, outlook, learned bursts, hostile contact
+  and the cause a failure is filed under still count every hit as before.
 
 Accepted limits: the heal credit assumes she heals rather than casts
 during the horizon (the outlook decides whether she recalls, not what

@@ -9,8 +9,8 @@ carry which spells and missiles (navigation's ``MapNode.damage_sources``),
 so a spell is traced to who can cast it there.
 
 Only what she reads about her fights uses this (her lessons, failure
-reviews and post-mortems), and that a sprung trap is no attacker. Her
-outlook and her recall rules count every hit, whatever its source.
+reviews and post-mortems). Her outlook, her recall rules and what counts
+as hostile contact go by every hit, whatever its source.
 """
 
 from __future__ import annotations
@@ -25,8 +25,10 @@ from .observations import plain
 
 log = logging.getLogger(__name__)
 
-CREATURE, SPELL, MISSILE, TRAP, AILMENT = (
-    "creature", "spell", "missile", "trap", "ailment")
+CREATURE, SPELL, MISSILE, TRAP, AILMENT, HAZARD = (
+    "creature", "spell", "missile", "trap", "ailment", "hazard")
+# Cones nobody casts: a fall (attack.c) and a map's own harm.
+HAZARDS = frozenset({"falling", "damager"})
 _KIND_OF_TYPE = {
     # Bullets, bolts and cones, and the spells themselves.
     "2": SPELL, "12": SPELL, "88": SPELL, str(c.TYPE_SPELL): SPELL,
@@ -85,13 +87,8 @@ def authored_kinds() -> dict[str, str]:
         if str(attrs.get("monster", "0")).strip() == "1":
             creatures.add(name)
         elif (kind := _KIND_OF_TYPE.get(str(attrs.get("type", "")).strip())):
-            kinds.setdefault(name, kind)
+            kinds.setdefault(name, HAZARD if name in HAZARDS else kind)
     return {name: kind for name, kind in kinds.items() if name not in creatures}
-
-
-def trap_names() -> frozenset[str]:
-    """The folded names of the authored traps and runes."""
-    return frozenset(name for name, kind in authored_kinds().items() if kind == TRAP)
 
 
 def no_creature(name: str) -> bool:

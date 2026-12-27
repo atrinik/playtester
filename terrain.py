@@ -218,7 +218,7 @@ class FightView:
     # a fight never looks at the creatures in view.
     scan: Callable[[], tuple[Sequence[Hostile], int]] | None = None
     # Hitter names (folded by observations.plain) that are no attacker:
-    # authored diseases, traps and her own carried forces (DAMAGE_OVER_TIME is
+    # authored diseases and her own carried forces (DAMAGE_OVER_TIME is
     # always ignored).
     ignored: frozenset[str] = frozenset()
 

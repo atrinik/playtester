@@ -252,10 +252,12 @@ def _teller(graph: Any, map_path: str, names: set[str],
     trace = damage_sources.tracer(
         graph, map_path, names | damage_sources.present_names(messages))
     told: dict[str, str] = {}
+    # A caster is told as its own hits name it.
+    written = {damage_sources.plain(name): name for name in names}
     for name in names:
         source = trace(name)
         if len(source.casters) == 1:
-            told[name] = source.casters[0]
+            told[name] = written.get(source.casters[0], source.casters[0])
         elif source.what in ("", damage_sources.CREATURE):
             told[name] = name
         else:

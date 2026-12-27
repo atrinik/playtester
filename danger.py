@@ -436,7 +436,7 @@ SYSTEM_PROMPT = (
     "(won, retreated, recalled, held, died), her lowest health, her mana and the tactic she used. other_damage lists "
     "what no single creature is known to be behind: a spell or missile, with the "
     "creatures that may have sent it (from); a trap, sprung on a square, a door or a "
-    "container such as a corpse; or an illness. Those are not creatures: never give "
+    "container such as a corpse; a hazard of the place; or an illness. Those are not creatures: never give "
     "one a tactic, only a creature that sent it. Judge damage by "
     "burst_share, never by the number alone: under 0.10 is harmless unless many "
     "attack at once (peak_attackers), and a kind she "
