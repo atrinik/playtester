@@ -16797,6 +16797,9 @@ class FarmCircuitTask(BotTask):
         # Apartment containers that said they are full (by square), until
         # when storage tries another one first (_storage_spot).
         self._full_spots: dict[tuple[int, int], float] = {}
+        # The bow taken out for her training kit (_bow_kit_wants), whose
+        # arrows may follow in a later batch.
+        self._kit_bow = 0
         # Those of them that still took small things (_tick_running_service).
         self._small_room: set[tuple[int, int]] = set()
         # A failed apartment upgrade (_upgrade_due) waits until then.
@@ -20707,12 +20710,14 @@ class FarmCircuitTask(BotTask):
         if not level:
             return {}
         wants: dict[int, int] = {}
-        # A carried bow is hers when it is her kit's, or beats those at home;
+        # A carried bow is hers when it is her kit's (or was just taken out
+        # for it), or beats those at home;
         # else a looted spare for the next sale.
         kept = {bow.tag for bow in (self._training_bow(client, chest),
                                     self._training_bow(client)) if bow is not None}
         carried_bow = builds.training_bow(state.inventory, level)
         if carried_bow is None or not (builds.training_tags(state) or
+                                       carried_bow.tag == self._kit_bow or
                                        kept == {carried_bow.tag}):
             if getattr(client, "bow_trained", False):
                 return {}       # put away: no other bow takes its place
@@ -20720,6 +20725,7 @@ class FarmCircuitTask(BotTask):
             if bow is None or bow.weight > room:
                 return {}
             wants[bow.tag] = 1
+            self._kit_bow = bow.tag
             room -= bow.weight
         carried = sum(max(1, item.quantity)
                       for item in builds.training_arrows(state.inventory, level))

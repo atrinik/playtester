@@ -604,12 +604,22 @@ class BowStorageTests(Clocked):
             client.bow_trained = trained
             self.assertEqual(self.wants(client, *chest), taken)
         # Nor when the better one lies in another container.
-        client = Server(skill(5), dataclasses.replace(spare))
-        client.state.apartment_storage = [{
+        stored = [{
             "name": "short bow +4", "type": c.TYPE_BOW, "quantity": 1, "quality": 90,
             "condition": 90, "weight": 1.3, "identified": True, "cursed": False,
             "magical": True, "required_level": 0, "sets": []}]
+        client = Server(skill(5), dataclasses.replace(spare))
+        client.state.apartment_storage = stored
         self.assertEqual(self.wants(client, arrows(254, 52)), {})
+        # The one she just took out for her kit is hers before its arrows
+        # come, in a later batch: another as good stays.
+        client, circuit = Server(skill(5)), self.circuit()
+        self.assertEqual(self.wants(client, *chest, short_bow(51), circuit=circuit),
+                         {50: 1, 52: 100})
+        client.state.place_item(client.state.items[50], ME)
+        client.state.apartment_storage = stored
+        self.assertEqual(self.wants(client, short_bow(51), arrows(254, 52),
+                                    circuit=circuit), {52: 100})
         # The kit she is using is topped up, whatever lies at home.
         client = Server(skill(5), dataclasses.replace(spare), arrows(60))
         client.bow_trained = True
