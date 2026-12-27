@@ -9009,7 +9009,7 @@ class NavigateThenTask(BotTask):
     @classmethod
     def outclassed_in(cls, client: AtrinikClient, threats, *, graph,
                       futile: Callable[[Any], bool] | None = None,
-                      packs: bool = True) -> set[int]:
+                      packs: bool = True, gap: int | None = None) -> set[int]:
         """Threats far below her level, by the authored levels of ``graph``.
 
         One is outclassed when its authored level (the world graph's, for
@@ -9024,7 +9024,9 @@ class NavigateThenTask(BotTask):
         a pack her spell cannot hurt is passed as its members are).
         With ``packs`` False, that pack rule is skipped: each is judged
         alone (the emergency recall's FarmTask.weak_threat_count, where
-        the damage she takes judges a pack).
+        the damage she takes judges a pack). ``gap``: another distance than
+        OUTCLASSED_LEVEL_GAP; at -1, all that cannot be above her level (bow
+        training).
         Live (2026-11-24, the Old Outpost): Sera at level 37 shuffled for
         14 minutes between two squares beside four level 16 lava golems,
         and stood boxed in beside two level 17 stone giants, combat off,
@@ -9033,7 +9035,8 @@ class NavigateThenTask(BotTask):
         """
         player_level = int(client.state.stats.get("level", 0) or 0)
         resolver = getattr(graph, "highest_level", None)
-        if resolver is None or player_level <= cls.OUTCLASSED_LEVEL_GAP:
+        gap = cls.OUTCLASSED_LEVEL_GAP if gap is None else gap
+        if resolver is None or player_level <= gap:
             return set()
         m = client.state.map
         node = getattr(graph, "nodes", {}).get(m.path)
@@ -9047,7 +9050,7 @@ class NavigateThenTask(BotTask):
                  WorldGraph._semantic_name(visual)} & casters):
                 continue
             level = resolver(obj.name, visual, map_path=m.path)
-            if 0 < level < player_level - cls.OUTCLASSED_LEVEL_GAP:
+            if 0 < level < player_level - gap:
                 outclassed.add(obj.target_id)
         pack = [threat for threat in threats
                 if threat[0] <= 4 and threat[3].target_id in outclassed]

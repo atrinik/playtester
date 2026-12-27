@@ -10585,6 +10585,8 @@ class FarmTask(BotTask):
     BOW_RANGE = 9
     BOW_APPLY_SECONDS = 3.0
     BOW_REFUSED_SECONDS = 600.0
+    # How often the same reason not to shoot is recorded (_no_bow).
+    BOW_REASON_SECONDS = 1800.0
     # A held bow not used for this long goes away; a fight not shot at for
     # BOW_FIGHT_GAP_SECONDS is over.
     BOW_IDLE_SECONDS = 3.0
@@ -10618,9 +10620,9 @@ class FarmTask(BotTask):
         fight here (graded_build) and no spell trains; she carries the kit
         (builds.training_kit); her health is above her heal line; her
         recall rod can fire here, and no recall is open or in flight; and
-        exactly one hostile is in view, clearly weaker than her and no
-        caster (weak_threat_count), within BOW_RANGE with a clear flight
-        path, on a square its corpse can be reached on."""
+        exactly one hostile is in view, no caster and never above her level,
+        whatever its spawn rolled (outclassed_ids), within BOW_RANGE with a
+        clear flight path, on a square its corpse can be reached on."""
         from . import agenda, builds
         now = time.monotonic()
         if (self.bow_spot_safe is None or now < self._bow_refused_until or
@@ -10643,7 +10645,6 @@ class FarmTask(BotTask):
         if (not 1 <= distance <= self.BOW_RANGE or
                 now < self._bow_given_up.get(obj.target_id, 0.0) or
                 not self.within_farm_map(client, x, y) or
-                self.weak_threat_count(client, [entry]) != 1 or
                 not self.target_tile_walkable(client, x, y) or
                 not self.bullet_ray_clear(client, x, y, obj.target_id)):
             return None
@@ -10656,10 +10657,29 @@ class FarmTask(BotTask):
         kit = (builds.training_kit(client.state, least=1)
                if fight is not None and fight.target_id == obj.target_id
                else builds.training_kit(client.state))
-        if (kit is None or not agenda.ready_rod(client) or spell_blocked_here(client) or
-                not self.bow_spot_safe(client)):
+        if kit is None:
             return None
+        if self.outclassed_ids is None or obj.target_id not in self.outclassed_ids(
+                client, [entry], packs=False, gap=-1):
+            return self._no_bow(client, f"{obj.name} may be above her level or casts")
+        if not agenda.ready_rod(client) or spell_blocked_here(client):
+            return self._no_bow(client, "no recall by rod here")
+        if not self.bow_spot_safe(client):
+            return self._no_bow(client, "her spot is not rated safe with the bow")
         return BowShot(distance, x, y, obj, direction, kit[0], kit[1][0])
+
+    def _no_bow(self, client: AtrinikClient, why: str) -> None:
+        """Say why she leaves the bow she carries alone (``bow-training-no``),
+        each reason once in BOW_REASON_SECONDS."""
+        said = getattr(client, "bow_reasons_said", None)
+        if not isinstance(said, dict):
+            said = {}
+            _set_client(client, "bow_reasons_said", said)
+        now = time.monotonic()
+        recorder = getattr(client, "record_action", None)
+        if recorder is not None and now - said.get(why, float("-inf")) >= self.BOW_REASON_SECONDS:
+            said[why] = now
+            recorder("bow-training-no", why)
 
     async def keep_bow_training(self, client: AtrinikClient, shot: BowShot | None,
                                 now: float) -> None:

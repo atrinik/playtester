@@ -3,6 +3,7 @@ recall it must never get in the way of (docs/AUTOPLAY.md, "Bow training")."""
 
 import asyncio
 import dataclasses
+import functools
 import time
 import types
 import unittest
@@ -10,7 +11,7 @@ from unittest import mock
 
 from . import builds, constants as c, farm_analyzer
 from .model import GameState, Item, MapObject, MapState
-from .navigation import FarmCircuitTask, MapNode, WorldGraph
+from .navigation import FarmCircuitTask, MapNode, NavigateThenTask, WorldGraph
 from .tasks import (FarmTask, RetrieveItemsTask, TaskStatus, caster_combat_hold,
                     recall_open)
 
@@ -247,7 +248,7 @@ class BowFarmTests(Clocked):
         farm = FarmTask(zone="/farm", patrol=[], allow_launchers=False)
         farm.map_node = node = MapNode("/farm", width=48, height=48)
         node.terrain = {(x, y): 1 for x in range(48) for y in range(48)}
-        farm.outclassed_ids = lambda client, threats, futile=None, packs=True: {
+        farm.outclassed_ids = lambda client, threats, futile=None, packs=True, gap=10: {
             entry[3].target_id for entry in threats if entry[3].name == "old wolf"}
         farm.passers_by = lambda client, threats: ({}, None)
         farm.bow_spot_safe = lambda client: safe
@@ -341,6 +342,57 @@ class BowFarmTests(Clocked):
             client, farm = self.farm()
             self.assertIsNone(farm.bow_training_shot(client, farm.safety.heal_below))
             self.assertIsNotNone(farm.bow_training_shot(client, farm.safety.heal_below + 0.01))
+
+    def test_she_shoots_what_cannot_be_above_her_level(self):
+        # Live: every farm's spawns could roll more than ten levels below
+        # her or higher, so she carried the bow and never shot.
+        for name, difficulty, level, shoots in (
+                ("the highest roll is her level", 53, 70, True),
+                ("the highest roll is one above", 54, 70, False),
+                ("as authored", 0, 70, True), ("authored above her", 0, 59, False)):
+            with self.subTest(name):
+                client, farm = self.farm(level=level)
+                graph = WorldGraph()
+                graph.nodes["/farm"] = node = farm.map_node
+                node.difficulty = difficulty
+                graph.monster_levels = {"old wolf": 60}
+                if difficulty:
+                    graph.map_rerolled_monsters = {"/farm": {"old wolf"}}
+                farm.outclassed_ids = functools.partial(
+                    NavigateThenTask.outclassed_in, graph=graph)
+                self.assertEqual(farm.bow_training_shot(client, 1.0) is not None, shoots)
+                # What counts as weak elsewhere is as before.
+                entry = next((5, x, y, obj) for x, y, obj in
+                             client.state.map.targets(friendly=False))
+                self.assertEqual(farm.weak_threat_count(client, [entry]), 0)
+        with self.subTest("she says why, once in half an hour"):
+            for reason, more, change in (
+                    ("old wolf may be above her level or casts", {},
+                     lambda farm: setattr(farm, "outclassed_ids", lambda *a, **k: set())),
+                    ("no recall by rod here", {"items": (
+                        short_bow(), arrows(), skill(5))}, lambda farm: None),
+                    ("her spot is not rated safe with the bow", {"safe": False},
+                     lambda farm: None)):
+                client, farm = self.farm(*more.pop("items", ()), **more)
+                change(farm)
+                for wait in (0, 10, 1800):
+                    self.now += wait
+                    self.assertIsNone(farm.bow_training_shot(client, 1.0))
+                self.assertEqual(client.said("bow-training-no"), [reason] * 2)
+            client, farm = self.farm(arrows(), recall_rod(), skill(5), safe=False)
+            self.assertIsNone(farm.bow_training_shot(client, 1.0))
+            self.assertEqual(client.said("bow-training-no"), [])
+        with self.subTest("a caster of the map"):
+            client, farm = self.farm(level=90)
+            graph = WorldGraph()
+            graph.nodes["/farm"] = farm.map_node
+            graph.monster_levels = {"old wolf": 60}
+            farm.outclassed_ids = functools.partial(
+                NavigateThenTask.outclassed_in, graph=graph)
+            self.assertIsNotNone(farm.bow_training_shot(client, 1.0))
+            with mock.patch("%s.area_caster_identities" % NavigateThenTask.__module__,
+                            lambda node, near: {"old wolf"}):
+                self.assertIsNone(farm.bow_training_shot(client, 1.0))
 
     def test_a_shot_needs_the_target_within_nine_squares(self):
         client, farm = self.farm()

@@ -222,8 +222,9 @@ kills with a short bow, for the archery experience, until bow archery 40
 no control of its own. A bow kill is slow: at archery 1 about three minutes.
 
 - **When she shoots.** All of this must hold, checked every tick: exactly one
-  hostile in view, more than 10 levels below her and no caster, within 9
-  squares with a clear flight path; her health above her heal line; her rod of
+  hostile in view, no caster and not above her level at the highest its spawn
+  can roll (owner decision, 2026-12-27; at more than 10 levels below her, no
+  farm she had was open to it), within 9 squares with a clear flight path; her health above her heal line; her rod of
   recall ready and no recall readied, sent or on its way; a short bow and at
   least 20 arrows she carries, identified, paid for, neither cursed nor damned
   and within her archery level; and her spot within the encounter limits
@@ -259,7 +260,9 @@ the spot's measured XP.
 Decisions: one `bow-training` record per kill or give-up, with the result
 (`killed` only by an arrow, else `finished without the bow`), her
 archery level, shots, seconds, health lost, distance and the target's lowest
-health.
+health. With a lone hostile in range and the kit in her pack, `bow-training-no`
+says why she does not shoot: its level or spells, no recall by rod, or a spot
+not rated safe with the bow; each reason at most every half hour.
 
 ## Failures and deaths
 
