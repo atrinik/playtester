@@ -596,6 +596,25 @@ class BowStorageTests(Clocked):
         self.circuit()._bow_spot_safe(client)
         self.assertEqual(self.wants(client, *chest), {52: 40})
 
+    def test_a_looted_spare_bow_does_not_become_her_kit(self):
+        chest = (short_bow(50), arrows(254, 52))
+        spare = short_bow(name="spruce short bow", quality=80, condition=80)
+        for trained, taken in ((False, {50: 1, 52: 100}), (True, {})):
+            client = Server(skill(5), dataclasses.replace(spare))
+            client.bow_trained = trained
+            self.assertEqual(self.wants(client, *chest), taken)
+        # Nor when the better one lies in another container.
+        client = Server(skill(5), dataclasses.replace(spare))
+        client.state.apartment_storage = [{
+            "name": "short bow +4", "type": c.TYPE_BOW, "quantity": 1, "quality": 90,
+            "condition": 90, "weight": 1.3, "identified": True, "cursed": False,
+            "magical": True, "required_level": 0, "sets": []}]
+        self.assertEqual(self.wants(client, arrows(254, 52)), {})
+        # The kit she is using is topped up, whatever lies at home.
+        client = Server(skill(5), dataclasses.replace(spare), arrows(60))
+        client.bow_trained = True
+        self.assertEqual(self.wants(client, *chest), {52: 40})
+
     def test_a_plain_training_bow_goes_home_and_is_not_sold(self):
         for count in (19, 1):
             client = Server(skill(5), arrows(count, quality=80),

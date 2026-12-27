@@ -20707,7 +20707,13 @@ class FarmCircuitTask(BotTask):
         if not level:
             return {}
         wants: dict[int, int] = {}
-        if builds.training_bow(state.inventory, level) is None:
+        # A carried bow is hers when it is her kit's, or beats those at home;
+        # else a looted spare for the next sale.
+        kept = {bow.tag for bow in (self._training_bow(client, chest),
+                                    self._training_bow(client)) if bow is not None}
+        carried_bow = builds.training_bow(state.inventory, level)
+        if carried_bow is None or not (builds.training_tags(state) or
+                                       kept == {carried_bow.tag}):
             if getattr(client, "bow_trained", False):
                 return {}       # put away: no other bow takes its place
             bow = builds.training_bow(chest, level)
