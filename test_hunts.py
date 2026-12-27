@@ -323,6 +323,16 @@ class HuntTests(unittest.TestCase):
         self.run_for(20, last_hit)
         self.assertEqual((self.task.result, self.task.tally["visits"]), ("killed it", 1))
 
+    def test_a_minute_without_a_clear_shot_ends_it_outside(self):
+        with mock.patch.object(type(self.task.task), "aimed_fire_direction",
+                               lambda *_: None):
+            self.run_for(59)
+            self.assertEqual(self.did("hunt-leave"), [])
+            self.run_for(10)
+        self.assertEqual((self.task.status, self.task.error),
+                         (TaskStatus.FAILED, "no clear shot for a minute"))
+        self.assertEqual(self.at[0], CAVE)
+
     def test_a_kill_counts_with_the_way_out_blocked(self):
         self.dragon["hp"] = 100
         self.after_bolt = lambda: self.others.append(
