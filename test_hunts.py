@@ -62,10 +62,12 @@ class DoorTests(unittest.TestCase):
         self.assertEqual(hunts.doors(world(wyrm(12, 10, rerolled=True))), ())
 
     def test_no_bolt_crosses_another_ones_body(self):
-        # A second one beside the straight line, its body in it.
-        graph = world(wyrm(13, 10), wyrm(10, 14))
-        door = next(door for door in hunts.doors(graph) if door.spawn[1] == 13)
-        other = {(10, 14), (11, 14), (10, 15), (11, 15)}
+        # Alone, the target is shot from 6,10; the second one's body lies there.
+        alone, = hunts.doors(world(wyrm(13, 10)))
+        door = next(door for door in hunts.doors(world(wyrm(13, 10), wyrm(10, 11)))
+                    if door.spawn[1] == 13)
+        self.assertNotEqual(door.square, alone.square)
+        other = {(10, 11), (11, 11), (10, 12), (11, 12)}
         from .tasks import FarmTask, ray_split
         for x, y in ((13, 10), (14, 10), (13, 11), (14, 11)):
             before, _ = ray_split(x - door.square[0], y - door.square[1], FarmTask.BULLET_RANGE)
@@ -195,6 +197,7 @@ class HuntTests(unittest.TestCase):
         self.assertEqual((self.task.status, self.task.result), (TaskStatus.COMPLETE, "killed it"))
         self.assertEqual(self.at[0], CAVE)
         self.assertEqual(len(self.did("lone-bolt")), 6)
+        self.assertEqual(self.did("hunt-leave"), ["killed it"])
         self.assertIn("killed it; 6 bolts in 1 visits, 0 HP lost", self.did("hunt-end")[0])
 
     def test_past_a_sleeping_one_she_goes_on_to_her_square(self):
@@ -262,6 +265,17 @@ class HuntTests(unittest.TestCase):
         self.assertIn("one visit cost her 300 HP", self.task.error)
         self.assertEqual(self.at[0], CAVE)
 
+    def test_a_bolt_that_kills_it_as_she_leaves_counts(self):
+        self.after_bolt = lambda: self.dragon.update(at=[self.at[1] + 4, 10],
+                                                     flags=c.ANIM_MOVING)
+
+        def last_hit():
+            if self.task.leaving and self.dragon["hp"] > 0:
+                self.dragon["hp"] = 0
+                self.say("You killed red wyrm with magic bullet.")
+        self.run_for(20, last_hit)
+        self.assertEqual((self.task.result, self.task.counts["visits"]), ("killed it", 1))
+
     def test_nobody_there_is_no_failure(self):
         self.dragon["hp"] = 0
         self.run_for(30)
@@ -277,6 +291,12 @@ class HuntTests(unittest.TestCase):
         with mock.patch.object(self, "put", lambda *at: None):
             self.run_for(1)
         self.assertEqual(self.task.error, "something hostile was at the door")
+
+    def test_melee_stays_off_for_the_whole_hunt(self):
+        with mock.patch.object(type(self.task.task), "hold_caster_combat_off",
+                               mock.AsyncMock()) as hold:
+            self.run_for(5)
+        self.assertGreaterEqual(hold.await_count, 15)
 
     def test_her_recall_shares_the_fighters_books(self):
         from .tasks import FarmTask
