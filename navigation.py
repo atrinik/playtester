@@ -23705,10 +23705,21 @@ class FarmCircuitTask(BotTask):
                 self._storage_retry_at = self.clock() + self.failure_backoff(
                     self._storage.error, 1800.0)
                 spot = getattr(self._storage, "storage_spot", None)
-                if (spot is not None and self._storage.error.startswith(
-                        DepositItemsTask.STORAGE_FULL)):
-                    # A full chest: the next one, if any, right away.
+                full = self._storage.error.startswith(DepositItemsTask.STORAGE_FULL)
+                if spot is not None and not full and getattr(deposit, "full", False):
+                    # It took some and had no room for the rest. Live
+                    # (2026-12-27), her 225 kg chest went on taking small
+                    # things for days while the empty one beside it stayed
+                    # unused. The last container stays open for small things.
+                    held = self._full_spots.get(spot, 0.0)
+                    self._full_spots[spot] = self.clock() + self.STORAGE_FULL_RETRY_SECONDS
+                    full = self._open_spot(client) is not None
+                    if not full:
+                        self._full_spots[spot] = held
+                elif spot is not None and full:
                     self._full_spots[spot] = self._storage_retry_at
+                if spot is not None and full:
+                    # A full chest: the next one, if any, right away.
                     nxt = self._open_spot(client)
                     if nxt is None:
                         # Every container is full: remembered until a bigger

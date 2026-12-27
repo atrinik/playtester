@@ -58512,6 +58512,42 @@ class InventoryStorageTests(unittest.TestCase):
             FarmCircuitTask.STORAGE_FULL_RETRY_SECONDS - 1)
         self.assertEqual(circuit._storage_spot(client), first)
 
+        # One that took small things and had no room for the rest sends her
+        # on too. Live, 591 items filled the first chest that way.
+        circuit = self._circuit()
+
+        def no_room(trip):
+            refused(trip).error = f"{DepositItemsTask.STORAGE_REFUSED}: 4 item(s) not stored"
+            trip.task.full = True
+            return trip
+
+        circuit._storage = no_room(circuit._new_apartment_storage(client))
+        asyncio.run(circuit._tick_running_service(client))
+        self.assertEqual(circuit._storage_spot(client), second)
+        self.assertLessEqual(circuit._storage_retry_at, circuit.clock())
+        # The last one stays open for small things, after the usual wait,
+        # and does not count as an apartment that is full.
+        client.state.apartment_full = False
+        circuit._storage = no_room(circuit._new_apartment_storage(client))
+        asyncio.run(circuit._tick_running_service(client))
+        self.assertEqual(circuit._storage_spot(client), second)
+        self.assertAlmostEqual(circuit._storage_retry_at - circuit.clock(), 1800, delta=5)
+        self.assertFalse(client.state.apartment_full)
+        # A refusal that is not about room sends her nowhere.
+        circuit = self._circuit()
+        trip = no_room(circuit._new_apartment_storage(client))
+        trip.task.full = False
+        circuit._storage = trip
+        asyncio.run(circuit._tick_running_service(client))
+        self.assertEqual(circuit._storage_spot(client), first)
+
+        # Her index holds a chest of many small things whole.
+        rows = [{"name": f"ring {n}", "type": c.TYPE_RING, "weight": 0.4} for n in range(600)]
+        storage.save(client, rows)
+        self.assertEqual(len(storage.load_index(client.state.apartment_storage)), 600)
+        self.assertAlmostEqual(storage.stored_weight(client.state), 240.0)
+        storage.save(client, [])
+
         # Each chest's visit replaces only its own rows of the index.
         labels = lambda client, items: {}
         chest = Item(90, name="chest")

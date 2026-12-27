@@ -57,8 +57,9 @@ NAMED_RACES = (
 BAG_NEEDED = 0.50
 BAG_SPARE = 0.40
 
-# The index keeps at most this many entries.
-INDEX_LIMIT = 500
+# The index keeps at most this many entries. Her 225 kg chest alone held 591
+# (2026-12-27); a cut one hides what she owns and how full it is.
+INDEX_LIMIT = 4000
 
 # What goes into a carried bag of holding: gems and ammunition. Never her
 # coins (her wallet is read from the coins she carries) nor a heal or

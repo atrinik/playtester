@@ -593,7 +593,9 @@ consumables. The rest goes to her apartment chests, and some is sold:
   and the 45 kg desk at 5,4. Storage fills the first one not known to be
   full; when one answers full she goes to the
   next at once, and only when every chest is full does storage back off
-  for 6 hours. A chest's full mark lasts as long as that backoff. A
+  for 6 hours. A chest that took some and had no room for the rest sends
+  her on too, but the last one stays open for small things. A chest's full
+  mark lasts as long as that backoff. A
   visit opens one chest and takes out only what that chest holds: a
   routine visit goes to the chest holding her stored bag of holding while
   she needs it, else the one holding most of her active build's stored
