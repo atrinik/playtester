@@ -102,6 +102,7 @@ from .terrain import (DAMAGE_OVER_TIME, features as terrain_features,
                       tile_directions)
 from .tasks import (RECALL_REQUIRED_LEVEL, CasterProfile, gear_scorer, heal_consumables,
                     reads_scrolls, sellable_valuables, dead_weight_consumables,
+                    unused_stock,
                     identify_kind, identify_payoff, weaker_than_her_cast,
                     _quest_wanted_names,
                     own_force_names, HOME_WALK, RECALL_ERRAND,
@@ -16796,6 +16797,11 @@ class FarmCircuitTask(BotTask):
         # Apartment containers that said they are full (by square), until
         # when storage tries another one first (_storage_spot).
         self._full_spots: dict[tuple[int, int], float] = {}
+        # The bow taken out for her training kit (_bow_kit_wants), whose
+        # arrows may follow in a later batch.
+        self._kit_bow = 0
+        # Those of them that still took small things (_tick_running_service).
+        self._small_room: set[tuple[int, int]] = set()
         # A failed apartment upgrade (_upgrade_due) waits until then.
         self._upgrade_retry_at = 0.0
         # A failed sack purchase or placement (_sack_due) waits until then.
@@ -16813,6 +16819,8 @@ class FarmCircuitTask(BotTask):
         # level she has since reached, or a new name (identified), lets it
         # come back.
         self._deposited_tags: dict[int, tuple[int, str]] = {}
+        # The most a chest visit takes of a stack (_chest_wants).
+        self._chest_most: dict[int, int] = {}
         # The identify fetch's backoff after it failed (on ``clock``).
         self._identify_fetch_retry_at = 0.0
         # The running storage trip's deposit (its sent items are
@@ -17905,7 +17913,10 @@ class FarmCircuitTask(BotTask):
         """
         if (not self.analyzer_driven or self.child is None or
                 self._objective not in self.UNDERPERFORMING_OBJECTIVES or
-                client.state.map.path != self.child.navigation.destination):
+                client.state.map.path != self.child.navigation.destination or
+                farm.bow_training_now()):
+            # A training kill with her bow is slow on purpose: its time is
+            # no measure of the spot.
             self._yield_at = None
             return False
         now = self.clock()
@@ -19056,6 +19067,23 @@ class FarmCircuitTask(BotTask):
             self._end_visit(
                 client, "swept" if farm.patrol_swept() else "quiet")
 
+    def _trains_bow(self) -> bool:
+        """Whether bow training may go on in this circuit: her weapon's
+        build, chosen by herself, with no spell in training."""
+        return (self._auto_combat_build and self._build_name == "melee" and
+                not self.combat_spell)
+
+    def _bow_spot_safe(self, client: AtrinikClient) -> bool:
+        """Whether her spot passes the encounter limits rated with her bow
+        and without her shield (farm_analyzer.build_profile, "bow"); not
+        rated, no."""
+        rate = getattr(getattr(client, "farm_analyzer", None), "spot_ratings", None)
+        rating = (rate(self.spot) if callable(rate) else {}).get("bow")
+        # Asked only with the whole kit in her pack (bow_training_shot). On
+        # the client: autoplay makes a new circuit after most trips.
+        _set_attr(client, "bow_trained", True)
+        return bool(rating) and farm_analyzer_plan.encounter_cleared(rating)
+
     def _farm_trip(self, zone: str, target: str, *,
                    hunt: tuple[KeyCarrier, str] | None = None,
                    rating: dict | None = None) -> NavigateThenTask:
@@ -19098,6 +19126,9 @@ class FarmCircuitTask(BotTask):
         farm.fielded_caster = bool(self._build_spell)
         if hunt is None:
             self._child_build = (self._build_name, self._build_spell)
+        if hunt is None and rating is None and self._trains_bow():
+            # Bow training, on her own spot only (FarmTask.bow_training_shot).
+            farm.bow_spot_safe = self._bow_spot_safe
         if self._auto_combat_build and self._build_name != "melee":
             farm.gear_style_override = builds.BUILDS[self._build_name].gear_style
         farm._lore_book_attempts = self._lore_book_attempts
@@ -19884,6 +19915,7 @@ class FarmCircuitTask(BotTask):
         old = self._apartment(client)
         move_into_apartment(client, target)
         self._full_spots.clear()
+        self._small_room.clear()
         self._storage_retry_at = self.clock()
         log.info("bought the %s apartment; putting her things away",
                  APARTMENT_LAYOUTS[target].tier)
@@ -20143,7 +20175,8 @@ class FarmCircuitTask(BotTask):
             name, predicate=lambda item: item.tag in tags, indexer=indexer,
             then_retrieve=RetrieveItemsTask(
                 name, select=self._chest_wants, indexer=indexer,
-                max_weight_ratio=self.STOCK_RETRIEVAL_WEIGHT))
+                max_weight_ratio=self.STOCK_RETRIEVAL_WEIGHT,
+                most=self._chest_most))
         self._storage_deposit = deposit
         task = NavigateThenTask(
             self.graph, self._apartment(client), deposit,
@@ -20206,7 +20239,7 @@ class FarmCircuitTask(BotTask):
                      for tag, row in stand_ins.items()]
             beats = self._set_upgrades(
                 client, style, self._owned_sets(client, items, builds=(style,)),
-                set(stand_ins))
+                set(stand_ins), launchers=style == "bow")
             wanted = [stand_ins[tag] for tag in sorted(beats)]
             wanted += [row for row in rows if self._consumable(
                 client, Item(0, item_type=row["type"], name=row["name"]))]
@@ -20417,7 +20450,8 @@ class FarmCircuitTask(BotTask):
         recharged: recharge_recall_wand), every other empty wand
         (tasks.empty_wands), duplicate plain containers
         (one of each name is kept; only an empty-weight duplicate goes),
-        consumables she never uses (tasks.dead_weight_consumables), spare
+        consumables she never uses (tasks.dead_weight_consumables),
+        throwing weapons and empty ordinary bags (tasks.unused_stock), spare
         empty key rings (storage.spare_key_rings), and,
         while her wallet is below her cash buffer, her ordinary gems,
         jewels, pearls and nuggets (_valuable_sale_tags)."""
@@ -20426,6 +20460,7 @@ class FarmCircuitTask(BotTask):
                 if item.item_type == c.TYPE_POTION and policy.identified(item) and
                 item.flags & (c.ITEM_CURSED | c.ITEM_DAMNED)}
         tags.update(item.tag for item in dead_weight_consumables(client))
+        tags.update(item.tag for item in unused_stock(client))
         tags.update(item.tag for item in self._recall_wands(client)[1:]
                     if wand_known_empty(client, item))
         # Only a recall wand is ever recharged, so any other empty one is
@@ -20514,6 +20549,13 @@ class FarmCircuitTask(BotTask):
         state = client.state
         build = self._build(client)
         active = storage.set_tags(self._owned_sets(client, builds=(build,)))
+        # Her melee and caster sets name a launcher they never fire: she
+        # carries one only for bow training, with its arrows, while that
+        # goes on (builds.training_tags).
+        training = builds.training_tags(state)
+        if build != "bow":
+            active -= {item.tag for item in state.inventory
+                       if item.item_type in (c.TYPE_BOW, c.TYPE_ARROW)}
         junk = {item.tag for item in self._identified_junk(client)}
         recall = self._recall_wands(client)
         kept_wand = recall[0].tag if recall else 0
@@ -20538,6 +20580,7 @@ class FarmCircuitTask(BotTask):
             if (item.flags & (c.ITEM_APPLIED | c.ITEM_UNPAID) or
                     item.tag in sacks or
                     item.tag in junk or item.tag in active or
+                    item.tag in training or
                     item.tag in self._storage_refused or
                     item.tag in (kept_wand, kept_bag) or
                     item.item_type in (c.TYPE_SPELL, c.TYPE_SKILL, c.TYPE_MONEY,
@@ -20582,8 +20625,9 @@ class FarmCircuitTask(BotTask):
         up to STORE_BATCH consumables she never uses
         (tasks.dead_weight_consumables) and as many gems and nuggets
         (tasks.sellable_valuables), for the next junk sale: an earlier
-        swap trip stored her weak area wands; and spare gear no build of
-        hers uses, for the same sale. On a build change's swap
+        swap trip stored her weak area wands; and, whatever her cash, spare
+        gear no build of hers uses, throwing weapons and empty bags
+        (tasks.unused_stock), for the same sale. On a build change's swap
         trip, items deposited earlier this session may come back too: the
         build that put them away no longer applies."""
         state = client.state
@@ -20602,7 +20646,8 @@ class FarmCircuitTask(BotTask):
             return not changed
         chest = {item.tag for item in contents if not stays(item)}
         sets = self._owned_sets(client, contents, builds=(build,))
-        wants = self._set_upgrades(client, build, sets, chest)
+        # A launcher only for the bow build, or for bow training below.
+        wants = self._set_upgrades(client, build, sets, chest, launchers=build == "bow")
         # Her build's consumables (ammunition, area-spell wands) come too.
         wants.update(item.tag for item in contents
                      if item.tag in chest and self._consumable(client, item) and
@@ -20630,11 +20675,18 @@ class FarmCircuitTask(BotTask):
             for_sale.append(self._surplus_equipment(client, here, extra=contents))
         policy = InventoryPolicy(plus_n_effect=live_plus_n_effect(client))
         junk = [] if self._swap_build else [
-            item for item in here if policy.sellable_junk(item)]
+            *(item for item in here if policy.sellable_junk(item)),
+            *unused_stock(client, here)]
         room = float(state.stats.get("weight_limit", 0) or 0) * self.STORE_WEIGHT - sum(
             item.weight * item.quantity
             for item in (*state.inventory,
                          *(item for item in contents if item.tag in wants)))
+        self._chest_most.clear()
+        if not self._swap_build:
+            kit = self._bow_kit_wants(client, here, room)
+            wants.update(kit)
+            self._chest_most.update(kit)
+            room -= sum(item.weight * kit[item.tag] for item in here if item.tag in kit)
         for items in (*for_sale, junk):
             taken = 0
             for item in items:
@@ -20646,6 +20698,48 @@ class FarmCircuitTask(BotTask):
                     taken += 1
                     room -= weight
         return wants
+
+    def _bow_kit_wants(self, client: AtrinikClient, chest: list[Item],
+                       room: float) -> dict[int, int]:
+        """What bow training takes out of the chest (tag -> number): her best
+        short bow when she carries none she can use, and arrows up to
+        builds.BOW_TRAINING_ARROWS once MIN_AMMO are missing. Nothing unless
+        she then has the whole kit, within ``room`` (under STORE_WEIGHT)."""
+        state = client.state
+        level = builds.training_level(state) if self._trains_bow() else 0
+        if not level:
+            return {}
+        wants: dict[int, int] = {}
+        # A carried bow is hers when it is her kit's (or was just taken out
+        # for it), or beats those at home;
+        # else a looted spare for the next sale.
+        kept = {bow.tag for bow in (self._training_bow(client, chest),
+                                    self._training_bow(client)) if bow is not None}
+        carried_bow = builds.training_bow(state.inventory, level)
+        if carried_bow is None or not (builds.training_tags(state) or
+                                       carried_bow.tag == self._kit_bow or
+                                       kept == {carried_bow.tag}):
+            if getattr(client, "bow_trained", False):
+                return {}       # put away: no other bow takes its place
+            bow = builds.training_bow(chest, level)
+            if bow is None or bow.weight > room:
+                return {}
+            wants[bow.tag] = 1
+            self._kit_bow = bow.tag
+            room -= bow.weight
+        carried = sum(max(1, item.quantity)
+                      for item in builds.training_arrows(state.inventory, level))
+        missing = builds.BOW_TRAINING_ARROWS - carried
+        if missing >= builds.MIN_AMMO:
+            for item in builds.training_arrows(chest, level):
+                number = min(missing, max(1, item.quantity),
+                             int(room / item.weight) if item.weight > 0 else missing)
+                if number > 0:
+                    wants[item.tag] = number
+                    carried += number
+                    missing -= number
+                    room -= number * item.weight
+        return wants if carried >= builds.MIN_AMMO else {}
 
     # Applies the unready sequence (open, then close) may take in all,
     # and applies whose flag change the server did not show within
@@ -20698,9 +20792,12 @@ class FarmCircuitTask(BotTask):
         policy = InventoryPolicy(plus_n_effect=live_plus_n_effect(client))
         build = self._build(client)
         for_sale = self._valuable_sale_tags(client)
+        training = builds.training_tags(state)
         return next((item for item in state.inventory
                      if item.tag != bag.tag and item.tag not in self._bag_fill_tried and
+                     item.tag not in training and
                      item.tag not in for_sale and
+                     not storage.throwing_weapon(item) and    # sold, never kept
                      storage.bag_fill(item) and policy.identified(item) and
                      not item.flags & c.ITEM_MAGICAL and
                      not (item.quality != 255 and item.quality >= 90) and
@@ -21565,6 +21662,7 @@ class FarmCircuitTask(BotTask):
                     identify_smith(client)[3] + IDENTIFY_RESERVE)
         return lambda item: (
             policy.sellable_junk(item) or
+            bool(unused_stock(client, [item])) or
             bool(sellable_valuables(client, [item])) or
             bool(dead_weight_consumables(client, [item])) or
             (identify and policy.apartment_unidentified(item) and
@@ -21641,11 +21739,16 @@ class FarmCircuitTask(BotTask):
         what she does not use goes home for later use or is sold), so it
         joins sell_tags, which JunkPolicy sells although preserve() keeps."""
         surplus = self._surplus_equipment(client)
+        # Bow training's bow, also while she has too few arrows for the kit:
+        # it goes home, though a plain one's name reads as junk.
+        bow = self._training_bow(client)
         policy = InventoryPolicy(plus_n_effect=live_plus_n_effect(client))
         valuable = {item.tag for item in surplus if policy.preserve(item)}
         return self._junk_policy((item.tag for item in surplus),
                                  sell_tags=self._sell_tags(client) | valuable,
-                                 keep_tags=self._best_tags(client),
+                                 keep_tags=(self._best_tags(client) |
+                                            builds.training_tags(client.state) |
+                                            ({bow.tag} if bow is not None else set())),
                                  plus_n_effect=policy.plus_n_effect)
 
     def _stored_gear(self, client: AtrinikClient) -> list[Item]:
@@ -21661,6 +21764,16 @@ class FarmCircuitTask(BotTask):
                 for index, row in enumerate(storage.stored(client.state))
                 if row["identified"] and not row["cursed"] and
                 row["type"] in policy.equipment_types]
+
+    def _training_bow(self, client: AtrinikClient,
+                      extra: Iterable[Item] = ()) -> Item | None:
+        """The one short bow kept for bow training while it goes on, of what
+        she carries and what her chest holds (as _best_tags): a looted one
+        no better than the one at home is a spare."""
+        level = builds.training_level(client.state)
+        return builds.training_bow(
+            (*client.state.inventory, *(list(extra) or self._stored_gear(client))),
+            level) if level else None
 
     def _best_tags(self, client: AtrinikClient, extra: Iterable[Item] = ()) -> set[int]:
         """Each build's best set from what she carries and what her chest
@@ -21729,6 +21842,9 @@ class FarmCircuitTask(BotTask):
 
         # The best of some build is kept for that build's set, never sold.
         best = self._best_tags(client, extra)
+        bow = self._training_bow(client, extra)
+        if bow is not None:
+            best.add(bow.tag)  # Bow training's (builds.training_kit).
         # Anything a formal quest asks for stays; unreadable quest data
         # keeps every magical or quality piece (as _plain_sale_candidates).
         wanted = _quest_wanted_names()
@@ -21779,8 +21895,9 @@ class FarmCircuitTask(BotTask):
     def _needs_junk_sale(self, client: AtrinikClient) -> bool:
         """A sale once STORE_BATCH items wait, she carries much, or she is
         short of the cure. On the cure-funding farm, gems sold only for
-        money (_valuable_sale_tags) do not send her alone until
-        STORE_BATCH stacks wait: each looted gem would otherwise walk her
+        money (_valuable_sale_tags), and throwing weapons and empty bags
+        (tasks.unused_stock), do not send her alone until
+        STORE_BATCH stacks wait or they weigh her down (_sheds_load): each looted one would otherwise walk her
         to the shop, past the farm's own spacing of trips home
         (CURE_FUNDING_FARM_HOME_SECONDS). They ride along with any other
         junk, and sell at her next break home (cure_funding_farm_home)."""
@@ -21788,9 +21905,11 @@ class FarmCircuitTask(BotTask):
             return False
         junk = self._identified_junk(client)
         if junk and cure_funding_farm(client):
-            funding = self._valuable_sale_tags(client)
+            funding = self._valuable_sale_tags(client) | {
+                item.tag for item in unused_stock(client)}
             if (all(item.tag in funding for item in junk) and
-                    len(junk) < self.STORE_BATCH):
+                    len(junk) < self.STORE_BATCH and
+                    not self._sheds_load(client, junk)):
                 return False
         if self._errand_waits(client):
             return False
@@ -23183,6 +23302,7 @@ class FarmCircuitTask(BotTask):
             log.info("storage trip planned for her old apartment; planning again")
             self._storage, self._storage_deposit = None, None
             self._full_spots.clear()
+            self._small_room.clear()
             self._storage_retry_at = self.clock()
             return True
         if self._bank_sync is not None:
@@ -23705,10 +23825,33 @@ class FarmCircuitTask(BotTask):
                 self._storage_retry_at = self.clock() + self.failure_backoff(
                     self._storage.error, 1800.0)
                 spot = getattr(self._storage, "storage_spot", None)
-                if (spot is not None and self._storage.error.startswith(
-                        DepositItemsTask.STORAGE_FULL)):
-                    # A full chest: the next one, if any, right away.
+                full = self._storage.error.startswith(DepositItemsTask.STORAGE_FULL)
+                if spot is not None and not full and getattr(deposit, "full", False):
+                    # It took some and had no room for the rest. Live
+                    # (2026-12-27), her 225 kg chest went on taking small
+                    # things for days while the empty one beside it stayed
+                    # unused. The last container stays open for small things.
+                    held = self._full_spots.get(spot, 0.0)
+                    self._full_spots[spot] = self.clock() + self.STORAGE_FULL_RETRY_SECONDS
+                    full = self._open_spot(client) is not None
+                    if full:
+                        self._small_room.add(spot)
+                    else:
+                        self._full_spots[spot] = held
+                elif spot is not None and full:
                     self._full_spots[spot] = self._storage_retry_at
+                    self._small_room.discard(spot)
+                    if self._open_spot(client) is None and self._small_room:
+                        # She brought only what another one had no room for:
+                        # that one is open again after the usual wait, and
+                        # her apartment is not full.
+                        for other in (*self._small_room, spot):
+                            self._full_spots.pop(other, None)
+                        self._small_room.clear()
+                        self._storage_retry_at = self.clock() + 1800.0
+                        full = False
+                if spot is not None and full:
+                    # A full chest: the next one, if any, right away.
                     nxt = self._open_spot(client)
                     if nxt is None:
                         # Every container is full: remembered until a bigger

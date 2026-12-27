@@ -9069,7 +9069,7 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         wand.flags |= c.ITEM_APPLIED
         self.assertTrue(asyncio.run(task.emergency_recall(
             client, ratio=0.30, nearby_count=1, hostile_contact=True)))
-        self.assertEqual(client.fired, [(0, 0)])
+        self.assertEqual(client.fired, [(0, 77)])
         self.assertEqual(task._emergency_recall_origin, "/test")
 
     def test_loadout_upkeep_leaves_a_readied_recall_wand_until_it_fires(self):
@@ -9102,7 +9102,7 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertTrue(wand.flags & c.ITEM_APPLIED)
         self.assertTrue(asyncio.run(task.emergency_recall(
             client, ratio=0.30, nearby_count=1, hostile_contact=True)))
-        self.assertEqual(client.fired, [(0, 0)])
+        self.assertEqual(client.fired, [(0, 77)])
         # A stale apply never keeps the wand readied.
         client, task, wand = readied()
         task._emergency_recall_apply_at -= task.RECALL_APPLY_WINDOW_SECONDS + 1
@@ -12797,12 +12797,12 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         task = FarmTask(zone="/test")
         self.assertTrue(asyncio.run(task.emergency_recall(
             client, ratio=0.30, nearby_count=1, hostile_contact=True)))
-        self.assertEqual(client.fired, [(0, 0)])
+        self.assertEqual(client.fired, [(0, 77)])
         client.state.messages.append(
             (time.time() + 0.1, 2, "ffffff", "The wand says poof."))
         self.assertTrue(asyncio.run(task.emergency_recall(
             client, ratio=0.30, nearby_count=1, hostile_contact=True)))
-        self.assertEqual(client.fired, [(0, 0), (0, 71)])
+        self.assertEqual(client.fired, [(0, 77), (0, 71)])
         self.assertIn("recall-wand-empty",
                       [action for action, _ in client.recorded])
 
@@ -19855,7 +19855,7 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         # No caster build (none, melee, bow), a caster build whose spell she
         # cannot cast, or no client to read her spells from: as before.
         bare = {"combat_spell": "", "fielded_caster": False,
-                "gear_style_override": "", "allow_launchers": True,
+                "gear_style_override": "", "allow_launchers": False,
                 "patrol": [(12, 20)], "storm_groups": {},
                 "pull_squares": {}, "resident_spawns": [],
                 "resident_hp": {}, "aggressive_detection_ranges": {}}
@@ -19865,7 +19865,13 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
             with self.subTest(name):
                 farm = quest_kill(build)
                 self.assertEqual({key: getattr(farm, key) for key in bare},
-                                 bare)
+                                 {**bare, "allow_launchers": build == "bow"})
+                # A farm for an item, too, pulls with a bow only for that build.
+                walk = QuestStepTask(graph, policy, combat_build=build)._action_task(
+                    dataclasses.replace(kill, kind="farm", item="stone fang"), part,
+                    client=client)
+                self.assertNotIsInstance(walk.task, QuestKillTask)
+                self.assertEqual(walk.task.allow_launchers, build == "bow")
         with self.subTest("no client"):
             farm = quest_kill("aoe", with_client=False)
             self.assertEqual({key: getattr(farm, key) for key in bare}, bare)
@@ -20667,7 +20673,7 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         client.state.items[22].flags |= c.ITEM_APPLIED
         client.state.equipment[c.EQUIP_WEAPON_RANGED] = 22
         asyncio.run(task.tick(client))
-        self.assertEqual(client.fires, [(0, 0)])
+        self.assertEqual(client.fires, [(0, 22)])
         client.state.items[20].quality = 80
         asyncio.run(task.tick(client))
         self.assertEqual(client.applied, [22, 21])
@@ -21150,6 +21156,15 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
                 book = client.state.items[59]
                 client.state.remove_item(59)
                 self.assertFalse(circuit._needs_junk_sale(client))
+                # So do looted throwing weapons and empty bags.
+                client.state.place_item(Item(90, item_type=c.TYPE_ARROW, quality=80,
+                                             name="throwing dagger"), 7)
+                self.assertIn(90, {item.tag for item in circuit._identified_junk(client)})
+                self.assertFalse(circuit._needs_junk_sale(client))
+                # Unless they weigh her down.
+                with patch.object(circuit, "_sheds_load", return_value=True):
+                    self.assertTrue(circuit._needs_junk_sale(client))
+                client.state.remove_item(90)
                 for tag in range(80, 80 + circuit.STORE_BATCH - 5):
                     client.state.place_item(Item(
                         tag, item_type=c.TYPE_PEARL, quality=80,
@@ -22464,6 +22479,53 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         circuit = FarmCircuitTask(WorldGraph(), [("/farm", "rat")])
         circuit._swap_build = "aoe"
         self.assertEqual(circuit._chest_wants(client, spare), set())
+
+    def test_throwing_weapons_and_empty_bags_are_sold_whatever_her_cash(self):
+        # Owner request, 2026-12-27: 591 items, many of them these, had
+        # filled her chest.
+        client = self._encumbered_client()
+        for tag in (2, 3, 4):
+            client.state.remove_item(tag)
+        client.state.bank_balance_known, client.state.bank_balance = True, 10_000_000
+        ammo, bag = c.TYPE_ARROW, c.TYPE_CONTAINER
+        go = [Item(300, item_type=ammo, quality=80, weight=0.2, quantity=3,
+                   flags=c.ITEM_MAGICAL, name="iron throwing daggers of cold"),
+              Item(301, item_type=ammo, quality=80, weight=0.2, name="throwing star"),
+              Item(302, item_type=bag, quality=80, weight=0.05, name="soft pouch"),
+              Item(303, item_type=bag, quality=92, weight=0.3, name="griffon rucksack"),
+              Item(304, item_type=bag, quality=80, weight=0.25, name="basilisk bolt quiver")]
+        holding = Item(314, item_type=bag, quality=80, weight=0.2, name="bag")
+        holding.extra["bag_factor"] = 0.5
+        stay = [Item(310, item_type=ammo, quality=80, weight=0.075, quantity=80,
+                     name="pine arrows"),
+                Item(311, item_type=ammo, quality=80, weight=0.075, name="ash bolt"),
+                Item(312, item_type=bag, quality=80, weight=0.6, name="wool sack"),
+                Item(313, item_type=bag, quality=80, weight=0.25, name="linen sack"),
+                holding,
+                Item(315, item_type=bag, quality=80, weight=0.2, flags=c.ITEM_MAGICAL,
+                     name="bag"),
+                Item(316, item_type=bag, weight=0.2, name="bag"),
+                Item(317, item_type=ammo, quality=80, weight=0.2, flags=c.ITEM_UNPAID,
+                     name="throwing axe")]
+        circuit = FarmCircuitTask(WorldGraph(), [("/farm", "rat")])
+        self.assertFalse(circuit._cash_short(client))
+        # Out of the chest, all at once, for the next sale.
+        wants = circuit._chest_wants(client, [*go, *stay])
+        self.assertEqual(wants & {item.tag for item in (*go, *stay)} - {314},
+                         {item.tag for item in go})
+        for item in (*go, *stay):
+            client.state.place_item(item, 7)
+        circuit = FarmCircuitTask(WorldGraph(), [("/farm", "rat")])
+        tags = {item.tag for item in go}
+        self.assertEqual({item.tag for item in circuit._identified_junk(client)}, tags)
+        self.assertEqual(tags & {item.tag for item in circuit._storable_items(client)}, set())
+        # Nor do they go into a needed bag of holding.
+        client.state.items[310].weight = 1.2
+        with patch("atrinik_bot.storage.bag_wanted", return_value=True):
+            for item in stay[:2]:
+                client.state.remove_item(item.tag)
+            self.assertIsNone(circuit._bag_fill_item(client, holding))
+        self.assertTrue(circuit._cure_funding_wants(client)(go[2]))
 
     def test_named_and_quest_gear_is_never_sold_as_a_spare(self):
         client = self._encumbered_client()
@@ -30713,7 +30775,7 @@ class AnalyzerFarmSelectionTests(RouteDeathReachIsolation, unittest.TestCase):
         wand.flags |= c.ITEM_APPLIED
         client.state.stats["hp"] = 200
         self.assertTrue(asyncio.run(circuit._transit_emergency_recall(client, farm)))
-        self.assertEqual(client.fired, [(0, 0)])
+        self.assertEqual(client.fired, [(0, 77)])
         # It counts once the server says the recall force is building.
         self.assertNotIn("emergency-recall",
                          [entry["action"] for entry in client.decision_history])
@@ -30731,7 +30793,7 @@ class AnalyzerFarmSelectionTests(RouteDeathReachIsolation, unittest.TestCase):
         client.state.messages.clear()
         self.assertFalse(asyncio.run(
             fresh._transit_emergency_recall(client, fresh.child.task)))
-        self.assertEqual(client.fired, [(0, 0)])
+        self.assertEqual(client.fired, [(0, 77)])
         # The circuit's own transit tick asks it before healing or fleeing.
         client.state.messages.extend(saved)
         wand.flags &= ~c.ITEM_APPLIED
@@ -30752,7 +30814,7 @@ class AnalyzerFarmSelectionTests(RouteDeathReachIsolation, unittest.TestCase):
         circuit = self.circuit(client, trees)
         farm = circuit.child.task
         self.assertTrue(asyncio.run(circuit._transit_emergency_recall(client, farm)))
-        self.assertEqual(client.fired, [(0, 0)])
+        self.assertEqual(client.fired, [(0, 77)])
         client.state.add_message(
             0, "ffffff", "You feel a force starting to build up inside you.")
         # Crossing a seam while the force builds, still hurt and in contact:
@@ -30763,7 +30825,7 @@ class AnalyzerFarmSelectionTests(RouteDeathReachIsolation, unittest.TestCase):
         # landed at the savebed, the hits still inside the contact window:
         client.state.map.path = self.RESPAWN[0]
         self.assertFalse(asyncio.run(circuit._transit_emergency_recall(client, farm)))
-        self.assertEqual(client.fired, [(0, 0)])
+        self.assertEqual(client.fired, [(0, 77)])
         self.assertEqual([entry["action"] for entry in client.decision_history
                           if entry["action"] == "emergency-recall"],
                          ["emergency-recall"])
@@ -30773,7 +30835,7 @@ class AnalyzerFarmSelectionTests(RouteDeathReachIsolation, unittest.TestCase):
         client.state.add_message(2, "ff0000",
                                  "brown cave pudding hit you for 40 (-40) acid damage.")
         self.assertTrue(asyncio.run(circuit._transit_emergency_recall(client, farm)))
-        self.assertEqual(client.fired, [(0, 0), (0, 0)])
+        self.assertEqual(client.fired, [(0, 77), (0, 77)])
 
     def test_transit_recall_works_on_an_outdoor_savebed_map_away_from_the_bed(self):
         client, trees, wand = self.recall_client()
@@ -30835,7 +30897,7 @@ class AnalyzerFarmSelectionTests(RouteDeathReachIsolation, unittest.TestCase):
         # The swing has recovered: the next tick fires.
         client.state.stats["action_time"] = 0
         self.assertTrue(asyncio.run(circuit._transit_emergency_recall(client, farm)))
-        self.assertEqual(client.fired, [(0, 0)])
+        self.assertEqual(client.fired, [(0, 77)])
         # Until the server answers, nothing clears it from the server's
         # buffer (live, 2026-12-26); her heals go on.
         self.assertFalse(asyncio.run(circuit._transit_emergency_recall(client, farm)))
@@ -30892,7 +30954,7 @@ class AnalyzerFarmSelectionTests(RouteDeathReachIsolation, unittest.TestCase):
         # The timer clears: the recall fires at once and is confirmed.
         client.state.stats["action_time"] = 0
         self.assertTrue(asyncio.run(circuit._transit_emergency_recall(client, farm)))
-        self.assertEqual(client.fired, [(0, 0)])
+        self.assertEqual(client.fired, [(0, 77)])
         self.assertFalse(recall_waiting(client))
         client.state.add_message(0, "ffffff", self.BUILDING)
         self.assertFalse(asyncio.run(circuit._transit_emergency_recall(client, farm)))
@@ -30907,7 +30969,7 @@ class AnalyzerFarmSelectionTests(RouteDeathReachIsolation, unittest.TestCase):
         farm = FarmTask()
         client.state.stats["action_time"] = 1.0
         client.state.stat_observed_at["action_time"] = 1000.0
-        for now, fired in ((1001.05, []), (1001.2, [(0, 0)])):
+        for now, fired in ((1001.05, []), (1001.2, [(0, 77)])):
             with patch("atrinik_bot.tasks.time.monotonic", return_value=now):
                 self.assertEqual(asyncio.run(farm._fire_when_recovered(client, wand)),
                                  bool(fired))
@@ -30945,19 +31007,19 @@ class AnalyzerFarmSelectionTests(RouteDeathReachIsolation, unittest.TestCase):
         circuit = self.circuit(client, trees)
         farm = circuit.child.task
         self.assertTrue(asyncio.run(circuit._transit_emergency_recall(client, farm)))
-        self.assertEqual(client.fired, [(0, 0)])
+        self.assertEqual(client.fired, [(0, 77)])
         # Awaiting the answer, she keeps retreating and fires nothing more.
         self.assertFalse(asyncio.run(circuit._transit_emergency_recall(client, farm)))
-        self.assertEqual(client.fired, [(0, 0)])
+        self.assertEqual(client.fired, [(0, 77)])
         # No answer: dropped, and fired again on this tick, not in 30 s,
         # though not while the timer her last fire set still runs.
         farm._emergency_recall_sent_at -= FarmTask.RECALL_CONFIRM_SECONDS + 0.1
         client.state.stats["action_time"] = 0.5
         self.assertFalse(asyncio.run(circuit._transit_emergency_recall(client, farm)))
-        self.assertEqual(client.fired, [(0, 0)])
+        self.assertEqual(client.fired, [(0, 77)])
         client.state.stats["action_time"] = 0
         self.assertTrue(asyncio.run(circuit._transit_emergency_recall(client, farm)))
-        self.assertEqual(client.fired, [(0, 0), (0, 0)])
+        self.assertEqual(client.fired, [(0, 77), (0, 77)])
         actions = [entry["action"] for entry in client.decision_history]
         self.assertIn("emergency-recall-dropped", actions)
         self.assertNotIn("emergency-recall", actions)
@@ -30987,13 +31049,13 @@ class AnalyzerFarmSelectionTests(RouteDeathReachIsolation, unittest.TestCase):
         for _ in range(3):
             client.state.map.world_x += 1
             self.assertFalse(asyncio.run(circuit._transit_emergency_recall(client, farm)))
-        self.assertEqual(client.fired, [(0, 0)])
+        self.assertEqual(client.fired, [(0, 77)])
         self.assertIn("emergency-recall-dropped",
                       [entry["action"] for entry in client.decision_history])
         # On another map the same wand fires again.
         client.state.map.path = self.UC + "0_1"
         self.assertTrue(asyncio.run(circuit._transit_emergency_recall(client, farm)))
-        self.assertEqual(client.fired, [(0, 0), (0, 0)])
+        self.assertEqual(client.fired, [(0, 77), (0, 77)])
 
     def test_an_uncharged_rod_gives_way_until_it_recharges(self):
         from .tasks import FarmTask
@@ -31005,7 +31067,7 @@ class AnalyzerFarmSelectionTests(RouteDeathReachIsolation, unittest.TestCase):
         circuit = self.circuit(client, trees)
         farm = circuit.child.task
         self.assertTrue(asyncio.run(circuit._transit_emergency_recall(client, farm)))
-        self.assertEqual(client.fired, [(0, 0)])
+        self.assertEqual(client.fired, [(0, 78)])
         client.state.add_message(
             0, "ffffff",
             "The rod of word of recall whines for a while, but nothing happens.")
@@ -31240,7 +31302,7 @@ class AnalyzerFarmSelectionTests(RouteDeathReachIsolation, unittest.TestCase):
         client.state.add_message(2, "ff0000",
                                  "orc berserker hit you for 60 (-60) physical damage.")
         asyncio.run(circuit.tick(client))
-        self.assertEqual(fired, [(0, 0)])
+        self.assertEqual(fired, [(0, 77)])
         client.state.add_message(0, "ffffff", self.BUILDING)
         asyncio.run(circuit.tick(client))
         self.assertIn("emergency-recall",
@@ -32273,7 +32335,7 @@ class AnalyzerFarmSelectionTests(RouteDeathReachIsolation, unittest.TestCase):
         previous = circuit.child.task
         self.assertTrue(asyncio.run(previous.emergency_recall(
             client, ratio=0.30, nearby_count=1, hostile_contact=True)))
-        self.assertEqual(fired, [(0, 0)])
+        self.assertEqual(fired, [(0, 77)])
         # An earlier recall's decision triggers the circuit's adaptation and
         # child rebuild before the server reports that the wand was empty.
         client.decision_history.append({
@@ -32285,7 +32347,7 @@ class AnalyzerFarmSelectionTests(RouteDeathReachIsolation, unittest.TestCase):
         client.state.add_message(2, "ffffff", "The wand says poof.")
         self.assertTrue(asyncio.run(rebuilt.emergency_recall(
             client, ratio=0.30, nearby_count=1, hostile_contact=True)))
-        self.assertEqual(fired, [(0, 0), (0, 71)])
+        self.assertEqual(fired, [(0, 77), (0, 71)])
         self.assertEqual(wand_charges(client)[77], 0)
         self.assertIn("recall-wand-empty",
                       [entry["action"] for entry in client.decision_history])
@@ -34283,13 +34345,13 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertIs(walk.recall_home, recovery.guard)
         self.assertEqual(applied, [76])
         asyncio.run(recovery.tick(client))
-        self.assertEqual(fired, [(0, 0)])
+        self.assertEqual(fired, [(0, 76)])
         # Answered, then in flight: she holds, with no step and no second
         # fire, and the walk is not planned.
         client.state.add_message(0, "ffffff", self.BUILDING)
         for _ in range(3):
             asyncio.run(recovery.tick(client))
-        self.assertEqual((fired, self.moves), ([(0, 0)], []))
+        self.assertEqual((fired, self.moves), ([(0, 76)], []))
         self.assertIs(recovery._home_walk, walk)
         self.assertEqual(walk.navigation.status, TaskStatus.READY)
         # No emergency: nothing for the failure review, and the recall in
@@ -34297,7 +34359,7 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertNotIn("emergency-recall", self.actions(client))
         self.assertFalse(asyncio.run(recovery.guard.emergency_recall(
             client, ratio=0.05, nearby_count=2, hostile_contact=True)))
-        self.assertEqual(fired, [(0, 0)])
+        self.assertEqual(fired, [(0, 76)])
         # It lands her at her savebed: the walk is done without a step.
         self.place(client, self.HOME)
         asyncio.run(recovery.tick(client))
@@ -34377,7 +34439,7 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
             self.place(client, self.SHOP)
             asyncio.run(recovery.tick(client))
             # Already readied, it fires on the first tick.
-            self.assertEqual((applied, fired), ([], [(0, 0)]))
+            self.assertEqual((applied, fired), ([], [(0, 76)]))
             client.state.add_message(0, "ffffff", answer or self.BUILDING)
             asyncio.run(recovery.tick(client))
             return client, recovery, fired
@@ -34394,7 +34456,7 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
         for _ in range(3):
             walk._recall_home_next_try = 0.0
             asyncio.run(recovery.tick(client))
-        self.assertEqual(fired, [(0, 0)])
+        self.assertEqual(fired, [(0, 76)])
         self.assertNotEqual(self.moves, [])
         # Out of charge: she walks, and the rod gives way to the next
         # emergency source for RECALL_DEVICE_RETRY_SECONDS only.
@@ -34421,7 +34483,7 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
                          (0.0, 0.0))
         self.assertTrue(asyncio.run(guard.emergency_recall(
             client, ratio=0.05, nearby_count=2, hostile_contact=True)))
-        self.assertEqual(fired, [(0, 0), (0, 0)])
+        self.assertEqual(fired, [(0, 76), (0, 76)])
 
     def test_every_other_end_of_a_recall_home_is_a_walk_or_no_trip(self):
         from .tasks import RECALL_HOME, RECALL_HOME_DROPPED, FarmTask
@@ -34525,7 +34587,7 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
         farm._emergency_recall_cast_at -= FarmTask.RECALL_IN_FLIGHT_SECONDS + 1
         self.assertTrue(asyncio.run(farm.emergency_recall(
             client, ratio=0.05, nearby_count=2, hostile_contact=True)))
-        self.assertEqual(fired, [(0, 0), (0, 0)])
+        self.assertEqual(fired, [(0, 76), (0, 76)])
         self.assertEqual(farm._home_recall_at, 0.0)
         self.assertEqual(self.details(client, RECALL_HOME_DROPPED)[-1],
                          "not home within 30 s of the force building")
@@ -34596,7 +34658,7 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertEqual(fired, [])
         client.state.stats["action_time"] = 0
         asyncio.run(walk.tick(client))
-        self.assertEqual(fired, [(0, 0)])
+        self.assertEqual(fired, [(0, 76)])
         client.state.add_message(0, "ffffff", self.BUILDING)
         asyncio.run(walk.tick(client))
         self.assertEqual(walk.status, TaskStatus.RUNNING)
@@ -34616,7 +34678,7 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
         self.place(client, self.SHOP)
         walk = farm_home_walk(built_graph(), client, self.HOME)
         asyncio.run(walk.tick(client))
-        self.assertEqual(fired, [(0, 0)])
+        self.assertEqual(fired, [(0, 76)])
         client.state.add_message(0, "ffffff", self.BUILDING)
         asyncio.run(walk.tick(client))
         self.assertTrue(walk._recall_home_busy)
@@ -34647,7 +34709,7 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
                                        walk.safety.flee_below)
         asyncio.run(walk.tick(client))
         self.assertEqual((defend.await_count, retreat.await_count), (1, 1))
-        self.assertEqual(fired, [(0, 0)])
+        self.assertEqual(fired, [(0, 76)])
         self.assertTrue(walk._recall_home_busy)
 
     def test_a_walk_resumes_after_a_recall_home_fails_on_the_way(self):
@@ -34669,7 +34731,7 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
         client.recall_device_retry_at.clear()
         walk._recall_home_next_try = 0.0
         asyncio.run(walk.tick(client))
-        self.assertEqual(fired, [(0, 0)])
+        self.assertEqual(fired, [(0, 76)])
         self.moves.clear()
         client.state.add_message(0, "ffffff", "Something blocks your spell.")
         for _ in range(3):
@@ -34680,7 +34742,7 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
         # She walks on, and fires no second recall on this walk.
         self.assertIsNone(walk.recall_home)
         self.assertNotEqual(self.moves, [])
-        self.assertEqual(fired, [(0, 0)])
+        self.assertEqual(fired, [(0, 76)])
 
     def test_no_recall_home_mid_way_through_a_voyage_dialogue(self):
         from .navigation import farm_home_walk
@@ -34800,7 +34862,7 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
         asyncio.run(recovery.tick(client))
         self.assertEqual(applied, [76])
         asyncio.run(recovery.tick(client))
-        self.assertEqual(fired, [(0, 0)])
+        self.assertEqual(fired, [(0, 76)])
         client.state.add_message(0, "ffffff", self.BUILDING)
         asyncio.run(recovery.tick(client))
         self.place(client, self.HOME)
@@ -34846,7 +34908,7 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
             "+ 30 for the recall"])
         self.assertEqual(applied, [76])
         asyncio.run(circuit._tick_running_service(client))
-        self.assertEqual(fired, [(0, 0)])
+        self.assertEqual(fired, [(0, 76)])
         client.state.add_message(0, "ffffff", self.BUILDING)
         asyncio.run(circuit._tick_running_service(client))
         self.assertEqual(self.moves, [])
@@ -35039,7 +35101,7 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertEqual(costs.call_count, 1)
         self.assertEqual(applied, [76])
         asyncio.run(circuit._tick_running_service(client))
-        self.assertEqual(fired, [(0, 0)])
+        self.assertEqual(fired, [(0, 76)])
         client.state.add_message(0, "ffffff", self.BUILDING)
         asyncio.run(circuit._tick_running_service(client))
         self.place(client, self.HOME)
@@ -35192,7 +35254,7 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
         with patch("atrinik_bot.navigation._recall_first_costs",
                    return_value=(900.0, 40.0)):
             asyncio.run(circuit._tick_running_service(client))
-        self.assertEqual(fired, [(0, 0)])
+        self.assertEqual(fired, [(0, 76)])
         client.state.add_message(0, "ffffff", "Something blocks your spell.")
         asyncio.run(circuit._tick_running_service(client))
         self.assertIsNone(trip.recall_first)
@@ -35203,7 +35265,7 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertNotIn(RECALL_HOME_DROPPED, self.actions(client))
         # No second recall on this trip.
         asyncio.run(circuit._tick_running_service(client))
-        self.assertEqual(fired, [(0, 0)])
+        self.assertEqual(fired, [(0, 76)])
 
     def test_a_recall_first_holds_while_compared_and_only_where_armed(self):
         import concurrent.futures
@@ -35379,7 +35441,7 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
         with patch("atrinik_bot.autoplay.farming_unsafe_reason", return_value=""):
             asyncio.run(autoplay.tick(client))
             asyncio.run(autoplay.tick(client))
-            self.assertEqual((applied, fired), ([76], [(0, 0)]))
+            self.assertEqual((applied, fired), ([76], [(0, 76)]))
             client.state.add_message(0, "ffffff", self.BUILDING)
             asyncio.run(autoplay.tick(client))
             self.place(client, self.HOME)
@@ -58512,6 +58574,59 @@ class InventoryStorageTests(unittest.TestCase):
             FarmCircuitTask.STORAGE_FULL_RETRY_SECONDS - 1)
         self.assertEqual(circuit._storage_spot(client), first)
 
+        # One that took small things and had no room for the rest sends her
+        # on too. Live, 591 items filled the first chest that way.
+        circuit = self._circuit()
+
+        def no_room(trip):
+            refused(trip).error = f"{DepositItemsTask.STORAGE_REFUSED}: 4 item(s) not stored"
+            trip.task.full = True
+            return trip
+
+        circuit._storage = no_room(circuit._new_apartment_storage(client))
+        asyncio.run(circuit._tick_running_service(client))
+        self.assertEqual(circuit._storage_spot(client), second)
+        self.assertLessEqual(circuit._storage_retry_at, circuit.clock())
+        # The last one stays open for small things, after the usual wait,
+        # and does not count as an apartment that is full.
+        client.state.apartment_full = False
+        circuit._storage = no_room(circuit._new_apartment_storage(client))
+        asyncio.run(circuit._tick_running_service(client))
+        self.assertEqual(circuit._storage_spot(client), second)
+        self.assertAlmostEqual(circuit._storage_retry_at - circuit.clock(), 1800, delta=5)
+        self.assertFalse(client.state.apartment_full)
+        # Nor does the last one when it refuses all she brings on from one
+        # that took small things: one heavy piece is no full apartment.
+        circuit = self._circuit()
+        circuit._storage = no_room(circuit._new_apartment_storage(client))
+        asyncio.run(circuit._tick_running_service(client))
+        circuit._storage = refused(circuit._new_apartment_storage(client))
+        asyncio.run(circuit._tick_running_service(client))
+        self.assertAlmostEqual(circuit._storage_retry_at - circuit.clock(), 1800, delta=5)
+        self.assertFalse(client.state.apartment_full)
+        self.assertEqual(circuit._storage_spot(client), first)
+        self.assertIsNone(circuit._upgrade_due(client))
+        # When neither takes anything, it is.
+        for _ in range(2):
+            circuit._storage = refused(circuit._new_apartment_storage(client))
+            asyncio.run(circuit._tick_running_service(client))
+        self.assertTrue(client.state.apartment_full)
+        client.state.apartment_full = False
+        # A refusal that is not about room sends her nowhere.
+        circuit = self._circuit()
+        trip = no_room(circuit._new_apartment_storage(client))
+        trip.task.full = False
+        circuit._storage = trip
+        asyncio.run(circuit._tick_running_service(client))
+        self.assertEqual(circuit._storage_spot(client), first)
+
+        # Her index holds a chest of many small things whole.
+        rows = [{"name": f"ring {n}", "type": c.TYPE_RING, "weight": 0.4} for n in range(600)]
+        storage.save(client, rows)
+        self.assertEqual(len(storage.load_index(client.state.apartment_storage)), 600)
+        self.assertAlmostEqual(storage.stored_weight(client.state), 240.0)
+        storage.save(client, [])
+
         # Each chest's visit replaces only its own rows of the index.
         labels = lambda client, items: {}
         chest = Item(90, name="chest")
@@ -60301,18 +60416,22 @@ class InventoryStorageTests(unittest.TestCase):
                       quality=80, condition=80, name="potion of evil liquid (lvl 11)")
         heal = Item(41, item_type=c.TYPE_POTION, quality=80, condition=80,
                     name="potion of minor healing")
+        # A sort she may use keeps one of each name; every empty ordinary
+        # one goes (test_throwing_weapons_and_empty_bags_are_sold_...).
         pouches = [Item(42 + index, item_type=c.TYPE_CONTAINER, quality=80, condition=80,
                         weight=0.05, name="soft leather pouch") for index in range(3)]
+        cases = [Item(50 + index, item_type=c.TYPE_CONTAINER, quality=80, condition=80,
+                      weight=1.0, name="scroll case") for index in range(2)]
         key_ring = Item(46, item_type=c.TYPE_CONTAINER, quality=80, condition=80,
                         weight=0.05, name="forged meteoric steel key ring")
-        for item in (cursed, heal, *pouches, key_ring):
+        for item in (cursed, heal, *pouches, *cases, key_ring):
             client.state.place_item(item, 7)
         circuit = self._circuit()
         self.assertEqual({item.tag for item in circuit._identified_junk(client)},
-                         {cursed.tag, pouches[1].tag, pouches[2].tag})
-        # One pouch goes home; the key ring and the heal stay carried.
+                         {cursed.tag, *(item.tag for item in pouches), cases[1].tag})
+        # One case goes home; the key ring and the heal stay carried.
         self.assertEqual([item.tag for item in circuit._storable_items(client)],
-                         [pouches[0].tag])
+                         [cases[0].tag])
 
 
 class BuildPerSpotTests(unittest.TestCase):
@@ -69266,6 +69385,10 @@ from .test_farm_visits import (FarmedSpotTests, FarmVisitTests,  # noqa: E402,F4
 # Quest purchases, needless armour and empty wands (test_shop_errands.py).
 from .test_shop_errands import (EmptyWandTests, QuestPurchaseTests,  # noqa: E402,F401
                                 StarterArmourTests)
+
+# Whole kills with a short bow, and the recall beside it (test_bow_training.py).
+from .test_bow_training import (BowBuildTests, BowFarmTests, BowQuestTests,  # noqa: E402,F401
+                                BowStorageTests, RecallWithABowTests)
 
 # Her activity record: samples, events and stall scenes (test_activity.py).
 from .test_activity import (ActivityDoingTests, ActivityEventTests,  # noqa: E402,F401

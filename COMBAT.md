@@ -620,7 +620,11 @@ steps away and keeps her distance. A fielded cone caster casts at packs by
   side, and the combat guard answers that at once, since 2026-12-26), and no fight branch, cornered breakout, pursued stand, transit
   defence or healing spell runs, since each would restart the timer. She
   still steps away, drinks potions and reads scrolls, which leave it alone, and the
-  readied device stays readied however long the wait. The fire is noted
+  readied device stays readied however long the wait. The device is fired
+  by its own tag, never tag 0, which would shoot an arrow from a readied
+  bow; the server's "You don't have that spell or skill." is a refusal. An
+  apply of it that was never seen to take is not repeated, since a second
+  one puts a readied rod away: it is fired by its tag instead. The fire is noted
   where she stands, so a "Something blocks" or countermagic answer marks
   that square or map. A fire counts only when the server answers "You feel a force
   starting to build up inside you." (`cast_wor`) within
@@ -3291,7 +3295,7 @@ what the ranking rates
 | Melee | a weapon and a weapon school | her weapon, with the automatic Wizardry training plan | melee | her ordinary profile, `melee` |
 | AoE caster | a known area spell (firestorm, icestorm, ...) her Wizardry can cast | its spell with spells only (the Wizardry kite; `casts_firestorm` covers every area spell) | caster | the spell's damage (sampled, else estimated), cost and her SP; up to 6 monsters, `--aoe-radius` half the spell's base range; `aoe-kite` |
 | Single-target caster | a known damage spell (magic bullet, ...) her Wizardry can cast | its spell with spells only, one target | caster | the spell's damage (sampled, else estimated), cost and her SP, pack 1, `ranged-kite` |
-| Bow | a launcher, its archery skill and 20 ammunition | the launcher pull, then her weapon | bow | the examined launcher and ammunition damage, WC and delay, pack 1, `ranged-kite` |
+| Bow | a launcher, its archery skill and 20 ammunition | the launcher pull, then her weapon | bow | the shot's damage at her archery level (an arrow that reaches its target always hits), the launcher's and arrow's delay, no shield, `melee`: bow training's whole kills (docs/AUTOPLAY.md, "Bow training"). Auto never picks this build |
 
 The server refuses a spell above her Wizardry level
 (`types/common/apply.c`), so a spell's level is its archetype's. A wand or

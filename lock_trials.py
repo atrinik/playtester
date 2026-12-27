@@ -1719,7 +1719,7 @@ class LockTrialTask(BotTask):
         offered the trial goes on from there with its own retreat and
         recall. Her recall bookkeeping is the trip's own (FarmTask), so the
         trip does not know this fire was sent and may send its own."""
-        from .tasks import FarmTask
+        from .tasks import FarmTask, ready_recall_device, recall_apply_open
         await client.clear_actions()
         await client.set_combat(False)
         m = client.state.map
@@ -1742,17 +1742,14 @@ class LockTrialTask(BotTask):
         if not sources:
             return
         source = sources[0]
-        if source.item_type in (c.TYPE_ROD, c.TYPE_WAND) and not source.flags & c.ITEM_APPLIED:
-            await client.apply(source.tag)
+        if (source.item_type in (c.TYPE_ROD, c.TYPE_WAND) and
+                not source.flags & c.ITEM_APPLIED and
+                not recall_apply_open(client, source)):
+            await ready_recall_device(client, source)
             self._record(client, "lock-trial-recall", f"{self.site.subject}: readied {source.name}")
             return
-        if source.item_type in (c.TYPE_ROD, c.TYPE_WAND):
-            await client.fire(0)
-            note = getattr(client, "_note_spell_cast", None)
-            if note is not None:
-                note(source)
-        else:
-            await client.fire(0, source.tag)
+        # By its tag: tag 0 fires whatever is readied, an arrow included.
+        await client.fire(0, source.tag)
         self._record(client, "lock-trial-recall", f"{self.site.subject}: {source.name}")
 
     async def _tick_watch(self, client: Any) -> None:

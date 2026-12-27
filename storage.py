@@ -57,8 +57,9 @@ NAMED_RACES = (
 BAG_NEEDED = 0.50
 BAG_SPARE = 0.40
 
-# The index keeps at most this many entries.
-INDEX_LIMIT = 500
+# The index keeps at most this many entries. Her 225 kg chest alone held 591
+# (2026-12-27); a cut one hides what she owns and how full it is.
+INDEX_LIMIT = 4000
 
 # What goes into a carried bag of holding: gems and ammunition. Never her
 # coins (her wallet is read from the coins she carries) nor a heal or
@@ -142,6 +143,31 @@ def spare_key_rings(items: Iterable[Item]) -> list[Item]:
         return []
     empty.sort(key=lambda item: (-int(item.quality or 0), item.tag))
     return empty[1:]
+
+
+# What an ordinary empty bag weighs as the client shows it (arch
+# items/container, kg). One above it holds something.
+EMPTY_BAG_WEIGHTS = (("rucksack", 0.3), ("quiver", 0.25), ("sack", 0.25),
+                     ("bag", 0.2), ("pouch", 0.05))
+
+
+def empty_plain_bag(item: Item) -> bool:
+    """An ordinary bag with nothing in it. Never a magical one, a bag of
+    holding, a key ring, nor a sack she bought or placed (sack_stock)."""
+    name = item.name.strip()
+    if (item.item_type != c.TYPE_CONTAINER or item.flags & c.ITEM_MAGICAL or
+            bag_factor(item) is not None or SHOP_SACK.match(name) or PLACED_SACK.match(name)):
+        return False
+    empty = next((weight for word, weight in EMPTY_BAG_WEIGHTS
+                  if name.casefold().endswith(word)), None)
+    return empty is not None and 0 < float(item.weight or 0) <= empty + 1e-6
+
+
+def throwing_weapon(item: Item) -> bool:
+    """A throwing dagger, star, axe or hammer (never an arrow, bolt or
+    stone): no build of hers throws."""
+    return (item.item_type == c.TYPE_ARROW and
+            re.search(r"\bthrowing\b", item.name, re.I) is not None)
 
 
 def holds(bag: Item, item: Item) -> bool:

@@ -1014,7 +1014,7 @@ class OutingTests(AgendaFixture):
         self.client.state.savebed_map = HOME
         self.hurt(20)
         self.tick()
-        self.client.fire.assert_awaited_once_with(0)
+        self.client.fire.assert_awaited_once_with(0, 77)
         self.task.child.tick.assert_not_awaited()
         self.client.state.add_message(
             0, "ffffff", "You feel a force starting to build up inside you.")

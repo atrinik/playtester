@@ -531,6 +531,14 @@ def recent_player_kill(client: AtrinikClient, seconds: float = 2.5) -> bool:
     return False
 
 
+def last_kill_by_arrow(client: AtrinikClient) -> bool:
+    """Whether her newest kill was an arrow's: the server names what killed
+    ("You killed X with arrow.") unless it was her own blow (attack_kill)."""
+    text = next((raw for _, _, _, raw in reversed(getattr(client.state, "messages", ()))
+                 if raw.casefold().startswith("you killed ")), "")
+    return "arrow" in text.casefold().rpartition(" with ")[2] if " with " in text else False
+
+
 # Directional spells the server aims at the selected target when they are
 # launched: fire_bolt and fire_arch_from_position (server/spell_util.c) pass
 # it to projectile3d_launch, which turns the heading straight at it. They
@@ -1714,6 +1722,46 @@ RECALL_DEVICE_REFUSED_MESSAGE = re.compile(
     r"^The .+ (?:whines for a while, but nothing happens|"
     r"is impossible to handle for you)\.", re.I)
 RECALL_DEVICE_RETRY_SECONDS = 20.0
+
+
+def recall_apply_open(client: AtrinikClient, source: Item) -> bool:
+    """Whether an apply of this recall device was sent and never seen to
+    ready it. A second apply of a readied rod puts it away, so none is sent
+    then: the device is fired by its tag, which works if it is readied and
+    is refused (FIRE_NOT_HERS_MESSAGE) if it is not
+    (FarmTask._fire_recall, _drop_recall)."""
+    if source.flags & c.ITEM_APPLIED:
+        if getattr(client, "recall_apply_tag", 0) == source.tag:
+            _set_client(client, "recall_apply_tag", 0)
+        return False
+    return getattr(client, "recall_apply_tag", 0) == source.tag
+
+
+async def ready_recall_device(client: AtrinikClient, source: Item) -> None:
+    """Apply a recall device that is not readied, and note the apply as
+    unanswered until the device shows as readied (recall_apply_open)."""
+    _set_client(client, "recall_apply_tag", source.tag)
+    _set_client(client, "recall_apply_at", time.monotonic())
+    await client.apply(source.tag)
+
+
+# An unanswered apply of a recall device holds the bow for this long.
+RECALL_APPLY_SETTLE_SECONDS = 10.0
+
+
+def recall_open(client: AtrinikClient) -> bool:
+    """Whether a recall, any task's, is being readied, waits for her action
+    timer or awaits the server's answer. An apply of her bow sent behind it
+    would put the recall device away again."""
+    now = time.monotonic()
+    return bool(
+        recall_waiting(client) or
+        float(getattr(client, "recall_unanswered_until", 0.0) or 0.0) > now or
+        getattr(client, "recall_apply_tag", 0) and
+        now - float(getattr(client, "recall_apply_at", 0.0) or 0.0) <=
+        RECALL_APPLY_SETTLE_SECONDS)
+
+
 # A trip home by recall (FarmTask.start_recall_home) is given up for the
 # walk when it has not landed her at her savebed this long after it began:
 # readying the rod, her action timer, the answer and the force's flight
@@ -2023,6 +2071,14 @@ def sellable_valuables(client: AtrinikClient,
     return [item for item in _plain_sale_candidates(client, items)
             if item.item_type in storage.GEM_TYPES and
             not item.flags & c.ITEM_MAGICAL]
+
+
+def unused_stock(client: AtrinikClient, items: Sequence[Item] | None = None) -> list[Item]:
+    """Carried throwing weapons and empty ordinary bags (or ``items``', a
+    chest's): sold whatever her cash (owner request, 2026-12-27), as they
+    filled her chest. Only ordinary loot (_plain_sale_candidates)."""
+    return [item for item in _plain_sale_candidates(client, items)
+            if storage.throwing_weapon(item) or storage.empty_plain_bag(item)]
 
 
 # What an unknown gem, jewel, pearl or nugget pays once identified, by the
@@ -4531,7 +4587,8 @@ class InventoryCapabilityTask(BotTask):
             if self._timer_running(client):
                 return
             self._sent(client)
-            await client.fire(0)
+            # By its tag: tag 0 fires whatever is readied, an arrow included.
+            await client.fire(0, source.tag)
         elif source.item_type == c.TYPE_SPELL:
             if self._timer_running(client):
                 return
@@ -4568,12 +4625,41 @@ class InventoryCapabilityTask(BotTask):
             if self._timer_running(client):
                 return True
             self._sent(client)
-            await client.fire(0)
+            await client.fire(0, source.tag)
             return True
         if time.monotonic() - self._device_apply_at > 3.0:
             self._note_miss(client, self.MISS_SECONDS)
             self.fail(f"could not ready {self.purpose} device")
         return True
+
+
+@dataclass
+class BowShot:
+    """What bow training may shoot now (FarmTask.bow_training_shot)."""
+
+    distance: int
+    x: int
+    y: int
+    obj: Any
+    direction: int
+    bow: Item
+    arrows: Item
+
+
+@dataclass
+class BowFight:
+    """One training kill under way (FarmTask.bow_training_step)."""
+
+    target_id: int
+    archery: int
+    distance: int
+    started_at: float
+    hp: int                 # hers, as last seen
+    lost: int = 0           # her health lost, heals not counted against it
+    shots: int = 0
+    shot_at: float = float("-inf")
+    target_hp: int = 101    # its lowest health seen, in percent, and since when
+    progress_at: float = 0.0
 
 
 class FarmTask(BotTask):
@@ -5037,6 +5123,19 @@ class FarmTask(BotTask):
         # Whether the breakout latch is a pursued stand (bound by the health
         # floor) rather than a cornered breakout.
         self._stand_latch = False
+        # Bow training (bow_training_shot): whether her spot is safe with
+        # the bow, set by the farm circuit for its own spot only (None: no
+        # training); the fight under way; when she last shot or readied the
+        # bow; the apply sent for it (tag, when), and when the one that put
+        # it away was; until when it is left alone after a refused apply,
+        # and each target given up on.
+        self.bow_spot_safe: Callable[[AtrinikClient], bool] | None = None
+        self._bow_fight: BowFight | None = None
+        self._bow_step_at = float("-inf")
+        self._bow_apply: tuple[int, float] = (0, 0.0)
+        self._bow_put_away_at = float("-inf")
+        self._bow_refused_until = float("-inf")
+        self._bow_given_up: dict[int, float] = {}
         self._emergency_recall_source = 0
         self._emergency_recall_apply_at = 0.0
         self._emergency_recall_cast_at = 0.0
@@ -5647,6 +5746,9 @@ class FarmTask(BotTask):
         self._engaged_target = None
         if kill_confirmed:
             self.note_kill_cost(client)
+            if self._bow_fight is not None and self._bow_fight.target_id == target_id:
+                self.end_bow_fight(client, "killed" if last_kill_by_arrow(client)
+                                   else "finished without the bow")
         else:
             # Vanished without a kill: the fight is not measured.
             self._fight_start_hp = None
@@ -9700,14 +9802,22 @@ class FarmTask(BotTask):
             if self._emergency_recall_apply_at and
             time.monotonic() - self._emergency_recall_apply_at <=
             self.RECALL_APPLY_WINDOW_SECONDS else 0)
+        # Readying a recall device puts the bow away on the server; an apply
+        # of the bow sent after it would ready the bow again instead.
+        # Bow training keeps its bow and arrows while its rule holds
+        # (bow_training_shot), and an apply that puts the bow away is not
+        # sent twice.
+        launchers = not (self.allow_launchers or readying or recall_open(client) or
+                         self.bow_in_hand())
         ranged_item = next((
             item for item in client.state.inventory
             if (item.item_type in (c.TYPE_ROD, c.TYPE_WAND) or
-                not self.allow_launchers and
-                item.item_type in (c.TYPE_BOW, c.TYPE_ARROW)) and
+                launchers and item.item_type in (c.TYPE_BOW, c.TYPE_ARROW)) and
             item.flags & c.ITEM_APPLIED and item.tag != readying), None)
         if ranged_item is None:
             return False
+        if ranged_item.item_type in (c.TYPE_ROD, c.TYPE_WAND):
+            recall_apply_open(client, ranged_item)  # it did become readied
         await client.apply(ranged_item.tag)
         self._pull_launcher_tag = 0
         self._last_action = time.monotonic()
@@ -10454,6 +10564,197 @@ class FarmTask(BotTask):
         if recorder is not None:
             recorder("pull-wait-set-aside", f"target={obj.target_id}")
         return True
+
+    # Bow training: how far she shoots (a short bow's arrow flies 9
+    # squares), and how long an apply of the bow or arrows may stay
+    # unanswered; then it was refused, and the bow is left alone.
+    BOW_RANGE = 9
+    BOW_APPLY_SECONDS = 3.0
+    BOW_REFUSED_SECONDS = 600.0
+    # A held bow not used for this long goes away; a fight not shot at for
+    # BOW_FIGHT_GAP_SECONDS is over.
+    BOW_IDLE_SECONDS = 3.0
+    BOW_FIGHT_GAP_SECONDS = 10.0
+    # A target whose health reached no new low for this long is fought with
+    # her weapon for BOW_GIVE_UP_SECONDS. The kill itself has no limit: at
+    # archery 1 one takes about three minutes.
+    BOW_NO_PROGRESS_SECONDS = 45.0
+    BOW_GIVE_UP_SECONDS = 300.0
+    # No second arrow within this long of the last: the server's timer (12
+    # ticks for a short bow) may not have been reported yet.
+    BOW_SHOT_GAP_SECONDS = 1.0
+
+    def bow_in_hand(self) -> bool:
+        """Whether bow training readied, used or put away the bow just now
+        (BOW_IDLE_SECONDS): the loadout upkeep leaves it alone."""
+        return (time.monotonic() - max(self._bow_step_at, self._bow_put_away_at) <=
+                self.BOW_IDLE_SECONDS)
+
+    def bow_training_now(self) -> bool:
+        """Whether a training kill is under way: its slow XP says nothing
+        about the spot (FarmCircuitTask._observe_underperforming_spot)."""
+        return self._bow_fight is not None
+
+    def bow_training_shot(self, client: AtrinikClient, ratio: float) -> BowShot | None:
+        """The creature she may shoot for archery experience now, or None
+        (docs/AUTOPLAY.md, "Bow training").
+
+        All of it must hold: her spot passes the encounter limits with her
+        bow and without her shield (bow_spot_safe); her weapon's own rules
+        fight here (graded_build) and no spell trains; she carries the kit
+        (builds.training_kit); her health is above her heal line; her
+        recall rod can fire here, and no recall is open or in flight; and
+        exactly one hostile is in view, clearly weaker than her and no
+        caster (weak_threat_count), within BOW_RANGE with a clear flight
+        path, on a square its corpse can be reached on."""
+        from . import agenda, builds
+        now = time.monotonic()
+        if (self.bow_spot_safe is None or now < self._bow_refused_until or
+                not self.graded_build(client) or self.combat_spell or
+                ratio <= self.safety.heal_below or
+                recall_open(client) or self._recall_under_way() or
+                self._emergency_recall_landing(client)):
+            return None
+        m = client.state.map
+        cx, cy = m.width // 2, m.height // 2
+        seen = {}
+        for x, y, obj in m.targets(friendly=False):
+            entry = (max(abs(x - cx), abs(y - cy)), x, y, obj)
+            if obj.target_id not in seen or entry[0] < seen[obj.target_id][0]:
+                seen[obj.target_id] = entry
+        if len(seen) != 1:
+            return None
+        entry = next(iter(seen.values()))
+        distance, x, y, obj = entry
+        if (not 1 <= distance <= self.BOW_RANGE or
+                now < self._bow_given_up.get(obj.target_id, 0.0) or
+                not self.within_farm_map(client, x, y) or
+                self.weak_threat_count(client, [entry]) != 1 or
+                not self.target_tile_walkable(client, x, y) or
+                not self.bullet_ray_clear(client, x, y, obj.target_id)):
+            return None
+        direction = self._attack_direction(cx, cy, x, y)
+        # The server refuses a shot into a wall right beside her, in the
+        # sent direction, whatever way the arrow then flies (bow.c).
+        if self._ray_blocked_by_terrain(client, (cx, cy), c.DIRECTION_DELTAS[direction]):
+            return None
+        fight = self._bow_fight
+        kit = (builds.training_kit(client.state, least=1)
+               if fight is not None and fight.target_id == obj.target_id
+               else builds.training_kit(client.state))
+        if (kit is None or not agenda.ready_rod(client) or spell_blocked_here(client) or
+                not self.bow_spot_safe(client)):
+            return None
+        return BowShot(distance, x, y, obj, direction, kit[0], kit[1][0])
+
+    async def keep_bow_training(self, client: AtrinikClient, shot: BowShot | None,
+                                now: float) -> None:
+        """Every tick: count her health lost in a training kill, and put the
+        bow away once its rule no longer holds (or it goes unused), whatever
+        she does next: with it in hand her shield protects nothing."""
+        fight = self._bow_fight
+        if fight is not None:
+            hp = int(client.state.stats.get("hp", 0) or 0)
+            fight.lost += max(0, fight.hp - hp)
+            fight.hp = hp
+            if now - max(self._bow_step_at, fight.started_at) > self.BOW_FIGHT_GAP_SECONDS:
+                self.end_bow_fight(client, "stopped")
+        if (self.allow_launchers or self.bow_spot_safe is None or recall_open(client) or
+                now - self._bow_put_away_at <= self.BOW_IDLE_SECONDS or
+                shot is not None and now - self._bow_step_at <= self.BOW_IDLE_SECONDS):
+            return
+        self._bow_step_at = float("-inf")
+        self._bow_apply = (0, 0.0)
+        bow = next((item for item in client.state.inventory
+                    if item.item_type == c.TYPE_BOW and item.flags & c.ITEM_APPLIED), None)
+        if bow is not None:
+            self._bow_put_away_at = now
+            await client.apply(bow.tag)
+
+    async def bow_training_step(self, client: AtrinikClient, shot: BowShot) -> bool:
+        """One tick of a whole kill with the bow: ready the arrows, then the
+        bow, each by one apply, then an arrow each time the server takes one.
+        False when she fights on without it."""
+        now = time.monotonic()
+        if any(item.item_type in (c.TYPE_ROD, c.TYPE_WAND) and
+               item.flags & c.ITEM_APPLIED for item in client.state.inventory):
+            # Its own put-away (restore_combat_loadout) is not confirmed yet:
+            # her weapon until it is.
+            return False
+        target_id = shot.obj.target_id
+        fight = self._bow_fight
+        if fight is None or fight.target_id != target_id:
+            if fight is not None:
+                self.end_bow_fight(client, "stopped")
+            from . import builds
+            fight = self._bow_fight = BowFight(
+                target_id, builds.training_level(client.state), shot.distance, now,
+                int(client.state.stats.get("hp", 0) or 0), progress_at=now)
+            await client.clear_actions()
+        self._bow_step_at = now
+        self.remember_engagement(client, shot.x, shot.y, target_id)
+        await self.hold_caster_combat_off(client, now)
+        if getattr(client.state, "combat", False):
+            await client.set_combat(False)
+        for item in (shot.arrows, shot.bow):
+            if item.flags & c.ITEM_APPLIED:
+                continue
+            tag, sent_at = self._bow_apply
+            if tag != item.tag:
+                self._bow_apply = (item.tag, now)
+                if item is shot.bow:
+                    # Not in hand, so its last put-away is confirmed: the
+                    # next one goes at once (keep_bow_training).
+                    self._bow_put_away_at = float("-inf")
+                await client.apply(item.tag)
+            elif now - sent_at > self.BOW_APPLY_SECONDS:
+                # Refused (cursed, above her level), or never answered. Not
+                # sent again: a second apply of a readied bow puts it away.
+                self._bow_refused_until = now + self.BOW_REFUSED_SECONDS
+                self._bow_step_at = float("-inf")
+                self.end_bow_fight(client, f"refused {item.name}")
+                return False
+            fight.progress_at = now
+            self._last_action = now
+            return True
+        self._bow_apply = (0, 0.0)
+        target_hp = int(shot.obj.target_hp or 0)
+        if target_hp <= 0 and getattr(client.state, "target_id", 0) == target_id:
+            target_hp = int(client.state.stats.get("target_hp", 0) or 0)
+        if 0 < target_hp < fight.target_hp:
+            fight.target_hp, fight.progress_at = target_hp, now
+        elif now - fight.progress_at > self.BOW_NO_PROGRESS_SECONDS:
+            self._bow_given_up[target_id] = now + self.BOW_GIVE_UP_SECONDS
+            self._bow_step_at = float("-inf")
+            self.end_bow_fight(client, "gave up")
+            return False
+        if (getattr(client.state, "target_id", 0) != target_id and
+                not await select_target(client, shot.x, shot.y, target_id)):
+            self.release_engagement(target_id)
+            return True
+        if (now - fight.shot_at < self.BOW_SHOT_GAP_SECONDS or
+                effective_action_time(client, now - HEAL_TIMER_MARGIN) or
+                heal_waiting(client)):
+            return True
+        # By its tag: the server fires it only while it is the readied one.
+        await client.fire(shot.direction, shot.bow.tag)
+        fight.shots += 1
+        fight.shot_at = now
+        return True
+
+    def end_bow_fight(self, client: AtrinikClient, result: str) -> None:
+        """Record a training kill, or its end without one (``bow-training``),
+        so the trial can be measured; one that never shot only if refused."""
+        fight, self._bow_fight = self._bow_fight, None
+        recorder = getattr(client, "record_action", None)
+        if fight is None or recorder is None or not (
+                fight.shots or result.startswith("refused")):
+            return
+        recorder("bow-training",
+                 f"{result}: archery={fight.archery} shots={fight.shots} "
+                 f"seconds={time.monotonic() - fight.started_at:.0f} "
+                 f"health-lost={fight.lost} distance={fight.distance} "
+                 f"target-health={min(100, fight.target_hp)}%")
 
     async def ranged_pull(self, client: AtrinikClient,
                           targets: list[tuple]) -> bool:
@@ -12035,8 +12336,9 @@ class FarmTask(BotTask):
         await client.clear_actions()
         await client.set_combat(False)
         if (source.item_type in (c.TYPE_ROD, c.TYPE_WAND) and
-                not source.flags & c.ITEM_APPLIED):
-            await client.apply(source.tag)
+                not source.flags & c.ITEM_APPLIED and
+                not recall_apply_open(client, source)):
+            await ready_recall_device(client, source)
             self._emergency_recall_apply_at = now
             self._hold_for_recall(client)
             return True
@@ -12071,6 +12373,7 @@ class FarmTask(BotTask):
         loadout upkeep leaves it alone however long the timer) and False is
         returned, so the caller's retreat and potions still run.
         """
+        recall_apply_open(client, source)  # settled, if it shows as readied
         # One server tick past the client's countdown, as heals wait: a
         # device's fire that comes too early is dropped without a word.
         if (float(client.state.stats.get("action_time", 0) or 0) > 0 and
@@ -12109,17 +12412,12 @@ class FarmTask(BotTask):
     async def _fire_recall(self, client: AtrinikClient, source: Item) -> None:
         """Send the recall fire from ``source``; its answer is read later."""
         self._emergency_recall_feedback = _message_position(client)
+        # By its tag, a device too: the server fires the readied device only
+        # if it is this one, and refuses otherwise. Tag 0 fires whatever is
+        # readied, an arrow from a bow included.
+        await client.fire(0, source.tag)
         if source.item_type in (c.TYPE_ROD, c.TYPE_WAND):
-            await client.fire(0)
             self._recall_fired(client, source)
-            # fire(0) names no item, so the client cannot note where the
-            # readied device was used: note it, so a "Something blocks" or
-            # countermagic answer marks the square and map she fired on.
-            note = getattr(client, "_note_spell_cast", None)
-            if note is not None:
-                note(source)
-        else:
-            await client.fire(0, source.tag)
         self._emergency_recall_sent_at = time.monotonic()
         # Until the server answers, nothing may clear its command buffer
         # (AtrinikClient.send). It runs commands in order, so a heal sent
@@ -12149,7 +12447,9 @@ class FarmTask(BotTask):
             text = str(entry[-1]).strip()
             if RECALL_BUILDING_MESSAGE.match(text):
                 return True
-            if RECALL_REFUSED_MESSAGE.match(text):
+            if (RECALL_REFUSED_MESSAGE.match(text) or
+                    FIRE_NOT_HERS_MESSAGE.match(text) or
+                    FIRE_RECOVERING_MESSAGE.match(text)):
                 return text
         return None
 
@@ -12195,6 +12495,16 @@ class FarmTask(BotTask):
             if retry is None:
                 retry = client.recall_device_retry_at = {}
             retry[tag] = time.monotonic() + RECALL_DEVICE_RETRY_SECONDS
+        elif source is not None and recall_apply_open(client, source):
+            # Refused, or no word: the apply did not ready it, or the fire
+            # behind it has gone off. It may be applied again, but another
+            # source goes first.
+            _set_client(client, "recall_apply_tag", 0)
+            if len(self.emergency_recall_candidates(client)) > 1:
+                retry = getattr(client, "recall_device_retry_at", None)
+                if retry is None:
+                    retry = client.recall_device_retry_at = {}
+                retry[tag] = time.monotonic() + RECALL_DEVICE_RETRY_SECONDS
         self._recall_answered(client)
         self._emergency_recall_sent_at = 0.0
         self._emergency_recall_cast_at = 0.0
@@ -12328,8 +12638,8 @@ class FarmTask(BotTask):
         self._emergency_recall_apply_at = now
         await client.clear_actions()
         await client.set_combat(False)
-        if not rod.flags & c.ITEM_APPLIED:
-            await client.apply(rod.tag)
+        if not rod.flags & c.ITEM_APPLIED and not recall_apply_open(client, rod):
+            await ready_recall_device(client, rod)
         else:
             await self._fire_when_recovered(client, rod)
         return ""
@@ -13305,7 +13615,10 @@ class FarmTask(BotTask):
             # (CASTER_HOLD_SECONDS), so a throttled tick keeps it, and its
             # next cast goes as soon as the server takes it too.
             mode = self._pack_mode
-            if (mode and mode[1] == "hold" and
+            if now - self._bow_step_at <= self.BOW_IDLE_SECONDS:
+                # She shoots (bow_training_step): no swing between shots.
+                await self.hold_caster_combat_off(client, now)
+            elif (mode and mode[1] == "hold" and
                     time.time() - mode[0] < self.CASTER_HOLD_SECONDS):
                 cone_cast_due = self.cone_cast_due(client, now)
                 _set_client(client, "engine_wake_at", self._cone_wake_at(client, now))
@@ -13412,6 +13725,10 @@ class FarmTask(BotTask):
             return
         if await self.recall_pending_step(client):
             return
+        # Bow training: the shot her rule allows now, or None and the bow
+        # goes away before anything else she does.
+        bow_shot = self.bow_training_shot(client, ratio)
+        await self.keep_bow_training(client, bow_shot, now)
         if (fight_contact and self._engaged_target is None and
                 not contact_threats and set_aside_threats):
             # Hit with only set-aside pulls and their packmates in view: step
@@ -13882,6 +14199,10 @@ class FarmTask(BotTask):
                 entry for entry in targets
                 if entry[0] <= 1 or active_threat(entry) or
                 self.lone_pull_candidate(client, entry)]
+        if (bow_shot is not None and pack_target is None and
+                {entry[3].target_id for entry in targets} == {bow_shot.obj.target_id} and
+                await self.bow_training_step(client, bow_shot)):
+            return
         if (engaged is None and pack_target is None and
                 nearest_threat is not None and nearest_threat[0] > 2):
             pull_candidate = min(
@@ -16273,7 +16594,8 @@ class RetrieveItemsTask(BotTask):
                  predicate: Callable[[Item], bool] | None = None,
                  select: Callable[[AtrinikClient, list[Item]], set[int]] | None = None,
                  indexer: "storage.ChestIndexer | None" = None,
-                 max_weight_ratio: float | None = None):
+                 max_weight_ratio: float | None = None,
+                 most: dict[int, int] | None = None):
         super().__init__(f"retrieve:{container_name}")
         self.container_name = container_name.casefold()
         # A sack she named is found by its exact name (DepositItemsTask).
@@ -16289,6 +16611,11 @@ class RetrieveItemsTask(BotTask):
         self.indexer = indexer
         # Stop taking more once carrying this share of the weight limit.
         self.max_weight_ratio = max_weight_ratio
+        # The most to take of a stack (tag -> number); without an entry the
+        # whole stack. ``select`` may fill it. Such a part is asked for once:
+        # the stack stays in the container, smaller, under its own tag.
+        self.most = most if most is not None else {}
+        self._part_of: dict[int, int] = {}
         # Tags moved out of the container (requested; the server confirms).
         self.retrieved: set[int] = set()
         self._matched = False
@@ -16368,21 +16695,26 @@ class RetrieveItemsTask(BotTask):
             item for item in contents
             if (any(pattern.search(item.name) for pattern in self.patterns) or
                 (self.predicate is not None and self.predicate(item)) or
-                item.tag in selected)
+                item.tag in selected) and
+            # A part that has left its stack is taken.
+            item.quantity >= self._part_of.get(item.tag, 0)
         ]
+
+        def taking(item: Item) -> int:
+            return min(item.quantity, self.most.get(item.tag, item.quantity))
         limit = float(client.state.stats.get("weight_limit", 0) or 0)
         if self.max_weight_ratio is not None and limit > 0:
             # Take only what fits under the cap, counting what she carries and
             # what was already requested but has not arrived yet.
             pending = [item for item in items if item.tag in self.retrieved]
             room = limit * self.max_weight_ratio - sum(
-                item.weight * item.quantity
-                for item in (*client.state.inventory, *pending))
+                item.weight * item.quantity for item in client.state.inventory) - sum(
+                item.weight * taking(item) for item in pending)
             fresh = []
             for item in items:
                 if item.tag in self.retrieved:
                     continue
-                weight = item.weight * item.quantity
+                weight = item.weight * taking(item)
                 if weight <= room:
                     fresh.append(item)
                     room -= weight
@@ -16403,12 +16735,16 @@ class RetrieveItemsTask(BotTask):
                       " still in the container")
             return
         for item in items[:5]:
+            if item.tag in self._part_of:
+                continue
+            number = taking(item)
             self.retrieved.add(item.tag)
             self._sent_at.setdefault(item.tag, now)
-            if self.indexer is not None:
+            if number < item.quantity:
+                self._part_of[item.tag] = item.quantity
+            elif self.indexer is not None:
                 self.indexer.retrieval_sent(item)
-            await client.move_item(
-                client.state.player_tag, item.tag, item.quantity)
+            await client.move_item(client.state.player_tag, item.tag, number)
 
 
 class PickUpFloorTask(BotTask):

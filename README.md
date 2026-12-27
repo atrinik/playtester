@@ -541,7 +541,9 @@ more XP, an hour's hold; a safer build wins at once). A caster's spell
 damage is her sampled hits, kept in her memory, or before any the server
 formula's estimate; a caster build is rated on a spot only when one bar
 kills a monster there. A build whose profile her real numbers cannot give
-is never rated. A build she cannot
+is never rated. Auto never fields the bow build; she uses a short bow only to
+train archery, one weak monster at a time
+([docs/AUTOPLAY.md](docs/AUTOPLAY.md#bow-training)). A build she cannot
 field falls back with a "Build gap" alert, and a "get this build" errand
 learns the spell it needs from a spell seller (first Firestorm from
 Dunowen) once she can pay it from true surplus (after identifying what
@@ -593,7 +595,9 @@ consumables. The rest goes to her apartment chests, and some is sold:
   and the 45 kg desk at 5,4. Storage fills the first one not known to be
   full; when one answers full she goes to the
   next at once, and only when every chest is full does storage back off
-  for 6 hours. A chest's full mark lasts as long as that backoff. A
+  for 6 hours. A chest that took some and had no room for the rest sends
+  her on too, but the last one stays open for small things. A chest's full
+  mark lasts as long as that backoff. A
   visit opens one chest and takes out only what that chest holds: a
   routine visit goes to the chest holding her stored bag of holding while
   she needs it, else the one holding most of her active build's stored
@@ -682,7 +686,12 @@ consumables. The rest goes to her apartment chests, and some is sold:
   she gives it up and the dashboard warns `bag-readied` ("Bag left
   readied: pickups go into it"). The bag is fetched from home once she
   needs it (above 50%), before the 65% storage trigger, since the bag is
-  what keeps her below it. Other containers go home; a duplicate plain
+  what keeps her below it. Of other containers, empty ordinary bags
+  (by their weight; never a magical one, a key ring or a linen sack she
+  may place) are sold with her junk, and so are throwing weapons, which
+  no build of hers uses (owner request, 2026-12-27: they filled her
+  chest). A chest visit takes the stored ones out for the next sale, as
+  far as they fit under the 65%. The rest go home; a duplicate plain
   container (same name, empty weight) is sold.
 - **Locks.** Her protector locks only what she must never lose (owner
   decision, 2026-12-07): quest items, keys, talismans, artifacts, unread
