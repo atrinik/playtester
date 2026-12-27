@@ -265,7 +265,13 @@ class HuntTests(unittest.TestCase):
             self.client.state.stats.update(hp=590)
             self.others.append({"at": [4, 10], "flags": 0, "id": 70, "name": "slime"})
         self.after_bolt = block
-        self.run_for(30)
+        with mock.patch.object(type(self.task.task.safety), "enforce",
+                               mock.AsyncMock(return_value=True)) as enforce:
+            self.run_for(1.5)
+            enforce.reset_mock()
+            self.run_for(30)
+        # With no step to lose she heals.
+        self.assertGreater(enforce.await_count, 10)
         self.assertEqual(self.task.status, TaskStatus.FAILED)
         self.assertIn("the way out was blocked (she was hurt)", self.task.error)
         self.assertEqual(self.at[0], ISLE)
@@ -316,6 +322,13 @@ class HuntTests(unittest.TestCase):
                 self.say("You killed red wyrm with magic bullet.")
         self.run_for(20, last_hit)
         self.assertEqual((self.task.result, self.task.tally["visits"]), ("killed it", 1))
+
+    def test_a_kill_counts_with_the_way_out_blocked(self):
+        self.dragon["hp"] = 100
+        self.after_bolt = lambda: self.others.append(
+            {"at": [4, 10], "flags": 0, "id": 70, "name": "slime"})
+        self.run_for(30)
+        self.assertEqual((self.task.status, self.task.result), (TaskStatus.COMPLETE, "killed it"))
 
     def test_nobody_there_is_no_failure(self):
         self.dragon["hp"] = 0

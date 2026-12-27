@@ -502,15 +502,18 @@ class HuntTask(BotTask):
                 self._sent = None
                 client.record_action("hunt-leave", self.leaving)
         if self.leaving:
-            # Steps only: a heal clears the server's queue, her step in it.
+            # A heal clears the server's queue, her step in it: only with no
+            # way to step.
             place = self._here(client)
             if self._stood is None or self._stood[0] != place:
                 self._stood = place, now
             elif now - self._stood[1] > self.STUCK_SECONDS:
                 # Autoplay's own walks fight their way out, or recall.
-                self._end(client, f"the way out was blocked ({self.leaving})")
+                self._end(client, "" if self.result else
+                          f"the way out was blocked ({self.leaving})")
                 return
-            await self._step(client, self.door.exit, now)
+            if not await self._step(client, self.door.exit, now):
+                await self.task.safety.enforce(client, top_up=False)
             return
         if self._here(client)[1:] != self.door.square:
             if not await self._step(client, self.door.square, now):
