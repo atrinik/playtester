@@ -295,10 +295,13 @@ SERVER_RELEASE_WAIT_SECONDS = 30.0
 FEEDBACK_SCREEN_SECONDS = 60.0
 # How often the pattern producers (note_pattern_feedback) run.
 PATTERN_FEEDBACK_SECONDS = 15 * 60.0
+# How long after a drop that seemed silent the server may still say why.
+SILENT_REFUSAL_SECONDS = 1.0
 # Her records that a self-bug pattern counts (feedback_producers.self_pattern).
 PATTERN_ACTIONS = frozenset((
     "event-loop-stall", "autoplay-farm-stall", "navigation-route-failure-escape",
-    "farm-zone-quarantine", "shop-upgrade-buy", "obsolete-food-drop"))
+    "farm-zone-quarantine", "shop-upgrade-buy", "obsolete-food-drop",
+    "long-stall"))
 
 
 def _locked_content_inputs() -> str:
@@ -589,6 +592,9 @@ class AtrinikClient:
         # her memory and saved by note_pattern_feedback when changed.
         self._feedback_patterns: dict[str, dict] = {}
         self._feedback_patterns_dirty = False
+        # FIREs that seem dropped without a word, until one could have come
+        # (note_silent_refusal): (monotonic, cause, via).
+        self._silent_refusals: deque[tuple[float, str, str]] = deque(maxlen=20)
         # When note_pattern_feedback last ran its producers (monotonic).
         self._pattern_feedback_at = float("-inf")
         self.feedback_private_names: set[str] = set()
@@ -2735,8 +2741,8 @@ class AtrinikClient:
         """Ask the live server's release with the ordinary player command
         "/version", once a session after login (owner decision,
         2026-12-11). The answer (``_note_server_release``) decides which
-        "+N" rule her gear model follows (equipment.live_plus_n_effect);
-        issue versions stay on the lock (feedback_producers.versions)."""
+        "+N" rule her gear model follows (equipment.live_plus_n_effect)
+        and the server version of her reports (feedback_versions)."""
         self._server_release_pending = True
         self._server_release_wait_until = time.monotonic() + SERVER_RELEASE_WAIT_SECONDS
         await self.execute_client_command("/version")
@@ -2865,7 +2871,10 @@ class AtrinikClient:
         self._note_tile_refusal_line(text)
         self._note_server_release(msg_type, text)
         if from_server(self.state.messages[-1]):
+            told = self.fire_told
             note_fire_told(self, text.strip(), time.monotonic())
+            if self.fire_told is not told:
+                self._refusal_was_told()
         # Only what a review reads (time, type, text), bounded in size as well
         # as count: a report's own text length of each line, and no other
         # server field (a frame can be megabytes).
@@ -3232,6 +3241,9 @@ class AtrinikClient:
             key = (finding.fingerprint, finding.occurrence, detail)
             if key in self._feedback_noted:
                 continue
+            server = self.feedback_versions().get("server")
+            if server and "server" in finding.evidence.get("versions", {}):
+                finding.evidence["versions"]["server"] = server
             try:
                 names = self._feedback_other_names() if others is None else others
                 stored = feedback.note(self._memory_store(), character, finding, at=at,
@@ -3574,15 +3586,28 @@ class AtrinikClient:
                 if isinstance(entry, dict)}
         return None, "", set()
 
+    def feedback_versions(self) -> dict[str, str]:
+        """What a report is about: the build's locked inputs, and the live
+        server's release once "/version" told it. Against the locked one
+        (v5.99.0 while v5.151.0 ran, 2026-12-27) an issue closed in it could
+        never come back."""
+        versions = feedback_producers.versions()
+        release = self.state.server_release
+        if release is not None:
+            versions["server"] = "v{}.{}.{}".format(*release)
+        return versions
+
     def _pattern_version(self, group: str) -> str:
         """The version a pattern group's counts are kept under: the one its
         draft's repository is about (feedback.relevant_version), so an issue
         closed as fixed is filed again only from newer events."""
-        versions = feedback_producers.versions()
+        versions = self.feedback_versions()
         if group == "refusal":
             return feedback.relevant_version("atrinik/classic", versions)
         if group == "farm":
             return feedback_producers.analyzer_release()
+        if group == "content":
+            return feedback.relevant_version("atrinik/content", versions)
         return feedback.relevant_version("atrinik/playtester", versions)
 
     def _tally(self, key: str, pattern: str, group: str, *, info: dict | None = None,
@@ -3620,9 +3645,25 @@ class AtrinikClient:
                 x=int(record.get("x") or 0), y=int(record.get("y") or 0), authored=authored)
             if found is not None:
                 key, pattern, info = found
-                self._tally(key, pattern, "self", info=info)
+                minutes = info.get("minutes")
+                amounts = {"n": 1, "minutes": minutes} if minutes else {}
+                self._tally(key, pattern, "self", info=info, **amounts)
         except Exception:
             log.exception("self-bug pattern not counted")
+
+    def note_trip_failure(self, why: str, goal: str, blocker: Any = None) -> None:
+        """A quest step or exploring trip of hers came to nothing without
+        danger (AutoplayTask._end_outing): ``why`` in its own words, the map
+        it was for, and the authored creature (a graph spawn) that closed
+        the only way, if one did. Never fails play."""
+        try:
+            found = feedback_producers.trip_pattern(why, goal, blocker)
+            if found is not None:
+                key, pattern, info = found
+                self._tally(key, pattern, "content" if blocker is not None else "self",
+                            info=info)
+        except Exception:
+            log.exception("failed trip not counted")
 
     def note_silent_refusal(self, cause: str, via: str) -> None:
         """A FIRE the server dropped without a word (SafetyPolicy._settle_heal,
@@ -3630,9 +3671,29 @@ class AtrinikClient:
         action timer followed it, with no message) or "unanswered" (no
         timer, no text); ``via`` an authored spell name or a generic family,
         never a shown name. Counted towards the server-silence draft
-        (feedback_producers.silent_refusals). Never fails play."""
+        (feedback_producers.silent_refusals), once SILENT_REFUSAL_SECONDS
+        brought no word about it: her swing's timer is sent a server tick
+        before the message. Never fails play."""
         if cause not in feedback_producers.REFUSAL_CAUSES:
             return
+        self._count_silent_refusals()
+        self._silent_refusals.append((time.monotonic(), cause, via))
+
+    def _refusal_was_told(self) -> None:
+        """The server just said why it dropped a FIRE: those that seemed
+        silent a moment ago were not."""
+        self._count_silent_refusals()
+        self._silent_refusals.clear()
+
+    def _count_silent_refusals(self, *, force: bool = False) -> None:
+        """Count the drops no word came about in SILENT_REFUSAL_SECONDS."""
+        now = time.monotonic()
+        while self._silent_refusals and (
+                force or now - self._silent_refusals[0][0] >= SILENT_REFUSAL_SECONDS):
+            _, cause, via = self._silent_refusals.popleft()
+            self._count_silent_refusal(cause, via)
+
+    def _count_silent_refusal(self, cause: str, via: str) -> None:
         try:
             entry = self._feedback_patterns.get(feedback_producers.refusal_key(cause)) or {}
             known = entry.get("info", {}).get("via")
@@ -3700,12 +3761,13 @@ class AtrinikClient:
         """Save her pattern counts when they changed (pruned, and no larger
         than what loading reads back), and at most every
         PATTERN_FEEDBACK_SECONDS (or with ``force``) run the producers over
-        them: silent server refusals, farm balance and her own bugs. Each
+        them: silent server refusals, farm balance, closed ways and her own bugs. Each
         draft is dated by its newest qualifying day. Runs on the queue's
         screen loop; never fails play."""
         character = getattr(self, "_memory_character", "")
         if not character or character != self.state.player_name:
             return
+        self._count_silent_refusals(force=force)
         if self._feedback_patterns_dirty:
             try:
                 feedback_producers.prune_patterns(
@@ -3731,6 +3793,9 @@ class AtrinikClient:
                 fp.farm_balance(patterns, stats=stats, at=at, since=self._fixed_since(
                     character, "balance", fp.BALANCE_REPO, fp.BALANCE_SUBJECT,
                     fp.BALANCE_CLAIM)),
+                fp.blocked_ways(patterns, stats=stats, at=at, since=self._fixed_since(
+                    character, "clarity", "atrinik/content", fp.BLOCKED_SUBJECT,
+                    fp.BLOCKED_CLAIM)),
                 *fp.self_bugs(patterns, stats=stats, at=at, since={
                     pattern: self._fixed_since(character, "bug", "atrinik/playtester",
                                                f"self:{pattern}", spec["claim"])

@@ -7428,6 +7428,23 @@ class NavigateTask(BotTask):
 
 
 FRIEND_CLOSED = "someone friendly closes the only way"
+# How near the square she waited on he stands, as authored.
+FRIEND_CLOSED_REACH = 3
+_FRIEND_CLOSED_AT = re.compile(rf" at (/\S+) (-?\d+),(-?\d+): {FRIEND_CLOSED}")
+
+
+def closing_friend(graph, why: str) -> NamedSpawn | None:
+    """The authored friendly character who closed the only way in the
+    failure ``why`` (NavigateThenTask._no_step_stall), or None: then it was
+    someone else, perhaps a player, and nobody is named."""
+    match = _FRIEND_CLOSED_AT.search(str(why or ""))
+    if match is None:
+        return None
+    path, x, y = match.group(1), int(match.group(2)), int(match.group(3))
+    near = [(max(abs(spawn.x - x), abs(spawn.y - y)), spawn)
+            for spawn in graph.named_spawns.get(path, ()) if spawn.peaceful]
+    return min((found for found in near if found[0] <= FRIEND_CLOSED_REACH),
+               key=lambda found: found[0], default=(0, None))[1]
 
 
 class NavigateThenTask(BotTask):

@@ -50869,6 +50869,7 @@ class FeedbackPatternTests(unittest.TestCase):
         self.assertEqual(feedback.relevant_version("atrinik/classic", fp.versions()), version)
         # Live counts are kept under that version too.
         client.note_silent_refusal("unanswered", "minor healing")
+        client._count_silent_refusals(force=True)
         self.assertEqual(list(client._feedback_patterns[fp.refusal_key("unanswered")]["days"]),
                          [f"{time.strftime('%Y-%m-%d', time.gmtime())}@{version}"])
 
@@ -63627,8 +63628,12 @@ class FirestormPackTacticsTests(unittest.TestCase):
     @staticmethod
     def answer(client, timer):
         """The server's new action timer reaches her."""
+        now = time.monotonic()
         client.state.stats["action_time"] = timer
-        client.state.stat_observed_at["action_time"] = time.monotonic()
+        client.state.stat_observed_at["action_time"] = now
+        updates = getattr(client, "_action_timer_log", None)
+        if updates is not None:  # its handler heard the stats event
+            updates.append((now, timer))
 
     @staticmethod
     async def notify(client):
@@ -63682,6 +63687,11 @@ class FirestormPackTacticsTests(unittest.TestCase):
         client.server_ready_at -= seconds
         for name in client.state.stat_observed_at:
             client.state.stat_observed_at[name] -= seconds
+        updates = getattr(client, "_action_timer_log", None)
+        if updates is not None:
+            shifted = [(at - seconds, timer) for at, timer in updates]
+            updates.clear()
+            updates.extend(shifted)
         task._last_action -= seconds
         task._last_spell_at -= seconds
         task._last_finisher_at -= seconds
@@ -68985,6 +68995,8 @@ from .test_danger import (FightNoteTests, LearnedKindsTests,  # noqa: E402,F401
 
 
 # What hit her: creatures, their spells, traps, illnesses (damage_sources.py).
+from .test_blind_spots import (LateConeTests, LongStallTests, ReportTests,  # noqa: E402,F401
+                               ShutWayTests)
 from .test_damage_sources import (AuthoredContentTests, FightNoteSourceTests,  # noqa: E402,F401
                                   LearnFromFightTests, ReviewSourceTests,
                                   TracerTests, TrapSafetyTests)

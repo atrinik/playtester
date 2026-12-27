@@ -70,6 +70,9 @@ RANK = {"idle": 0, "circling": 1, "pacing": 2, "held": 2}
 # The same rule on the same map this soon again counts in the first scene.
 SCENE_REPEAT_SECONDS = 30 * 60.0
 SCENES_AN_HOUR = 12
+# A stall of this many minutes goes into her decision log, and counts
+# towards a report (feedback_producers, "long-stall").
+LONG_STALL_MINUTES = 10
 SCENE_BYTES = 48 * 1024
 SCENE_MESSAGES = 40
 SCENE_TRAIL = 300
@@ -319,7 +322,8 @@ class _Scene:
         # When she last did what the rule names (circling: entered the map).
         self.seen_at, self.seen = at, now
         self.checked = now
-        self.count, self.seconds = 1, 0.0
+        # ``told``: the seconds already in her decision log (long-stall).
+        self.count, self.seconds, self.told = 1, 0.0, 0.0
         self.ended = 0.0
 
 
@@ -918,6 +922,10 @@ class ActivityRecorder:
             while len(self._recent) > 50:
                 del self._recent[next(iter(self._recent))]
         self._update_scene(scene, scene.seen_at, why)
+        minutes = int((scene.seconds - scene.told) // 60)
+        if minutes >= LONG_STALL_MINUTES:
+            scene.told = scene.seconds
+            self.client.record_action("long-stall", f"{scene.rule} for {minutes} min")
 
     # Ends.
 

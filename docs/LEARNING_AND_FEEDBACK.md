@@ -2895,10 +2895,12 @@ differs from the text above:
   from the game, always rendered as inline code; game text is only ever an
   excerpt. Server formulas go in their own "What the server source says"
   section, beside the "What the content says" of 4.10.3. "Where" names the
-  locked content and Classic server releases (read from the lock as JSON)
-  and this playtester's build. Her `/version` learns the live server's
-  release, but "Where" and recurrence stay on the lock (owner decision,
-  2026-12-11); the live release decides only her "+N" rule (4.8.1). A
+  locked content release (read from the lock as JSON), this playtester's
+  build and the live Classic server's release, once her `/version` told it
+  (`client.feedback_versions`; until then the locked one). Recurrence uses
+  the same versions (owner decision, 2026-12-27): against the lock, an issue
+  closed in the locked server release could never come back while a newer
+  server ran. A
   map is named only when its path is an authored one (starting
   with "/", and not a player's unique map under `/players/`); otherwise the
   draft names none, and a typo on such a map is not drafted. No rendered
@@ -3289,7 +3291,10 @@ there.
   counts, nor does a potion or scroll. Nor does a FIRE the server said it
   dropped ("You are still recovering." and the like, since
   https://github.com/atrinik/classic/pull/702), or one dropped just after
-  such a word, which it says once per action timer. A cause is drafted once it counted
+  such a word, which it says once per action timer; a drop is counted only
+  once a second brought no such word (`SILENT_REFUSAL_SECONDS`). A cone is
+  judged by the first timer within `CAST_ACK_SECONDS` of its send, however
+  late that is asked: a later swing says nothing about it. A cause is drafted once it counted
   5 or more on 3 or more days of the last 14: one aggregate draft, an item
   per cause with its total, days and the authored spell names (an item
   only as "a heal item"). It differs from `heal_unanswered`
@@ -3311,7 +3316,7 @@ there.
   It is evidence, not a request to change the game (4.10.1).
 - **Her own bugs** (`self_bugs`, subject `self:<pattern>`, `bug` for
   `atrinik/playtester`). One aggregate draft per pattern, an item per
-  signature (the 20 most frequent), so at most five drafts exist: from her
+  signature (the 20 most frequent), so at most seven drafts exist: from her
   own records (`client.record_action`, `self_pattern`):
   `event-loop-stall` by its innermost three sampled frames without line
   numbers (a record cut at the watchdog's 1600 characters still parses; its
@@ -3329,7 +3334,21 @@ there.
   decision); it is named by its authored archetype when her face index
   knows it, else only by a signature of its folded shown name, which her
   decision ledger resolves. Maps are checked again when a draft is made,
-  so a stored player map is never named.
+  so a stored player map is never named. Two more since 2026-12-27 (owner
+  decision): `trip-failed`, a quest step or exploring trip that came to
+  nothing (`client.note_trip_failure`), by the map its walk could not reach
+  and the reason without places and numbers, 3 or more on 2 or more days (a
+  trip ended by danger never counts: that place is too strong for her); and
+  `long-stall`, by authored map and rule, when her stalls of
+  `activity.LONG_STALL_MINUTES` (10) or more there add up to 30 minutes in
+  the 14 days, on one day or more.
+- **Closed ways** (`blocked_ways`, subject `map:blocked-way`, `clarity` for
+  `atrinik/content`, owner decision, 2026-12-27). A trip that failed because
+  someone friendly closed the only way (`navigation.FRIEND_CLOSED`) counts
+  here when an authored peaceful spawn stands within 3 squares of where she
+  waited (`navigation.closing_friend`); anyone else may be a player, is never
+  named, and counts as `trip-failed`. An item per character with 3 or more
+  trips on 2 or more days: name, map, square, and where she was going.
 - **atrinik/tools.** `feedback.REPOS` includes it, with the analyzer
   release as its relevant version. The feedback App has access to every
   `atrinik` repository and the `playtester` label exists there (owner,

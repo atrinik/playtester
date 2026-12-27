@@ -21,7 +21,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 from typing import Any, Iterable
 
-from . import (constants as c, navigation, planner, quest_keys, route_events,
+from . import (constants as c, feedback_producers, navigation, planner, quest_keys, route_events,
                unlocks)
 from .catalog_quest_tasks import (POLICIES, RECOMMENDED_QUEST_ORDER, active_part,
                                   quest_level, quest_transit_level, trip_danger)
@@ -42,6 +42,13 @@ FARM_STRETCH_SECONDS = 45 * 60.0
 DANGER_WAIT_SECONDS = (6 * 3600.0, 7 * 24 * 3600.0)
 FAILURE_WAIT_SECONDS = (3600.0, 24 * 3600.0)
 STRONGER_LEVELS = 2
+# A way that was shut on this many tries stays shut: she waits this long, or
+# until her keys, her quests or the world she plans with changed or she is
+# BLOCKED_LEVELS stronger, but no less than the usual wait. Live, from
+# 2026-12-24 to 27, she stood before the same doorway nine times.
+BLOCKED_TRIES = 3
+BLOCKED_WAIT_SECONDS = 7 * 24 * 3600.0
+BLOCKED_LEVELS = 5
 # A record this long past its wait is forgotten, and its count with it.
 FORGET_SECONDS = 14 * 24 * 3600.0
 MAX_TRIES = 200
@@ -95,6 +102,14 @@ def round_trip_maps(graph: Any, home: tuple[str, tuple[int, int]],
                 back.add(room)
                 queue.append(room)
     return frozenset(rooms[room][0] for room in back)
+
+
+def way_shut(why: str) -> bool:
+    """Whether a trip failed at a way that is shut, not at time or danger:
+    a friend stands in it, or the world she knows has none. (A route refused
+    only round known hazards opens again by itself.)"""
+    return navigation.FRIEND_CLOSED in why or (
+        "no component route" in why and "known hazard" not in why)
 
 
 def clock_text(at: float) -> str:
@@ -154,11 +169,26 @@ class Agenda:
         gain = STRONGER_LEVELS * max(1, int(row.get("deaths") or 0))
         stronger = (level is not None and
                     quest_transit_level(client) >= int(level) + gain)
-        if now < until and not stronger and not self._past_part(client, key, row):
+        if now < until and not stronger and not self._past_part(client, key, row) and not (
+                self._way_changed(client, row, now)):
             return f"tries again after {clock_text(until)}: {why}"
         if row.get("deaths") and not rested(client):
             return f"rests to full health and mana before another try: {why}"
         return ""
+
+    def _world_now(self, client: Any) -> str:
+        """What can open a shut way: her keys and quests, and the content
+        her world graph is made of."""
+        return (f"{unlocks.unlock_state(client, self.graph).fingerprint}|"
+                f"{feedback_producers.versions().get('content', '')}")
+
+    def _way_changed(self, client: Any, row: dict[str, Any], now: float) -> bool:
+        """Whether a way kept shut (BLOCKED_TRIES) may be open by now."""
+        if not row.get("world") or now < float(row.get("retry") or 0.0):
+            return False
+        return (row["world"] != self._world_now(client) or
+                quest_transit_level(client) >=
+                int(row.get("shut_level") or 0) + BLOCKED_LEVELS)
 
     def _area(self, path: str) -> frozenset[str]:
         """The maps of the place ``path`` is on, itself included
@@ -247,17 +277,35 @@ class Agenda:
             else:
                 row["on_the_way"] = True
         kind = "deaths" if ended == DANGER else "fails"
+        shut = ended == FAILED and way_shut(why)
+        if shut:
+            # Up to v1.260.0 only the last reason was kept, with every failure.
+            before = row.get("shut", row.get("fails") if way_shut(
+                str(row.get("why") or "")) else 0)
+            row["shut"] = int(before or 0) + 1
         row[kind] = times = int(row.get(kind) or 0) + 1
         first, most = DANGER_WAIT_SECONDS if ended == DANGER else FAILURE_WAIT_SECONDS
         until = now + min(most, first * 2 ** min(20, times - 1))
+        for name in ("world", "retry", "shut_level"):
+            row.pop(name, None)
+        if shut and row["shut"] >= BLOCKED_TRIES:
+            row.update(world=self._world_now(client), retry=until,
+                       shut_level=quest_transit_level(client))
+            until = now + BLOCKED_WAIT_SECONDS
         row.update(until=until, why=why[:300],
                    level=quest_transit_level(client) if ended == DANGER else None)
         self._keep(client, key, row, now)
+        if row.get("world") and choice.kind == EXPLORE:
+            # It is shut to the trip's other maps too, not one more trip each.
+            for path in choice.maps[1:]:
+                self._keep(client, f"map:{path}", dict(row), now)
         if ended == DANGER:
             self._avoid_danger_map(client, choice, where, until)
         if self._past_part(client, key, row):
             return "she got a step further, so it may go on at once"
-        return f"tries again after {clock_text(until)}"
+        return f"tries again after {clock_text(until)}" + (
+            ", or once her keys, her quests, the world or her strength changed"
+            if row.get("world") else "")
 
     @staticmethod
     def _danger_map(client: Any, since: float) -> str:
