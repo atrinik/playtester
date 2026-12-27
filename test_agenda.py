@@ -1636,7 +1636,12 @@ class QuestStepTests(AgendaFixture):
         asyncio.run(task.tick(self.client))
         self.assertEqual(task.status, TaskStatus.RUNNING)
         here.world_x = 6
-        asyncio.run(task.tick(self.client))
+        # An attacker she cannot see is no fight to finish.
+        with mock.patch.object(FarmCircuitTask, "_busy_finishing_fight_or_loot",
+                               return_value=True), \
+                mock.patch.object(FarmCircuitTask, "_only_the_unseen_fights",
+                                  return_value=True):
+            asyncio.run(task.tick(self.client))
         self.assertEqual(task.status, TaskStatus.FAILED)
         self.assertIn("patrol stalled on /mine", task.error)
 

@@ -6668,6 +6668,63 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertNotEqual(task.status, TaskStatus.FAILED)
         self.assertEqual(client.recorded, [])
 
+    def test_only_an_unseen_attacker_holds_no_farm_whose_patrol_was_given_up(self):
+        # Live on 2026-12-27 one struck her over a map border from a square
+        # she could not see into: she stood there for 64 minutes.
+        client = self._combat_client()
+        task = self._corridor_retreat(client)
+        m = client.state.map
+        now = time.monotonic()
+
+        def struck(hp=700, seconds=60.0, bystander=False, engaged=None):
+            m.tiles.clear()
+            if bystander:
+                m.tile(9, 8).objects[3] = MapObject(
+                    3, 1, 0, 0, name="ghoul", target_id=300, target_hp=100)
+            client.state.stats.update(hp=hp, maxhp=734)
+            client.state.messages = [
+                (time.time(), 2, "ff0000", "ghoul hit you for 9 damage.")]
+            task._unseen_contact = (m.path, now - seconds, now)
+            task._engaged_target = engaged
+            self.assertTrue(
+                FarmCircuitTask._busy_finishing_fight_or_loot(client, task))
+            return FarmCircuitTask._only_the_unseen_fights(client, task)
+
+        self.assertTrue(struck())
+        # In view, only just begun, hurt, or a fight of hers: she stays.
+        self.assertFalse(struck(bystander=True))
+        self.assertFalse(struck(seconds=2.0))
+        self.assertFalse(struck(hp=100))
+        self.assertFalse(struck(engaged=(300, 9, 8)))
+
+        # The circuit then leaves under its blows, but under no other fight.
+        for unseen, leg in ((True, 1), (False, 0)):
+            graph = WorldGraph()
+            for path in ("/a", "/b"):
+                graph.nodes[path] = MapNode(path, width=20, height=20)
+            circuit = FarmCircuitTask(graph, [("/a", "rat"), ("/b", "bat")],
+                                      dwell_seconds=900, clock=lambda: 1.0)
+            struck()
+            m.path = "/a"
+            client.state.place_item(Item(990, name="staple food", quantity=10),
+                                    client.state.player_tag)
+
+            async def scenario():
+                await circuit.start(client)
+                circuit.child.navigation.complete()
+                circuit.child.status = TaskStatus.RUNNING
+
+                async def idle_tick(_client):
+                    return None
+
+                circuit.child.tick = idle_tick
+                circuit.child.task.patrol_stalled = True
+                with patch.object(FarmTask, "unseen_farm_on", return_value=unseen):
+                    await circuit.tick(client)
+
+            asyncio.run(scenario())
+            self.assertEqual(circuit.leg_index, leg)
+
     def test_hungry_she_asks_a_temple_first_and_honours_each_retry(self):
         now = [10.0]
         graph = WorldGraph()
@@ -38265,7 +38322,7 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
 
 
 class FarmStallTests(RouteDeathReachIsolation, unittest.TestCase):
-    """AutoplayTask._end_stalled_farm: a farm circuit with no XP, HP, SP or
+    """AutoplayTask._end_stalled_farm: a farm circuit with no XP or
     map change, and no step further than FARM_STALL_RADIUS squares from
     where that began, for FARM_STALL_SECONDS is recorded, its leg
     quarantined, and ended into the retry.
@@ -38339,8 +38396,6 @@ class FarmStallTests(RouteDeathReachIsolation, unittest.TestCase):
         autoplay = self.watched(client)
         circuit = autoplay.child
         for change in (
-                lambda: client.state.stats.update(sp=19),
-                lambda: client.state.stats.update(hp=133),
                 lambda: client.state.stats.update(exp=1001),
                 # A step further than FARM_STALL_RADIUS from where the
                 # count began.
@@ -38362,6 +38417,17 @@ class FarmStallTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertIs(autoplay.child, circuit)
         self.assertGreaterEqual(autoplay._stall_since, before)
         self.assertNotIn("autoplay-farm-stall", self.actions(client))
+
+    def test_her_health_and_mana_do_not_start_the_count_again(self):
+        # Live on 2026-12-27 blows from out of view, healed again, did.
+        client, _ = self.client()
+        self.place(client, (self.TREES, (10, 10)))
+        autoplay = self.watched(client)
+        self.backdate(autoplay)
+        client.state.stats.update(hp=133, sp=19)
+        asyncio.run(autoplay.tick(client))
+        self.assertIsNone(autoplay.child)
+        self.assertIn("autoplay-farm-stall", self.actions(client))
 
     def test_steps_within_the_radius_do_not_start_the_count_again(self):
         client, _ = self.client()

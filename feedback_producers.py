@@ -1015,7 +1015,7 @@ SELF_PATTERNS: dict[str, dict[str, Any]] = {
         "threshold": 3, "days": 2,
         "claim": "autoplay's farm stalls repeatedly on the same map",
         "title": "Autoplay's farm stalls repeatedly on the same maps",
-        "what": ("Autoplay found her farm stalled (no XP, HP or SP change and no "
+        "what": ("Autoplay found her farm stalled (no XP and no "
                  "real step for minutes) on the same map again and again "
                  "(autoplay-farm-stall)."),
         "expected": "A farm that never stalls there, or one that stops returning to it."},

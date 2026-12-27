@@ -18941,7 +18941,9 @@ class FarmCircuitTask(BotTask):
             farm.restart_sweep()
         if live or busy or self._current_exp > visit.exp:
             visit.active_at, visit.exp = now, self._current_exp
-        if busy:
+        if busy and not (farm.patrol_given_up(client) and
+                         self._only_the_unseen_fights(client, farm) and
+                         not self._farm_resting(client, farm)):
             return
         if self._unprepared_hold.holding():
             self._end_visit(client, "unprepared")
@@ -22718,6 +22720,19 @@ class FarmCircuitTask(BotTask):
         return bool(FarmCircuitTask._busy_reasons(client, farm, held=held))
 
     @staticmethod
+    def _only_the_unseen_fights(client: AtrinikClient, farm: FarmTask) -> bool:
+        """Whether all that keeps her busy is an attacker she cannot see and
+        may farm on under (FarmTask.unseen_farm_on): no fight of hers to
+        finish, so it holds her on no farm whose patrol was given up.
+
+        Live, on 2026-12-27, one struck her over a map border from a square
+        she could not see into: her patrol was given up after 14 s, and she
+        stood there for 64 minutes, until she was restarted by hand."""
+        return (not farm._engaged_target and
+                FarmCircuitTask._busy_reasons(client, farm) == ["fighting"] and
+                farm.unseen_farm_on(client, time.monotonic()))
+
+    @staticmethod
     def _busy_reasons(client: AtrinikClient, farm: FarmTask, *,
                       held: bool = False) -> list[str]:
         """What _busy_finishing_fight_or_loot counts as a fight or loot
@@ -24144,7 +24159,8 @@ class FarmCircuitTask(BotTask):
             # Its end is _watch_visit's; her spot's checks and dwell wait.
             return
         if (isinstance(farm, FarmTask) and farm.patrol_given_up(client) and
-                not self._busy_finishing_fight_or_loot(client, farm) and
+                (not self._busy_finishing_fight_or_loot(client, farm) or
+                 self._only_the_unseen_fights(client, farm)) and
                 not self._farm_resting(client, farm) and
                 not self._unprepared_hold.holding()):
             # As the dwell exit: never mid-fight, mid-loot or mid-rest.

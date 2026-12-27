@@ -1390,8 +1390,9 @@ class CatalogQuestTask(BotTask):
                 if (isinstance(farm, FarmTask) and farm.patrol_given_up(client) and
                         (client.state.map.world_x, client.state.map.world_y)
                         not in farm.patrol and
-                        not FarmCircuitTask._busy_finishing_fight_or_loot(
-                            client, farm) and
+                        (not FarmCircuitTask._busy_finishing_fight_or_loot(
+                            client, farm) or
+                         FarmCircuitTask._only_the_unseen_fights(client, farm)) and
                         not FarmCircuitTask._farm_resting(client, farm)):
                     # As the farm circuit leaves such a farm, never mid-fight.
                     await client.clear_actions()

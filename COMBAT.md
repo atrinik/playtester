@@ -4181,7 +4181,9 @@ What she does now:
   counts as a wall. Such a stall is taken back once she stands where the
   walls no longer part her from the patrol. Live on 2026-12-24 a
   fight took her over a map border into such a pocket. As the dwell exit, it never moves on mid-fight,
-  mid-loot or mid-rest. A quest's farm or kill step fails with the same
+  mid-loot or mid-rest; an attacker she cannot see and may farm on under
+  (`unseen_farm_on`) is no such fight (`_only_the_unseen_fights`). Live on
+  2026-12-27 one held her on a map border for 64 minutes. A quest's farm or kill step fails with the same
   reason; any other farm task outside a circuit only records the stall and
   holds. A patrol step that lands takes the stall back.
 - **Posted legs with an analyzer spot.** `/api/task` `farm_circuit` with
