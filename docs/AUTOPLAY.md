@@ -186,8 +186,9 @@ replaces the mana-crystal timers and the flat seven-day block.
   recalls on it. After any other failure it does not: levels open no way that
   is shut.
 - A way that was shut on `BLOCKED_TRIES` (3) tries, because someone friendly
-  closes it or her world has no route (`agenda.way_shut`), waits
-  `BLOCKED_WAIT_SECONDS` (7 days), with all the maps the trip was for. The wait
+  closes it or her world has no route (`agenda.way_shut`; not one closed by the
+  owner's block, by hazards, or by exits she leaves out for a while), waits
+  `BLOCKED_WAIT_SECONDS` (7 days); behind a friend, so do the trip's other maps. The wait
   ends early, but no sooner than the usual one, once something changed that may
   open it: her keys or quests (`unlocks.unlock_state`), the content her world
   is planned from, or `BLOCKED_LEVELS` (5) combat levels. Shut still, it waits

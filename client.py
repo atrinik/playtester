@@ -678,6 +678,7 @@ class AtrinikClient:
         if self._memory_character and not same_character:
             self.vitals.clear()
             self.review_messages.clear()
+            self._silent_refusals.clear()
             self.out_of_league_kinds.clear()
             self.action_history.clear()
             # A loss buffered for the previous character's death is not hers.
@@ -3651,13 +3652,13 @@ class AtrinikClient:
         except Exception:
             log.exception("self-bug pattern not counted")
 
-    def note_trip_failure(self, why: str, goal: str, blocker: Any = None) -> None:
+    def note_trip_failure(self, why: str, blocker: Any = None) -> None:
         """A quest step or exploring trip of hers came to nothing without
-        danger (AutoplayTask._end_outing): ``why`` in its own words, the map
-        it was for, and the authored creature (a graph spawn) that closed
-        the only way, if one did. Never fails play."""
+        danger (AutoplayTask._end_outing): ``why`` in its own words, and the
+        authored creature (a graph spawn) that closed the only way, if one
+        did. Never fails play."""
         try:
-            found = feedback_producers.trip_pattern(why, goal, blocker)
+            found = feedback_producers.trip_pattern(why, blocker)
             if found is not None:
                 key, pattern, info = found
                 self._tally(key, pattern, "content" if blocker is not None else "self",

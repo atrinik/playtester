@@ -11,7 +11,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 from . import agenda, feedback, feedback_producers as fp, test_agenda
-from .activity import LONG_STALL_MINUTES
+from .activity import LONG_STALL_MINUTES, Doing
 from .navigation import FRIEND_CLOSED, NamedSpawn, closing_friend
 from .tasks import (ACTION_TIMER_LOG_SIZE, CONE_TIMER_TICKS, SERVER_TICK_SECONDS, FarmTask)
 from .test_activity import Fixture as ActivityFixture
@@ -19,7 +19,8 @@ from .test_activity import Fixture as ActivityFixture
 # Its module deletes the name, so that it is not collected on its own.
 AgendaFixture = test_agenda.TriesTests.__base__
 SHUT = (f"reached none of its maps: could not reach /valley/hall: no step towards "
-        f"/valley/hall for 90s at /valley/gate 22,23: {FRIEND_CLOSED}")
+        f"/valley/hall for 90s at /valley/gate 22,23: {FRIEND_CLOSED}, at 23,23")
+SOMEONE = SHUT.removesuffix(", at 23,23")
 NO_ROUTE = "could not reach /valley/hall: no component route from /valley/gate (1, 2) to /valley/hall []"
 AT = 1_798_390_000.0
 
@@ -53,6 +54,10 @@ class LateConeTests(unittest.TestCase):
 
     def test_a_swing_after_the_answer_is_no_drop(self):
         self.assertEqual(self.settle([(0.1, self.CONE), (3.0, self.SWING)]), ([], []))
+
+    def test_its_own_timer_held_up_by_a_stall_is_its_answer(self):
+        self.assertEqual(self.settle([(0.8, self.CONE)]), ([], []))
+        self.assertEqual(self.settle([(0.8, self.SWING)]), (["cast-dropped"], ["unanswered"]))
 
     def test_a_true_drop_still_counts(self):
         self.assertEqual(self.settle([(0.1, self.SWING)]), (["cast-dropped"], ["timer"]))
@@ -93,20 +98,21 @@ class ReportTests(AgendaFixture):
         return NamedSpawn(**{"map_path": "/valley/gate", "x": 23, "y": 23,
                              "named": "Old Tom", "candidates": (), "peaceful": True, **changes})
 
-    def test_only_an_authored_friend_near_her_is_named(self):
+    def test_only_the_authored_friend_at_the_square_is_named(self):
         def found(*spawns, why=SHUT):
             return closing_friend(SimpleNamespace(named_spawns={"/valley/gate": spawns}), why)
 
         tom = self.spawn()
-        self.assertIs(found(self.spawn(x=25, named="Ann"), tom), tom)
+        self.assertIs(found(self.spawn(x=22, named="Ann"), tom), tom)
         self.assertIsNone(found(self.spawn(peaceful=False)))
-        self.assertIsNone(found(self.spawn(x=30)))
+        self.assertIsNone(found(self.spawn(x=22)))
+        self.assertIsNone(found(tom, why=SOMEONE))
         self.assertIsNone(found(tom, why=NO_ROUTE))
 
     def tally(self, why, days, blocker=None):
         patterns = {}
         for back in days:
-            key, pattern, info = fp.trip_pattern(why, "/valley/hall", blocker)
+            key, pattern, info = fp.trip_pattern(why, blocker)
             fp.tally(patterns, key, pattern, day(back), version="v1.2.3", info=info)
         return patterns
 
@@ -127,16 +133,32 @@ class ReportTests(AgendaFixture):
         self.assertEqual((found.repo, found.subject), ("atrinik/playtester", "self:trip-failed"))
         self.assertIn("/valley/hall", str(found.evidence["items"]))
         # An unknown friend (perhaps a player) is nobody's name.
-        found, = fp.self_bugs(self.tally(SHUT, (0, 1, 2)), stats={}, at=AT)
+        found, = fp.self_bugs(self.tally(SOMEONE, (0, 1, 2)), stats={}, at=AT)
         self.assertNotIn("Tom", str(found.evidence))
-        self.assertIsNone(fp.trip_pattern(NO_ROUTE.replace("/valley/hall", "/players/x"), ""))
+
+    def test_only_a_walk_that_never_got_there_counts(self):
+        for why in (NO_ROUTE.replace("/valley/hall", "/players/x"),
+                    "no key after 25 minutes (15 minutes on its map)",
+                    "attacked 3 times while reading", "the trip ran over 45 minutes",
+                    "could not reach /valley/hall: attacked on the way",
+                    "she never got to /valley/hall",
+                    "could not reach /valley/hall: owner block: every route to /valley/hall "
+                    "crosses map:/valley/gate (no component route from /a (1, 2) to /b [])"):
+            self.assertIsNone(fp.trip_pattern(why), why)
+        # A quest's walk names its map itself.
+        for why, reason in (
+                ("no component route from /valley/gate (1, 2) to /valley/hall [(3, 4), (5, 6)]",
+                 "no component route"),
+                ("no step towards /valley/hall for 1200s at /valley/gate 3,4",
+                 "no step for #s")):
+            self.assertEqual(fp.trip_pattern(why)[2], {"map": "/valley/hall", "reason": reason})
 
     def test_a_long_stall_is_reported_and_a_short_one_not(self):
         def found(*minutes):
             patterns = {}
             for count in minutes:
-                key, pattern, info = fp.self_pattern("long-stall", f"held for {count} min",
-                                                     map_path="/valley/gate")
+                key, pattern, info = fp.self_pattern(
+                    "long-stall", f"held for {count} min on /valley/gate", map_path="/town")
                 fp.tally(patterns, key, pattern, day(0), version="v1.2.3", info=info,
                          n=1, minutes=info["minutes"])
             return fp.self_bugs(patterns, stats={}, at=AT)
@@ -147,10 +169,9 @@ class ReportTests(AgendaFixture):
 
     def test_the_client_counts_both(self):
         client = self.client
-        client.note_trip_failure(SHUT, "/valley/hall", self.spawn())
-        client.note_trip_failure("it took over 90 minutes", "/valley/hall")
-        client.state.map.path = "/valley/gate"
-        client.record_action("long-stall", "idle for 31 min")
+        client.note_trip_failure(SHUT, self.spawn())
+        client.note_trip_failure(NO_ROUTE)
+        client.record_action("long-stall", "idle for 31 min on /valley/gate")
         kinds = {entry["pattern"]: entry for entry in client._feedback_patterns.values()}
         self.assertEqual(set(kinds), {fp.BLOCKED_PATTERN, "trip-failed", "long-stall"})
         self.assertEqual(sum(amounts["minutes"] for amounts in
@@ -171,11 +192,24 @@ class LongStallTests(ActivityFixture):
         self.assertEqual(self.told(), [])
         self.go(30, 10)
         self.play(40 * 60)
-        self.go(40, 10)
+        self.go(40, 10, "/valley/elsewhere")
         self.play(20)
         (told,) = self.told()
         # One stall soon after the other on the map is one scene (activity).
-        self.assertRegex(told, r"^idle for 4[678] min$")
+        self.assertRegex(told, r"^idle for 4[678] min on /valley/field$")
+
+
+    def test_a_held_stall_counts_from_the_blows(self):
+        self.what = Doing("respawn-wait", "Old Mill", True)
+        self.play(45 * 60)
+        for minutes in (2, 12):
+            for _ in range(minutes * 2):
+                self.say("ghoul hit you for 5 (0) weapon damage.")
+                self.play(30)
+            self.go(self.client.state.map.world_x + 10, 10)
+            self.play(20)
+        (told,) = self.told()
+        self.assertRegex(told, r"^held for 1[0-4] min on ")
 
 
 class ShutWayTests(AgendaFixture):
@@ -218,11 +252,19 @@ class ShutWayTests(AgendaFixture):
         self.client.state.stats["combat"] += agenda.BLOCKED_LEVELS
         self.assertFalse(self.waits(3))
 
+    def test_no_route_to_one_map_says_nothing_about_the_others(self):
+        self.fail(NO_ROUTE, agenda.BLOCKED_TRIES)
+        self.assertTrue(self.waits(6.9))
+        self.assertFalse(self.waits(0, "/valley/attic"))
+
     def test_a_timeout_or_a_hazard_waits_as_before(self):
         self.fail("could not reach /valley/hall: the walk took over 10 minutes", 5)
         self.assertFalse(self.waits(1.1))
-        self.fail("no route avoiding every known hazard: no component route", 5)
-        self.assertFalse(self.waits(1.1))
+        for why in ("no route avoiding every known hazard: no component route",
+                    "owner block: every route crosses map:/valley (no component route from /a)",
+                    NO_ROUTE.replace("route from", "route for now from")):
+            self.fail(why, 5)
+            self.assertFalse(self.waits(1.1), why)
 
     def test_failures_kept_by_an_older_version_count(self):
         self.client.set_outing_tries({"map:/valley/hall": {

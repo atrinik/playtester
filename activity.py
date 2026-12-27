@@ -843,6 +843,8 @@ class ActivityRecorder:
             found.place, found.goal = place, goal
             found.since = found.seen = now
             found.seconds += min(window, now - found.ended)
+            if rule == "held":
+                found.told = found.seconds
             found.at, found.seen_at = wall, wall
             self._scene = found
             self._update_scene(found, None, "")
@@ -859,6 +861,9 @@ class ActivityRecorder:
         scene = self._scene = _Scene(f"{self.run:.0f}-{self._scene_number}", rule,
                                      place, goal, wall, now)
         scene.seconds = window
+        if rule == "held":
+            # Why she stood there before the blows is not known.
+            scene.told = window
         self._put("scene", {
             "key": scene.key, "at": wall - window, "rule": rule, "map": place[0],
             "x": place[1], "y": place[2], "run": self.run, "version": self.version,
@@ -925,7 +930,8 @@ class ActivityRecorder:
         minutes = int((scene.seconds - scene.told) // 60)
         if minutes >= LONG_STALL_MINUTES:
             scene.told = scene.seconds
-            self.client.record_action("long-stall", f"{scene.rule} for {minutes} min")
+            self.client.record_action(
+                "long-stall", f"{scene.rule} for {minutes} min on {scene.place[0]}")
 
     # Ends.
 

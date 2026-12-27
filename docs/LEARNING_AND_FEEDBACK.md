@@ -3338,17 +3338,19 @@ there.
   decision): `trip-failed`, a quest step or exploring trip that came to
   nothing (`client.note_trip_failure`), by the map its walk could not reach
   and the reason without places and numbers, 3 or more on 2 or more days (a
-  trip ended by danger never counts: that place is too strong for her); and
-  `long-stall`, by authored map and rule, when her stalls of
-  `activity.LONG_STALL_MINUTES` (10) or more there add up to 30 minutes in
-  the 14 days, on one day or more.
+  trip that got there, was ended by danger or was stopped by the owner's
+  block never counts); and `long-stall`, by the authored map she stalled on
+  and the rule, when her stalls of `activity.LONG_STALL_MINUTES` (10) or more
+  there add up to 30 minutes in the 14 days, on one day or more (a `held` one
+  counts from when the blows were noticed).
 - **Closed ways** (`blocked_ways`, subject `map:blocked-way`, `clarity` for
   `atrinik/content`, owner decision, 2026-12-27). A trip that failed because
   someone friendly closed the only way (`navigation.FRIEND_CLOSED`) counts
-  here when an authored peaceful spawn stands within 3 squares of where she
-  waited (`navigation.closing_friend`); anyone else may be a player, is never
-  named, and counts as `trip-failed`. An item per character with 3 or more
-  trips on 2 or more days: name, map, square, and where she was going.
+  here when an authored peaceful character, seen under his name at his
+  authored square, alone closes it (`NavigateTask.closing_friend`); anyone
+  else may be a player, is never named, and counts as `trip-failed`. An item
+  per character with 3 or more trips on 2 or more days: name, map, square,
+  and where the last trip was going.
 - **atrinik/tools.** `feedback.REPOS` includes it, with the analyzer
   release as its relevant version. The feedback App has access to every
   `atrinik` repository and the `playtester` label exists there (owner,

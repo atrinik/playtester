@@ -6071,6 +6071,29 @@ class NavigateTask(BotTask):
             return 0.0
         return now - closed[1]
 
+    def closing_friend(self, client: AtrinikClient) -> tuple[int, int] | None:
+        """The square of the authored friendly character who alone closes
+        her way (_friend_closed), standing at his authored place; None when
+        it is anyone else. One search per such character in view."""
+        m = client.state.map
+        if not self._friend_closed_seconds(client) or not self.route:
+            return None
+        edge, start = self.route[0], (m.world_x, m.world_y)
+        others = ((self._temporary_blocked - self._friendly_blocked) |
+                  self._rejected_departures_on(m.path, start))
+        cx, cy = m.width // 2, m.height // 2
+        shown = {(m.world_x + x - cx, m.world_y + y - cy): str(obj.name or "").casefold()
+                 for x, y, obj in m.targets() if obj.is_friend}
+        for spawn in self.graph.named_spawns.get(m.path, ()):
+            square = (spawn.x, spawn.y)
+            if (spawn.peaceful and spawn.named and square in self._friendly_blocked and
+                    spawn.named.casefold() in shown.get(square, "") and
+                    not self.graph.local_path(
+                        m.path, start, (edge.x, edge.y), allow_locked=self._allow_locked(client),
+                        excluded=others | {square})):
+                return square
+        return None
+
     def _way_round(self, client: AtrinikClient, edge: MapEdge) -> list[MapEdge]:
         """The seam crossings of the shortest way to ``edge``'s square on her
         map over one map tiled to it, at most OCCUPANT_DETOUR_STEPS steps
@@ -7119,7 +7142,7 @@ class NavigateTask(BotTask):
             if pending == "staging":
                 self._care_staging_failed(exc)
             elif pending == "start" or not self._wait_for_exclusions(client, exc):
-                self.fail(str(exc))
+                self.fail(self._for_now(str(exc)))
             return
         if route is PLANNING:
             if not pending:
@@ -7135,6 +7158,16 @@ class NavigateTask(BotTask):
             self._last_progress = time.monotonic()
         if pending == "staging":
             self._care_staging_started(client)
+
+    def _for_now(self, error: str) -> str:
+        """``error``, saying so when exits she leaves out for a while, or
+        hazards she would cross when stronger, may be why no route was
+        found (agenda.way_shut)."""
+        if (error.startswith("no component route from") and (
+                self._excluded_edges or
+                (self._avoided_maps and not self.allow_ranged_hazard_fallback))):
+            return error.replace("route from", "route for now from", 1)
+        return error
 
     async def _take_voyage(self, client: AtrinikClient, edge: MapEdge) -> None:
         """Take one dialogue voyage (dialogue_edges.py): walk beside the
@@ -7428,23 +7461,19 @@ class NavigateTask(BotTask):
 
 
 FRIEND_CLOSED = "someone friendly closes the only way"
-# How near the square she waited on he stands, as authored.
-FRIEND_CLOSED_REACH = 3
-_FRIEND_CLOSED_AT = re.compile(rf" at (/\S+) (-?\d+),(-?\d+): {FRIEND_CLOSED}")
+_FRIEND_CLOSED_AT = re.compile(rf" at (/\S+) -?\d+,-?\d+: {FRIEND_CLOSED}, at (-?\d+),(-?\d+)")
 
 
 def closing_friend(graph, why: str) -> NamedSpawn | None:
     """The authored friendly character who closed the only way in the
-    failure ``why`` (NavigateThenTask._no_step_stall), or None: then it was
-    someone else, perhaps a player, and nobody is named."""
+    failure ``why`` (NavigateTask.closing_friend put his square there), or
+    None: then it was someone else, or several, and nobody is named."""
     match = _FRIEND_CLOSED_AT.search(str(why or ""))
     if match is None:
         return None
-    path, x, y = match.group(1), int(match.group(2)), int(match.group(3))
-    near = [(max(abs(spawn.x - x), abs(spawn.y - y)), spawn)
-            for spawn in graph.named_spawns.get(path, ()) if spawn.peaceful]
-    return min((found for found in near if found[0] <= FRIEND_CLOSED_REACH),
-               key=lambda found: found[0], default=(0, None))[1]
+    path, square = match.group(1), (int(match.group(2)), int(match.group(3)))
+    return next((spawn for spawn in graph.named_spawns.get(path, ())
+                 if spawn.peaceful and (spawn.x, spawn.y) == square), None)
 
 
 class NavigateThenTask(BotTask):
@@ -7869,6 +7898,9 @@ class NavigateThenTask(BotTask):
         if still < self.TRANSIT_NO_STEP_SECONDS and not closed:
             return False
         why = f": {FRIEND_CLOSED}" if closed else ""
+        friend = walk.closing_friend(client) if closed else None
+        if friend is not None:
+            why += f", at {friend[0]},{friend[1]}"
         recorder = getattr(client, "record_action", None)
         if recorder is not None:
             recorder("navigation-no-step",

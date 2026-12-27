@@ -4697,6 +4697,8 @@ class FarmTask(BotTask):
     # long was dropped (socket_command_fire drops a fire while the timer
     # runs): it is sent again (cast_timer_ready).
     CAST_ACK_SECONDS = 0.5
+    # A cone's own timer, known by its length, still answers it this late.
+    CAST_LATE_SECONDS = 1.5
     # The cone fight cadence (cone_cast_due) applies this long after her
     # last cone cast.
     CONE_FIGHT_SECONDS = 3.0
@@ -7461,6 +7463,12 @@ class FarmTask(BotTask):
         if sent is not None:
             answer = action_answer_since(client, sent[0], sent[0] + self.CAST_ACK_SECONDS)
             tick = SERVER_TICK_SECONDS
+            if answer is None:
+                # A stall of hers can hold the cone's own timer up a little.
+                late = action_answer_since(client, sent[0], sent[0] + self.CAST_LATE_SECONDS)
+                if late is not None and any(abs(late[1] - ticks * tick) <= tick / 2 for ticks in
+                                            (CONE_TIMER_TICKS, CONE_FAILED_TIMER_TICKS)):
+                    answer = late
             if answer is None:
                 if now - sent[0] < self.CAST_ACK_SECONDS:
                     return False

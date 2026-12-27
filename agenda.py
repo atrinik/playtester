@@ -106,10 +106,12 @@ def round_trip_maps(graph: Any, home: tuple[str, tuple[int, int]],
 
 def way_shut(why: str) -> bool:
     """Whether a trip failed at a way that is shut, not at time or danger:
-    a friend stands in it, or the world she knows has none. (A route refused
-    only round known hazards opens again by itself.)"""
+    a friend stands in it, or the world she knows has none. Not a route the
+    owner blocked, or one closed only by hazards or for now
+    (NavigateTask._for_now): those open again by themselves."""
     return navigation.FRIEND_CLOSED in why or (
-        "no component route" in why and "known hazard" not in why)
+        "no component route" in why and not any(
+            text in why for text in ("route for now", "known hazard", "owner block")))
 
 
 def clock_text(at: float) -> str:
@@ -295,8 +297,8 @@ class Agenda:
         row.update(until=until, why=why[:300],
                    level=quest_transit_level(client) if ended == DANGER else None)
         self._keep(client, key, row, now)
-        if row.get("world") and choice.kind == EXPLORE:
-            # It is shut to the trip's other maps too, not one more trip each.
+        if row.get("world") and choice.kind == EXPLORE and navigation.FRIEND_CLOSED in why:
+            # He closes the way to the trip's other maps too.
             for path in choice.maps[1:]:
                 self._keep(client, f"map:{path}", dict(row), now)
         if ended == DANGER:

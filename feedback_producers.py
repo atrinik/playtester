@@ -343,7 +343,7 @@ STRICT_REPEATS = 10
 # The maps an item names that the errand was refused from (the newest).
 STRICT_SOURCES = 5
 _STRICT_DESTINATION = re.compile(r"no route to (/\S+) avoiding every known hazard")
-_STRICT_SOURCE = re.compile(r"no component route from (/\S+)")
+_STRICT_SOURCE = re.compile(r"no component route(?: for now)? from (/\S+)")
 _STRICT_DAY = re.compile(r"^(\d{4}-\d{2}-\d{2}): ")
 
 
@@ -1057,9 +1057,8 @@ SELF_PATTERNS: dict[str, dict[str, Any]] = {
         "claim": "her trips to the same place keep failing for the same reason",
         "title": "Her trips to the same places keep failing for the same reason",
         "what": ("She set out for a quest or to explore and came to nothing, again "
-                 "and again for the same place and reason (autoplay-trip-failed). A "
-                 "trip ended by danger is not counted: that place is too strong for "
-                 "her."),
+                 "and again for the same place and reason (autoplay-trip-failed). "
+                 "Only walks that never got there count, and none ended by danger."),
         "expected": "A walk that gets there, or a plan that knows it cannot."},
     "long-stall": {
         "threshold": LONG_STALL_TOTAL_MINUTES, "days": 1, "amount": "minutes",
@@ -1075,7 +1074,7 @@ _FRAME = re.compile(r"^(\S+?):\d+ (\S+)$")
 _QUARANTINE = re.compile(r"^(\S+) until=\d+ after (.+)$")
 _PLAYER_PATH = re.compile(r"/players/\S*")
 _DIGITS = re.compile(r"\d+")
-_LONG_STALL = re.compile(r"^(held|pacing|circling|idle) for (\d+) min\b")
+_LONG_STALL = re.compile(r"^(held|pacing|circling|idle) for (\d+) min on (/\S+)$")
 _ITEM_ACTIONS = {"shop-upgrade-buy": "bought", "obsolete-food-drop": "dropped as obsolete"}
 
 
@@ -1143,7 +1142,9 @@ def self_pattern(action: str, detail: str, *, map_path: str = "", x: int = 0,
         return (f"self|farm-quarantine|{where}|{reason}", "farm-quarantine",
                 {"map": where, "reason": reason})
     if action == "long-stall":
-        match, where = _LONG_STALL.match(detail), public_map(map_path)
+        # Its own map: the stall may have ended by leaving it.
+        match = _LONG_STALL.match(detail)
+        where = public_map(match.group(3)) if match else None
         if match is None or where is None:
             return None
         return (f"self|long-stall|{where}|{match.group(1)}", "long-stall",
@@ -1163,22 +1164,25 @@ def self_pattern(action: str, detail: str, *, map_path: str = "", x: int = 0,
     return None
 
 
-_UNREACHED = re.compile(r"could not reach (/[^\s:]+): (.+?)(?:;|$)")
-
-
+_UNREACHED = re.compile(r"could not reach (/[^\s:]+): (.+)")
+_NO_WALK = re.compile(r"(?:no step towards|no component route(?: for now)? from /\S+ \([^)]*\) to) "
+                      r"(/[^\s:]+)")
 # The maps and squares in a walk's reason: the report names the place itself.
-_PLACES = re.compile(r" (?:from|to|towards|at) /[^\s:]+(?: \(?-?\d+, ?-?\d+\)?)?| \[\]")
+_PLACES = re.compile(r" (?:from|to|towards|at) /[^\s:]+(?: \(?-?\d+, ?-?\d+\)?)?| \[[^\]]*\]?")
 
 
-def trip_pattern(why: str, goal: str, blocker: Any = None
-                 ) -> tuple[str, str, dict[str, Any]] | None:
-    """(key, pattern, info) for a trip that came to nothing: a closed way
-    when an authored ``blocker`` (map_path, x, y, named) stood in it, else
-    her own. The place is the map the walk itself could not reach, when it
-    names one: a trip is for several maps, and one cause stops them all."""
-    match = _UNREACHED.search(str(why or ""))
-    where = public_map(match.group(1) if match else goal)
-    if where is None:
+def trip_pattern(why: str, blocker: Any = None) -> tuple[str, str, dict[str, Any]] | None:
+    """(key, pattern, info) for a trip whose walk did not get there: a
+    closed way when an authored ``blocker`` (map_path, x, y, named) stood in
+    it, else her own. Only a failure that names the map the walk could not
+    reach: a trip that got there and came to nothing (no key, attacked
+    while reading), or that the owner's block stopped, is no such bug."""
+    why = str(why or "")
+    match = _UNREACHED.search(why)
+    reason = match.group(2) if match else why
+    place = match or _NO_WALK.search(why)
+    where = public_map(place.group(1)) if place else None
+    if where is None or "owner block" in why or "attacked" in reason:
         return None
     if blocker is not None:
         at = public_map(blocker.map_path)
@@ -1187,8 +1191,7 @@ def trip_pattern(why: str, goal: str, blocker: Any = None
         return (f"blocked|{at}|{blocker.named}", BLOCKED_PATTERN,
                 {"map": where, "at": at, "x": int(blocker.x), "y": int(blocker.y),
                  "who": str(blocker.named)})
-    reason = _general(_PLACES.sub("", match.group(2) if match else
-                                  str(why or "").split(";")[0]), 160)
+    reason = _general(_PLACES.sub("", reason.split(";")[0]), 160)
     if not reason:
         return None
     return f"self|trip-failed|{where}|{reason}", "trip-failed", {
@@ -1221,8 +1224,8 @@ def blocked_ways(patterns: dict[str, dict], *, stats: dict[str, Any], at: float,
         dates.update(day for day, _ in days)
         items.append({"key": key[len("blocked|"):][:200], "text": prose(
             name(info["who"]), " at ", name(place),
-            f" ({_int(info.get('x'))},{_int(info.get('y'))}), on the way to ",
-            name(where), f": {total} trips {_span([day for day, _ in days])}.")})
+            f" ({_int(info.get('x'))},{_int(info.get('y'))}): {total} trips "
+            f"{_span([day for day, _ in days])}, the last one to ", name(where), ".")})
     if not items:
         return None
     return Finding(

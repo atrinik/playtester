@@ -32,7 +32,7 @@ from .quests import dialogue_choices, flatten_parts, load_catalog, parse_quest_b
 from .navigation import (BuySpellTask, FarmCircuitTask, FoodProfile,
                          MapEdge, MapNode,
                          KeyCarrier, MorgeeanShipKeyTask, NamedSpawn,
-                         NavigateTask, NavigateThenTask, ServerGameClock,
+                         NavigateTask, NavigateThenTask, ServerGameClock, closing_friend,
                          ShopUpgradeSweepTask, WorldGraph, _checker_requirement,
                          _coordinate_name, content_attr,
                          CONTENT_ROOT)
@@ -25459,7 +25459,7 @@ class NavigationTests(unittest.TestCase):
         """Live, 2026-12-24 in a guild house (world_7_45_-1): a man at his
         authored place stood on the one square out. On a trip to read signs
         she waited over 8 minutes; the walk's own limit is 20."""
-        def stand(seconds, *, gives_up=True, friend=True, leaves=None):
+        def stand(seconds, *, gives_up=True, friend=True, leaves=None, authored=()):
             clock = [1000.0]
             occupant = self._townsperson()
             occupant.is_friend = friend
@@ -25468,6 +25468,9 @@ class NavigationTests(unittest.TestCase):
                                     BuyGroundItemsTask(r"^staple food$", 5))
             trip.navigation, trip.status = walk, TaskStatus.RUNNING
             trip.gives_up_on_friends = gives_up
+            path = client.state.map.path
+            walk.graph.named_spawns[path] = [
+                NamedSpawn(path, x, y, name, (), peaceful=True) for name, x, y in authored]
             with patch("atrinik_bot.navigation.time.monotonic",
                        side_effect=lambda: clock[0]):
                 for tick in range(seconds // 2):
@@ -25486,6 +25489,16 @@ class NavigationTests(unittest.TestCase):
                       dict(client.actions)["navigation-no-step"])
         self.assertEqual(client.steps, [])
         self.assertIn("someone friendly closes the only way", trip.error)
+        # He is no authored character of the map: his square is not told.
+        self.assertTrue(trip.error.endswith("the only way"), trip.error)
+        # Authored there, it is; one who stands by, or another there, is not.
+        for authored, end in (((("Ann", 1, 1), ("Docker", 1, 2)), "the only way, at 1,2"),
+                              ((("Docker", 1, 1),), "the only way"),
+                              ((("Ann", 1, 2),), "the only way")):
+            trip, client, _ = stand(300, authored=authored)
+            self.assertTrue(trip.error.endswith(end), trip.error)
+            self.assertEqual(closing_friend(trip.navigation.graph, trip.error) is not None,
+                             end.endswith("1,2"))
         # Other walks wait on, and so does one behind something else.
         for kept in ({"gives_up": False}, {"friend": False}):
             trip, client, waited = stand(120, **kept)
@@ -25494,6 +25507,19 @@ class NavigationTests(unittest.TestCase):
         trip, client, waited = stand(300, leaves=60)
         self.assertEqual((trip.status, len(client.steps)), (TaskStatus.RUNNING, 1))
         self.assertLess(waited, 66)
+
+    def test_a_route_closed_only_for_now_says_so(self):
+        from . import agenda
+        walk, client = self._stairs_behind_occupant(self._townsperson())
+        error = "no component route from /a (1, 2) to /b []"
+        walk.allow_ranged_hazard_fallback, walk._avoided_maps = True, frozenset({"/c"})
+        self.assertEqual(walk._for_now(error), error)
+        self.assertTrue(agenda.way_shut(error))
+        walk.allow_ranged_hazard_fallback = False
+        self.assertFalse(agenda.way_shut(walk._for_now(error)))
+        walk.allow_ranged_hazard_fallback = True
+        walk._exclude_edge(walk.route[0])
+        self.assertFalse(agenda.way_shut(walk._for_now(error)))
 
     def test_no_way_round_leads_over_a_map_she_avoids(self):
         from .route_blocks import OwnerWalls

@@ -505,15 +505,18 @@ class AutoplayTask(BotTask):
             if choice.maps[0] in child.reached:
                 choice = dataclasses.replace(choice, maps=tuple(sorted(child.reached)))
             else:
-                ended, why = agenda.FAILED, f"she never got to {choice.maps[0]}"
+                goal = choice.maps[0]
+                ended, why = agenda.FAILED, next(
+                    (reason for reason in child.failures
+                     if reason.startswith(f"could not reach {goal}: ")),
+                    f"she never got to {goal}")
         if choice.kind == agenda.EXPLORE and ended == agenda.FAILED:
             choice = dataclasses.replace(choice, maps=choice.maps[:1] + tuple(
                 path for path in choice.maps[1:] if path not in child.reached))
         if choice.kind == agenda.KEY:
             note_key_hunt(client, child, "done" if ended == agenda.DONE else why or ended)
         if ended == agenda.FAILED:
-            blocker = closing_friend(self.graph, why)
-            client.note_trip_failure(why, choice.maps[0] if choice.maps else "", blocker)
+            client.note_trip_failure(why, closing_friend(self.graph, why))
         waits = self.agenda.finish(client, choice, ended, why, since=self._outing_epoch)
         client.record_action(
             f"autoplay-trip-{ended}",
