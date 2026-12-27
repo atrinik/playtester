@@ -131,13 +131,30 @@ class BodyTests(unittest.TestCase):
                 self.assertTrue(asyncio.run(task.low_health_retreat(client)))
         self.assertEqual(sent[-1], "fight")
 
+    def test_a_fight_out_of_a_corner_goes_on_beside_its_near_side(self):
+        # Begun already, it goes on though she could step away again.
+        node = MapNode("/m", width=17, height=17)
+        node.terrain = {(x, y): 1 for x in range(17) for y in range(17)}
+        client = self.client((10, 10, dragon(3)))
+        task, sent = self.retreating(client, node)
+        task._cornered_breakout_target = 99
+        with patch("atrinik_bot.tasks.select_target", AsyncMock(return_value=True)):
+            self.assertTrue(asyncio.run(task.low_health_retreat(client)))
+        self.assertEqual(sent, ["fight"])
+
     def test_a_retreat_square_is_no_obstacle_while_she_cannot_move(self):
         client = self.client()
         client.state.stats["speed"] = 1.0
         task = FarmTask(zone="/m")
         task._retreat_attempt = ("/m", 8, 8, 9, 8, 100.0)
         with patch("atrinik_bot.tasks.ailments.active", return_value=[object()]):
-            self.assertTrue(task.retreat_ack_pending(client, 110.0))
+            self.assertTrue(task.retreat_ack_pending(client, 100.5))
+            # The wait keeps its start (a heal goes first after a while) and
+            # ends as any other, with nothing learned.
+            self.assertEqual(task._retreat_attempt[5], 100.0)
+            self.assertFalse(task.retreat_ack_pending(client, 110.0))
+        self.assertEqual(task._retreat_blocked, set())
+        task._retreat_attempt = ("/m", 8, 8, 9, 8, 110.0)
         self.assertFalse(task.retreat_ack_pending(client, 120.0))
         self.assertEqual(task._retreat_blocked, {("/m", 9, 8)})
         # And a square that was one is tried again later.

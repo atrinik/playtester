@@ -20802,15 +20802,13 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertTrue(circuit._cure_funding_wants(client)(torch))
         self.assertEqual(circuit._inventory_signature(client), before)
         self.assertEqual([item.tag for item in circuit._identified_junk(client)], [1])
-        self.assertTrue(
-            circuit._new_apartment_storage(client).task.then_retrieve.predicate(torch))
+        self.assertIn(44, circuit._chest_wants(client, [dataclasses.replace(torch, tag=44)]))
         client.state.server_release = (5, 128, 0)
         self.assertFalse(circuit._cure_funding_wants(client)(torch))
         self.assertNotEqual(circuit._inventory_signature(client), before)
         # The junk sale and the storage visit's stock retrieval keep it.
         self.assertEqual(circuit._identified_junk(client), [])
-        self.assertFalse(
-            circuit._new_apartment_storage(client).task.then_retrieve.predicate(torch))
+        self.assertNotIn(44, circuit._chest_wants(client, [dataclasses.replace(torch, tag=44)]))
 
     def test_economy_trips_route_strictly_and_storage_brings_back_sellable_stock(self):
         circuit = FarmCircuitTask(WorldGraph(), [("/farm", "rat")])
@@ -20824,7 +20822,8 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertIsInstance(follow, RetrieveItemsTask)
         self.assertEqual(follow.max_weight_ratio, circuit.STOCK_RETRIEVAL_WEIGHT)
         book = Item(1, item_type=c.TYPE_BOOK, quality=80, name="book of tales")
-        self.assertTrue(follow.predicate(book))
+        with patch("atrinik_bot.tasks._quest_wanted_names", return_value=frozenset()):
+            self.assertEqual(follow.select(client, [book]), {1})
         # Books are never stored, even unidentified: they are sold.
         unread = Item(2, item_type=c.TYPE_BOOK, quality=255, name="book")
         self.assertFalse(InventoryPolicy().apartment_unidentified(unread))
@@ -39536,13 +39535,14 @@ class EquipmentTests(unittest.TestCase):
         # chain mail's speed cap 0.80 slows her from 0.85 (-0.05, 30 points)
         # where the ring mail's 0.90 does not.
         # What she takes most is slashes and cleaves (protection_need.PRIOR),
-        # which the chain mail she wears is better against.
+        # which the chain mail she wears is better against, each counted with
+        # the chain mail off.
         self.assertEqual(client.recorded, [("gear-shadow", "no divergence")])
         client.recorded.clear()
         from .equipment import GearScorer
         scorer = GearScorer(client, policy, carried_gear_score(client, policy))
         self.assertEqual((scorer.value(client.state.items[11]),
-                          scorer.value(client.state.items[10])), (934, 740))
+                          scorer.value(client.state.items[10])), (934, 915))
         # Logged once per change, not on every call.
         count = len(examiner.shadow_log)
         examiner.shadow(client, force=True)
@@ -58417,12 +58417,12 @@ class InventoryStorageTests(unittest.TestCase):
             circuit._deposited_tags = {
                 item.tag: (82, item.name) for item in nuggets}
             self.assertEqual(len(circuit._chest_wants(client, [*nuggets, bag])), 3)
-        # Books for sale come out only while the load does not slow her.
-        sale = circuit._new_apartment_storage(client).task.then_retrieve
-        book = Item(90, item_type=c.TYPE_BOOK, quality=80, name="book of tales")
-        self.assertTrue(sale.predicate(book))
-        client.state.place_item(Item(63, item_type=c.TYPE_BOOK, weight=20.0, name="book"), 7)
-        self.assertFalse(sale.predicate(book))
+        # Books for sale share that room: 48 + 5 + 8 of 65, not up to 80.
+        books = [Item(90 + n, item_type=c.TYPE_BOOK, quality=80, weight=4.0,
+                      name="book of tales") for n in range(8)]
+        with none, patch("atrinik_bot.navigation.storage.bag_wanted", return_value=True):
+            self.assertEqual(len(circuit._chest_wants(client, [*books, bag])), 1 + 3)
+        self.assertIsNone(circuit._new_apartment_storage(client).task.then_retrieve.predicate)
 
     def test_a_small_drop_sends_no_overloaded_her_home(self):
         client, circuit = self._client(), self._circuit()
@@ -58452,6 +58452,19 @@ class InventoryStorageTests(unittest.TestCase):
                 {"name": nugget.name, "type": c.TYPE_NUGGET, "spot": list(second),
                  "weight": 0.1, "quantity": 1, "time": time.time()}]
             self.assertEqual(circuit._new_cure_funding(client).navigation.destination_xy, second)
+            # A gem she may not sell lies there and nothing else: the other
+            # container is next, then she waits.
+            client.state.apartment_storage.append(
+                {"name": "book of tales", "type": c.TYPE_BOOK, "spot": list(first),
+                 "weight": 0.1, "quantity": 1, "time": time.time()})
+            for spot in (second, first):
+                self.assertEqual(circuit._cure_funding_retry_at, 0.0)
+                circuit._cure_funding = circuit._new_cure_funding(client)
+                self.assertEqual(circuit._cure_funding.navigation.destination_xy, spot)
+                circuit._cure_funding.status = TaskStatus.COMPLETE
+                circuit._settle_cure_funding(client)
+            self.assertGreater(circuit._cure_funding_retry_at, circuit.clock())
+            self.assertEqual(circuit._cure_funding_dry, set())
 
     def test_her_second_chest_takes_what_the_full_first_one_refuses(self):
         # Live, the cheap apartment's 225 kg chest refused every deposit as

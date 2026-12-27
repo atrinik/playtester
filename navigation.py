@@ -16848,6 +16848,8 @@ class FarmCircuitTask(BotTask):
         # to follow from what she carries, so a restart loses nothing.
         self._cure_funding: NavigateThenTask | None = None
         self._cure_funding_retry_at = 0.0
+        # Containers the cure's money trip found nothing to sell in.
+        self._cure_funding_dry: set[tuple[int, int]] = set()
         self._banking: NavigateThenTask | None = None
         self._banking_retry_at = 0.0
         self._force_bank_deposit = False
@@ -20133,12 +20135,7 @@ class FarmCircuitTask(BotTask):
         deposit = DepositItemsTask(
             name, predicate=lambda item: item.tag in tags, indexer=indexer,
             then_retrieve=RetrieveItemsTask(
-                # For a sale only up to the load that slows her; what she
-                # will wear or use may take her past it for a while.
-                name, predicate=lambda item: (
-                    policy.weight_ratio(client) < self.STORE_WEIGHT and
-                    policy.sellable_junk(item)),
-                select=self._chest_wants, indexer=indexer,
+                name, select=self._chest_wants, indexer=indexer,
                 max_weight_ratio=self.STOCK_RETRIEVAL_WEIGHT))
         self._storage_deposit = deposit
         task = NavigateThenTask(
@@ -20607,8 +20604,8 @@ class FarmCircuitTask(BotTask):
             bag = storage.best_bag(contents)
             if bag is not None:
                 wants.add(bag.tag)
-        # What is for sale comes out STORE_BATCH of a kind at a time, and
-        # only in the room under STORE_WEIGHT left after everything else
+        # What is for sale comes out STORE_BATCH of a kind at a time (junk
+        # and read books all at once), and only in the room under STORE_WEIGHT left after everything else
         # wanted, so retrieval (in chest order, up to
         # STOCK_RETRIEVAL_WEIGHT) never takes it in place of an upgrade or
         # her bag. Spare gear no build of hers uses (_surplus_equipment,
@@ -20624,15 +20621,18 @@ class FarmCircuitTask(BotTask):
                 client, [item for item in contents if item.tag not in sent])]
         if not self._swap_build:
             for_sale.append(self._surplus_equipment(client, here, extra=contents))
+        policy = InventoryPolicy(plus_n_effect=live_plus_n_effect(client))
+        junk = [] if self._swap_build else [
+            item for item in here if policy.sellable_junk(item)]
         room = float(state.stats.get("weight_limit", 0) or 0) * self.STORE_WEIGHT - sum(
             item.weight * item.quantity
             for item in (*state.inventory,
                          *(item for item in contents if item.tag in wants)))
-        for items in for_sale:
+        for items in (*for_sale, junk):
             taken = 0
             for item in items:
                 weight = item.weight * item.quantity
-                if taken >= self.STORE_BATCH:
+                if taken >= self.STORE_BATCH and items is not junk:
                     break
                 if item.tag not in wants and weight <= room:
                     wants.add(item.tag)
@@ -21563,13 +21563,22 @@ class FarmCircuitTask(BotTask):
             (identify and policy.apartment_unidentified(item) and
              identifiable(client, item)))
 
+    def _cure_funding_spots(self, client: AtrinikClient) -> list[tuple[int, int]]:
+        """The containers worth a money trip: those her index says hold
+        something, less the ones already found to have nothing to sell; her
+        first container when that leaves none."""
+        held = {storage.row_spot(row) for row in storage.stored(client.state)}
+        spots = self._spots(client)
+        return [spot for spot in spots
+                if spot in held and spot not in self._cure_funding_dry] or [spots[0]]
+
     def _new_cure_funding(self, client: AtrinikClient) -> NavigateThenTask:
-        # Where most of her gems lie, else her first container.
-        spot = self._spot_holding(
-            client, lambda row: row.get("type") in storage.GEM_TYPES)
-        if spot not in {storage.row_spot(row) for row in storage.stored(client.state)
-                        if row.get("type") in storage.GEM_TYPES}:
-            spot = self._spots(client)[0]
+        # Where most of her gems lie, else her first container; one that had
+        # nothing to sell is passed over for the next.
+        spots = self._cure_funding_spots(client)
+        gems = Counter(storage.row_spot(row) for row in storage.stored(client.state)
+                       if row.get("type") in storage.GEM_TYPES)
+        spot = max(spots, key=lambda spot: gems.get(spot, 0))
         task = NavigateThenTask(
             self.graph, self._apartment(client),
             RetrieveItemsTask(
@@ -21578,6 +21587,7 @@ class FarmCircuitTask(BotTask):
                 indexer=self._chest_indexer(spot),
                 max_weight_ratio=self.STOCK_RETRIEVAL_WEIGHT),
             destination_xy=spot, combat_approach=True)
+        task.storage_spot = spot
         task.apartment_path = self._apartment(client)
         task.navigation.strict_safety = True
         task.navigation.essential = "funding"
@@ -21592,10 +21602,17 @@ class FarmCircuitTask(BotTask):
             failed = task is not None and task.status == TaskStatus.FAILED
             if failed:
                 log.warning("cure funding trip failed: %s", task.error)
+            elif task is not None:
+                # Nothing to sell there: another container may have some.
+                self._cure_funding_dry.add(getattr(task, "storage_spot", None))
+                if self._cure_funding_spots(client)[0] not in self._cure_funding_dry:
+                    return
+            self._cure_funding_dry.clear()
             self._cure_funding_retry_at = self.clock() + (
                 self.failure_backoff(task.error, self.CURE_FUNDING_RETRY_SECONDS)
                 if failed else self.CURE_FUNDING_RETRY_SECONDS)
             return
+        self._cure_funding_dry.clear()
         log.info("cure funding: took %d item(s) from the apartment",
                  len(task.task.retrieved))
 

@@ -11,7 +11,7 @@ from . import constants as c, damage_sources, protection_need as need
 from .client import AtrinikClient, ClientConfig
 from .equipment import GearScorer, base_to_json, parse_description
 from .model import Item
-from .tasks import InventoryPolicy, carried_gear_score, learn_from_fight
+from .tasks import InventoryPolicy, carried_gear_score, learn_from_fight, shown_defence
 
 NOW = time.time()
 # Her own protections, 27 December 2026.
@@ -133,6 +133,14 @@ class WorthTests(Fixture):
                     swaps += 1
                     on, off = off, on
             self.assertLessEqual(swaps, 1, (first, second))
+
+    def test_a_name_is_scored_with_the_worn_one_off(self):
+        worn, other = (amulet(1, "(Protections: fire +20%)", worn=True),
+                       amulet(2, "(Protections: fire +30%)"))
+        fire = {"fire": 20}
+        alone = shown_defence(self.client(other, protections=fire), other)
+        beside = shown_defence(self.client(worn, other, protections=fire), other)
+        self.assertAlmostEqual(beside / alone, 1 / 0.8, places=2)
 
     def test_an_items_power_is_no_bonus(self):
         policy = InventoryPolicy()

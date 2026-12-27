@@ -10674,15 +10674,13 @@ class FarmTask(BotTask):
             path, from_x, from_y, to_x, to_y, sent_at = self._retreat_attempt
             if position == (path, to_x, to_y):
                 self._retreat_attempt = None
-            elif (position == (path, from_x, from_y) and
-                  ailments.active(client.state, "paralysis")):
-                # The server takes no step yet: that square is no obstacle.
-                self._retreat_attempt = (path, from_x, from_y, to_x, to_y, now)
-                return True
             elif (position != (path, from_x, from_y) or
                   now - sent_at >= movement_ack_timeout(client)):
-                self._retreat_blocked.add((path, to_x, to_y))
-                self._retreat_blocked_at[path, to_x, to_y] = now
+                # Paralysed, the server takes no step: that square is no
+                # obstacle, and the wait ends all the same (a heal is next).
+                if not ailments.active(client.state, "paralysis"):
+                    self._retreat_blocked.add((path, to_x, to_y))
+                    self._retreat_blocked_at[path, to_x, to_y] = now
                 self._retreat_attempt = None
             else:
                 return True
