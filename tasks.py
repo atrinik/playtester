@@ -25,14 +25,14 @@ except ModuleNotFoundError:
 
 from . import ailments
 from . import constants as c
-from . import damage_sources, danger, self_improvement
+from . import damage_sources, danger, protection_need, self_improvement
 from .targeting import select_target, target_set_aside
 from .client import (COIN_VALUES, FIRE_NOT_HERS_MESSAGE,
                      FIRE_RECOVERING_MESSAGE, MAGIC_CAST_TYPES, AtrinikClient,
                      format_money, map_object_visual_name,
                      update_bank_balance)
 from .equipment import (MAGIC_HIDDEN_TYPES, WEIGHT_NONE, WEIGHT_UNOWNED, BaseStats,
-                        GearScorer, base_to_json,
+                        GearScorer, base_to_json, defence_worth,
                         examine_answers, gear_examine_pending, gear_examiner,
                         gear_style, live_plus_n_effect, parse_description)
 from . import route_shadow, terrain
@@ -41,7 +41,7 @@ from . import guidance
 from . import storage
 from .builds import AREA_SPELLS
 from .observations import WHITE as PLAYER_NAME, is_player, plain
-from .model import STARTER_APARTMENT, Item, MapObject
+from .model import STARTER_APARTMENT, Item, MapObject, body_squares
 from .hunger import food_obsolete
 from .pathfinding import grid_search
 
@@ -1228,14 +1228,22 @@ def heals_losing(client: AtrinikClient, ceiling: float,
     return len(ratios) > 1 and max(ratios) <= ceiling
 
 
+def shown_defence(client: AtrinikClient, item: Item) -> int:
+    """What the protections and specials in an item's name are worth to her."""
+    shown = parse_description(item.name)
+    return 0 if shown is None else round(defence_worth(
+        protection_need.points(client), shown.protections, shown.specials,
+        worn=bool(item.flags & c.ITEM_APPLIED)))
+
+
 def carried_gear_score(client: AtrinikClient, policy: "InventoryPolicy"
                        ) -> Callable[[Item], int]:
     """The name-based score: gear_score plus its archetype's base score.
     GearScorer falls back to it for gear with no examine data."""
     def score(item: Item) -> int:
         prototype = BuyShopUpgradeTask._prototype(client, item)
-        return policy.gear_score(item) + (prototype.base_score
-                                          if prototype is not None else 0)
+        return (policy.gear_score(item) + shown_defence(client, item) +
+                (prototype.base_score if prototype is not None else 0))
     return score
 
 
@@ -1635,7 +1643,8 @@ def movement_ack_timeout(client: AtrinikClient) -> float:
     stats = client.state.stats
     action_time = effective_action_time(client)
     speed = float(stats.get("speed", 0) or 0)
-    speed_interval = 1.0 / speed if speed > 0 else 0.0
+    # Her speed is steps a server tick, not a second.
+    speed_interval = SERVER_TICK_SECONDS / speed if speed > 0 else 0.0
     return max(1.5, action_time + 0.75, speed_interval + 0.50)
 
 
@@ -1983,8 +1992,10 @@ def _plain_sale_candidates(client: AtrinikClient, items: Sequence[Item] | None =
     return found
 
 
-def sellable_valuables(client: AtrinikClient) -> list[Item]:
-    """Carried gems, jewels, pearls and nuggets she may sell while her
+def sellable_valuables(client: AtrinikClient,
+                       items: Sequence[Item] | None = None) -> list[Item]:
+    """Carried gems, jewels, pearls and nuggets (or ``items``', a chest's)
+    she may sell while her
     wallet is below her cash buffer (FarmCircuitTask._valuable_sale_tags:
     her depletion cure, her errands' reserves and her spell goal). Nothing
     else ever sells them: preserve() keeps every gem and any item of
@@ -1994,7 +2005,7 @@ def sellable_valuables(client: AtrinikClient) -> list[Item]:
 
     Only ordinary loot (_plain_sale_candidates), never a magical one.
     """
-    return [item for item in _plain_sale_candidates(client)
+    return [item for item in _plain_sale_candidates(client, items)
             if item.item_type in storage.GEM_TYPES and
             not item.flags & c.ITEM_MAGICAL]
 
@@ -3566,21 +3577,6 @@ PLAYER_BASE_MAXSP = 4
 CASTER_GAIN_WEIGHTS = {"damage": 8, "regen": 8, "maxsp": 2}
 
 
-# Gear-score value of one percent of protection. An item name's
-# "(Protections: force +17%)" counts through the generic "+N" (8 per
-# point); the shop examine score uses the same weight.
-PROTECTION_WEIGHT = 8
-
-
-def protection_percent(text: str) -> int:
-    """The summed protection percentages an item text shows."""
-    match = re.search(r"\(Protections:\s*([^)]*)\)", text, re.I)
-    if match is None:
-        return 0
-    return sum(int(value) for value in re.findall(r"([+-]\d+)%",
-                                                  match.group(1)))
-
-
 def stat_bonus(table: tuple[float, ...], stat: int) -> float:
     return table[max(0, min(len(table) - 1, int(stat)))]
 
@@ -3874,21 +3870,13 @@ class InventoryPolicy:
             name = re.sub(
                 r"\bmana reg\.\s*[+-]\d+(?:\.\d+)?|\b(?:Int|Pow|mana)[+-]\d+",
                 "", name, flags=re.I)
-        named_bonus = sum(
-            int(value) for value in re.findall(r"[+]([0-9]+)", name))
+        # Protections and specials count by what they save her
+        # (shown_defence), and an item's power gives her nothing.
+        named_bonus = sum(int(value) for value in re.findall(
+            r"[+]([0-9]+)", re.sub(r"\(Protections:[^)]*\)|\(item power[^)]*\)", "",
+                                   name, flags=re.I)))
         return (quality * 2 + condition + named_bonus * 8 + caster +
                 (120 if item.flags & c.ITEM_MAGICAL else 0))
-
-    def displacement_margin(self, item: Item) -> int:
-        """Extra score a caster upgrade must beat to take off this item.
-
-        A caster bonus may displace a protection item only when it wins
-        clearly: by the protection's own worth once more. Melee scoring
-        needs no margin.
-        """
-        if not self.caster_stats:
-            return 0
-        return max(0, protection_percent(item.name)) * PROTECTION_WEIGHT
 
     def caster_value(self, bonuses: dict[str, int], *, worn: bool = False,
                      weapon: bool = False) -> float:
@@ -5989,9 +5977,10 @@ class FarmTask(BotTask):
         if (x, y) == origin:
             return False
         before, after = self._ray_split(client, x, y, origin)
-        others = {(other_x - origin[0], other_y - origin[1])
+        others = {(body_x - origin[0], body_y - origin[1])
                   for other_x, other_y, other in m.targets(friendly=False)
-                  if other.target_id != target_id}
+                  if other.target_id != target_id
+                  for body_x, body_y in body_squares(other_x, other_y, other)}
         for cell in before:
             if (cell in others or
                     self._ray_blocked_by_terrain(client, origin, cell)):
@@ -10953,9 +10942,9 @@ class FarmTask(BotTask):
         direction = next((value for value, delta in
                           c.DIRECTION_DELTAS.items()
                           if value and delta == (dx, dy)), 0)
-        tile = m.tiles.get((cx + dx, cy + dy))
-        if not direction or (tile is not None and any(
-                obj.target_id for obj in tile.objects.values())):
+        if not direction or any(
+                (cx + dx, cy + dy) in body_squares(x, y, obj)
+                for x, y, obj in m.targets()):
             return None
         separation = min(max(abs(cx + dx - x), abs(cy + dy - y))
                          for x, y in threats)
@@ -11198,6 +11187,12 @@ class FarmTask(BotTask):
             # movement. Give the committed monster time to follow and Sera’s
             # automatic attack/heal cycle time to resolve between steps.
             return True
+        if visible_threats:
+            # Every square they stand on (body_squares), to keep clear of.
+            threats = [square for x, y, obj in visible_threats
+                       for square in body_squares(x, y, obj)]
+        occupied = {square for x, y, obj in m.targets()
+                    for square in body_squares(x, y, obj)}
         choices = []
         mobility_blocked = {
             (x, y) for path, x, y in self._retreat_blocked
@@ -11236,9 +11231,7 @@ class FarmTask(BotTask):
                     continue
             elif not self.retreat_tile_walkable(m.path, world_x, world_y):
                 continue
-            tile = m.tiles.get((view_x, view_y))
-            if tile is not None and any(
-                    obj.target_id for obj in tile.objects.values()):
+            if (view_x, view_y) in occupied:
                 continue
             separation = min(max(abs(view_x - x), abs(view_y - y))
                              for x, y in threats)
@@ -14628,7 +14621,7 @@ class BuyShopUpgradeTask(BotTask):
         examined = item.extra.get("examined_gear_score")
         base = (int(examined) if examined is not None else
                 prototype.base_score if prototype is not None else 0)
-        return self.policy.gear_score(item) + base
+        return self.policy.gear_score(item) + shown_defence(client, item) + base
 
     def _upgrade_score(self, client: AtrinikClient, candidate: Item) -> int:
         """The candidate's gain over what she owns for its slot, on
@@ -14779,11 +14772,13 @@ class BuyShopUpgradeTask(BotTask):
             damage_score = int(damage * 40 / seconds)
         protections = re.search(
             r"\(Protections:\s*([^)]*)\)", feedback, re.I)
-        # Weighted as in an item name, where gear_score already counts them
-        # when the stock's ground name shows them.
+        # Weighted as in an item name, where shown_defence already counts
+        # them when the stock's ground name shows them.
+        shown, named = parse_description(feedback), parse_description(candidate.name)
+        points = protection_need.points(client)
         protection_score = (
-            0 if "(protections:" in candidate.name.casefold() else
-            protection_percent(feedback) * PROTECTION_WEIGHT)
+            0 if shown is None or named is not None and named.protections else
+            round(defence_worth(points, shown.protections)))
         attack_score = 0
         attacks = re.search(r"\(Attacks:\s*([^)]*)\)", feedback, re.I)
         if attacks is not None:
@@ -14821,11 +14816,9 @@ class BuyShopUpgradeTask(BotTask):
                 if name.casefold() != "mana"]
         stat_score = sum(int(value) * 40 for _, value in stat_matches)
         resource_score = sum(int(value) for _, value in resource_matches)
-        special_score = 50 * sum(
-            marker in feedback.casefold() for marker in (
-                "(reflect spells)", "(reflect missiles)",
-                "(see invisible)", "(infravision)", "(lifesaving)",
-                "(flying)", "(stealth)"))
+        special_score = (
+            0 if shown is None or named is not None and named.specials else
+            round(defence_worth(points, (), shown.specials)))
         if (fields or delay is not None or protections is not None or
                 attacks is not None or stat_matches or resource_matches or
                 special_score or caster):
@@ -16755,6 +16748,7 @@ def learn_from_fight(client: AtrinikClient, row: dict) -> None:
     maxhp = max(1, int(state.stats.get("maxhp", 1) or 1))
     ended = float(row.get("ended", 0.0) or 0.0)
     seconds = max(1.0, ended - float(row.get("started", ended) or ended) + 2.0)
+    protection_need.note_fight(client, messages, ended, seconds)
     # Only authored names (monsters, their spells): never a player's.
     content = getattr(client, "authored_content", None)
     names = getattr(content, "names", None)

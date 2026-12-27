@@ -7,6 +7,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any
 
+from . import constants as c
 from .hunger import FoodWatch
 
 
@@ -59,9 +60,25 @@ class MapObject:
     # animation speed, not another identifier.
     animation: int = 0
     animation_speed: int = 0
+    # Which part of a multi-square object this is (constants.MULTIPART_SHAPES).
+    quick_pos: int = 0
     # The object exactly as the server sent it, for the dashboard's drawn map
     # (scene_feed.py), which shows more of it than she needs.
     wire: bytes = field(default=b"", repr=False, compare=False)
+
+
+def body_squares(x: int, y: int, obj: MapObject | None) -> list[tuple[int, int]]:
+    """Every square a creature seen at x, y stands on.
+
+    The server names a 2x2 dragon on one square only, whichever of its parts
+    is first in sight from the south-east (request.c); selecting it takes
+    that square, but it blocks and strikes from them all."""
+    shape, part = divmod(getattr(obj, "quick_pos", 0) or 0, 16)
+    width, parts = c.MULTIPART_SHAPES.get(shape, (1, 1))
+    if part >= parts:
+        return [(x, y)]
+    x, y = x - part % width, y - part // width
+    return [(x + n % width, y + n // width) for n in range(parts)]
 
 
 # Floor, floor mask and wall: the per-sub-layer kinds the client keeps in fog.
@@ -491,6 +508,9 @@ class GameState:
     # Creature kind (folded) -> the worst burst it did to her and when
     # (danger.learn_bursts): her own hit lines, kept a day.
     combat_kinds: dict[str, dict] = field(default_factory=dict)
+    # Damage type (and reflection) -> the damage her fights dealt her before
+    # her armour, fading (protection_need.note_fight).
+    damage_seen: dict[str, float] = field(default_factory=dict)
     # Farm leg map -> when a train of followers held her approach to it
     # (approach-train-held), the last day's: each repeat backs it off
     # longer (FarmCircuitTask._leave_train_held_spot).

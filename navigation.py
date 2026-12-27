@@ -40,7 +40,7 @@ except ModuleNotFoundError:
 
 from . import ailments
 from . import constants as c
-from . import damage_sources
+from . import damage_sources, protection_need
 from . import dialogue_edges
 from . import farm_visits
 from . import gate_passages
@@ -72,7 +72,7 @@ from .farm_analyzer import DEFAULT_OBJECTIVE
 from . import farm_analyzer as farm_analyzer_plan
 from . import self_improvement
 from .model import (APARTMENT_LAYOUTS, STARTER_APARTMENT, Item, apartment_layout,
-                    next_apartment)
+                    body_squares, next_apartment)
 from .pathfinding import graph_search, grid_reachable, grid_search
 from .tasks import (ApartmentUpgradeTask, BankBalanceTask, BankTask, BindSavebedTask,
                     BotTask, PickUpFloorTask, PlaceSackTask,
@@ -5965,12 +5965,13 @@ class NavigateTask(BotTask):
             for view_x, view_y, obj in targets():
                 if not obj.target_id or self._passable(client, obj):
                     continue
-                point = (m.world_x + view_x - cx,
-                         m.world_y + view_y - cy)
-                if point != (m.world_x, m.world_y):
-                    temporary.add(point)
-                    if obj.is_friend:
-                        friendly.add(point)
+                for body_x, body_y in body_squares(view_x, view_y, obj):
+                    point = (m.world_x + body_x - cx,
+                             m.world_y + body_y - cy)
+                    if point != (m.world_x, m.world_y):
+                        temporary.add(point)
+                        if obj.is_friend:
+                            friendly.add(point)
         newly_blocked = temporary - self._temporary_blocked
         self._temporary_blocked = temporary
         self._friendly_blocked = friendly
@@ -8312,8 +8313,9 @@ class NavigateThenTask(BotTask):
             return False
         cx, cy = m.width // 2, m.height // 2
         threat_world = [
-            (m.world_x + x - cx, m.world_y + y - cy)
-            for _, x, y, _ in threats
+            (m.world_x + body_x - cx, m.world_y + body_y - cy)
+            for _, x, y, obj in threats
+            for body_x, body_y in body_squares(x, y, obj)
         ]
         current_min = min(
             max(abs(m.world_x - x), abs(m.world_y - y))
@@ -19406,9 +19408,13 @@ class FarmCircuitTask(BotTask):
 
     def _keep_unknown(self, client: AtrinikClient) -> bool:
         """Whether unknown items stay carried for an identify-all she can
-        pay now (or the cure's batch), rather than going home."""
+        pay now (or the cure's batch), rather than going home; never with a
+        load that slows her (STORE_WEIGHT). Live on 2026-12-27 an unknown
+        plate mail of 24.5 kg waited for it at 98% of her limit."""
         if self._cure_shortfall(client):
             return self._cure_identify_due(client)
+        if InventoryPolicy().weight_ratio(client) >= self.STORE_WEIGHT:
+            return False
         cost = identify_smith(client)[3]
         return BuyShopUpgradeTask.wallet_value(client) >= cost + IDENTIFY_RESERVE
 
@@ -20130,7 +20136,10 @@ class FarmCircuitTask(BotTask):
                 name, predicate=InventoryPolicy(
                     plus_n_effect=live_plus_n_effect(client)).sellable_junk,
                 select=self._chest_wants, indexer=indexer,
-                max_weight_ratio=self.STOCK_RETRIEVAL_WEIGHT))
+                # Never back to a load that slows her, but for the bag that
+                # lightens it.
+                max_weight_ratio=self.STOCK_RETRIEVAL_WEIGHT
+                if self._bag_fetch_due(client) else self.STORE_WEIGHT))
         self._storage_deposit = deposit
         task = NavigateThenTask(
             self.graph, self._apartment(client), deposit,
@@ -20360,7 +20369,8 @@ class FarmCircuitTask(BotTask):
             tuple(sorted(wand_charges(client).items())),
             len(storage.stored(state)), id(getattr(state, "apartment_storage", None)),
             self.combat_skill, self.combat_spell, self._build_name,
-            len(self._storage_refused), live_plus_n_effect(client))
+            len(self._storage_refused), live_plus_n_effect(client),
+            tuple(protection_need.points(client).values()))
 
     def _cached(self, client: AtrinikClient, key: tuple, compute: Callable[[], Any]) -> Any:
         """One computation per inventory state: the storage and sale
@@ -20507,6 +20517,16 @@ class FarmCircuitTask(BotTask):
         kept_bag = bag.tag if bag is not None and storage.bag_wanted(state, carried=True) else 0
         # Sacks she carries to place (_sack_due) are not stored themselves.
         sacks = {item.tag for item in storage.sack_stock(state.inventory)}
+        # Gems and nuggets she would sell when short (then they are junk
+        # above), and paintings no quest wants, are only weight: live on
+        # 2026-12-27, 45 kg of them.
+        weight_only = {item.tag for item in sellable_valuables(client)}
+        wanted = _quest_wanted_names()
+        weight_only.update(
+            item.tag for item in state.inventory
+            if item.item_type == c.TYPE_PAINTING and policy.identified(item) and
+            wanted is not None and
+            not any(quest_name in item.name.casefold() for quest_name in wanted))
         stored = []
         for item in state.inventory:
             name = item.name.casefold()
@@ -20539,7 +20559,7 @@ class FarmCircuitTask(BotTask):
             elif item.item_type == c.TYPE_ARROW and build != "bow":
                 stored.append(item)
             elif ((unknown and policy.apartment_unidentified(item)) or
-                  policy.apartment_valuable(item)):
+                  policy.apartment_valuable(item) or item.tag in weight_only):
                 stored.append(item)
         return stored
 
@@ -20556,7 +20576,8 @@ class FarmCircuitTask(BotTask):
         (_consumable), her best bag of holding while she needs one and
         carries none, and, while she is below her cash buffer (_cash_short),
         up to STORE_BATCH consumables she never uses
-        (tasks.dead_weight_consumables), for the next junk sale: an earlier
+        (tasks.dead_weight_consumables) and as many gems and nuggets
+        (tasks.sellable_valuables), for the next junk sale: an earlier
         swap trip stored her weak area wands; and spare gear no build of
         hers uses, for the same sale. On a build change's swap
         trip, items deposited earlier this session may come back too: the
@@ -20590,6 +20611,8 @@ class FarmCircuitTask(BotTask):
             dead = dead_weight_consumables(
                 client, [item for item in contents if item.tag in chest])
             wants.update(item.tag for item in dead[:self.STORE_BATCH])
+            wants.update(item.tag for item in sellable_valuables(
+                client, [item for item in contents if item.tag in chest])[:self.STORE_BATCH])
         # Spare gear no build of hers uses (_surplus_equipment, judged with
         # the open chest) comes out for the next junk sale, so the chest
         # keeps only what has a later use and has room: never on a swap

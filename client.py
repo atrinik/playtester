@@ -44,6 +44,7 @@ from . import knowledge
 from . import lock_clarity
 from .observations import AuthoredContent, Observation, ObservationRecorder, text_hash
 from . import post_mortem
+from . import protection_need
 from .owner_watch import OwnerWatchRecorder, name_digest
 from .owner_watch import capture as owner_watch_capture
 from .terrain import FightRecorder
@@ -915,6 +916,7 @@ class AtrinikClient:
                 self.state.farm_zone_quarantine = {}
             self.state.farm_xp_yield = load_xp_yield(record.get("farm_xp_yield", {}))
             self.state.combat_kinds = danger.load_kinds(record.get("combat_kinds", {}))
+            self.state.damage_seen = protection_need.load(record.get("damage_seen"))
             holds = record.get("farm_train_holds", {})
             now = time.time()
             self.state.farm_train_holds = {
@@ -1066,6 +1068,7 @@ class AtrinikClient:
             self.state.farm_zone_quarantine = {}
             self.state.farm_xp_yield = {}
             self.state.combat_kinds = {}
+            self.state.damage_seen = {}
             self.state.farm_train_holds = {}
             self.state.farm_quarantine_history = {}
             self.state.farm_locks_seen = frozenset()
@@ -1846,6 +1849,17 @@ class AtrinikClient:
             return
         self._runtime_memory.setdefault(character, {})["combat_kinds"] = {
             key: dict(value) for key, value in self.state.combat_kinds.items()}
+        self._persist_character_memory()
+
+    def set_damage_seen(self, seen: dict[str, float]) -> None:
+        """Persist the damage her fights dealt her, by type
+        (protection_need)."""
+        self.state.damage_seen = protection_need.load(seen)
+        character = self.state.player_name or self.config.character
+        if not character:
+            return
+        self._runtime_memory.setdefault(character, {})["damage_seen"] = {
+            kind: round(amount) for kind, amount in self.state.damage_seen.items()}
         self._persist_character_memory()
 
     def note_farm_train_hold(self, path: str, at: float) -> None:
@@ -4643,7 +4657,7 @@ class AtrinikClient:
                 seen.add(layer)
                 face, object_flags, flags = body.u16(), body.u8(), body.u8()
                 obj=MapObject(layer, face, object_flags, flags)
-                if flags & c.MAP_FLAG_MULTI: body.u8()
+                if flags & c.MAP_FLAG_MULTI: obj.quick_pos = body.u8()
                 if flags & c.MAP_FLAG_NAME: obj.name, obj.name_color = self._map_string(body,63), self._map_string(body,6)
                 if flags & c.MAP_FLAG_ANIMATION:
                     obj.animation=face; obj.animation_speed=body.u8(); obj.direction=body.u8(); anim=body.u8()
