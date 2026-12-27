@@ -4185,6 +4185,10 @@ class NavigateTask(BotTask):
         # round enters one. None when it named none (no plan yet, or one
         # with learned costs): then there is no way round.
         self._avoided_maps: frozenset[str] | None = None
+        # Whether the map graph is open without her exclusions and hazards,
+        # asked on the worker when the last plan found no route (_for_now);
+        # None when it was not.
+        self._open_later: bool | None = None
         self._route_threat_maps: set[str] = set()
         self._threat_fallback = False
         self.allow_ranged_hazard_fallback = False
@@ -4305,7 +4309,7 @@ class NavigateTask(BotTask):
                   "learned_plan", "_route_threat_maps", "_threat_fallback",
                   "hazard_fallback_taken", "_tiers_failed_at",
                   "_deferred", "_variety_done", "_exclusion_verdict",
-                  "_avoided_maps")
+                  "_avoided_maps", "_open_later")
     # An essential or critical trip's plan the worker has not started after
     # this long (a job that never reaches planner.serve_urgent, or hangs) is
     # planned on the loop after all: a stall beats a survival trip that
@@ -4781,6 +4785,7 @@ class NavigateTask(BotTask):
             self._offer = dialogue_edges.dialogue_offer(client, self.graph)
         self._plan_client, self._crossed, self._bounded = client, (), ()
         self._avoided_maps = None
+        self._open_later = None
         learned = learned_route_costs(client)
         try:
             route = self._plan_tiers(client, origin=origin)
@@ -6071,6 +6076,29 @@ class NavigateTask(BotTask):
             return 0.0
         return now - closed[1]
 
+    def closing_friend(self, client: AtrinikClient) -> tuple[int, int] | None:
+        """The square of the authored friendly character who alone closes
+        her way (_friend_closed), standing at his authored place; None when
+        it is anyone else. One search per such character in view."""
+        m = client.state.map
+        if not self._friend_closed_seconds(client) or not self.route:
+            return None
+        edge, start = self.route[0], (m.world_x, m.world_y)
+        others = ((self._temporary_blocked - self._friendly_blocked) |
+                  self._rejected_departures_on(m.path, start))
+        cx, cy = m.width // 2, m.height // 2
+        shown = {(m.world_x + x - cx, m.world_y + y - cy): str(obj.name or "").casefold()
+                 for x, y, obj in m.targets() if obj.is_friend}
+        for spawn in self.graph.named_spawns.get(m.path, ()):
+            square = (spawn.x, spawn.y)
+            if (spawn.peaceful and spawn.named and square in self._friendly_blocked and
+                    spawn.named.casefold() in shown.get(square, "") and
+                    not self.graph.local_path(
+                        m.path, start, (edge.x, edge.y), allow_locked=self._allow_locked(client),
+                        excluded=others | {square})):
+                return square
+        return None
+
     def _way_round(self, client: AtrinikClient, edge: MapEdge) -> list[MapEdge]:
         """The seam crossings of the shortest way to ``edge``'s square on her
         map over one map tiled to it, at most OCCUPANT_DETOUR_STEPS steps
@@ -7119,7 +7147,7 @@ class NavigateTask(BotTask):
             if pending == "staging":
                 self._care_staging_failed(exc)
             elif pending == "start" or not self._wait_for_exclusions(client, exc):
-                self.fail(str(exc))
+                self.fail(self._for_now(str(exc)))
             return
         if route is PLANNING:
             if not pending:
@@ -7135,6 +7163,21 @@ class NavigateTask(BotTask):
             self._last_progress = time.monotonic()
         if pending == "staging":
             self._care_staging_started(client)
+
+    def _may_open_later(self) -> bool:
+        """Whether her last plan left out exits for a while, or hazards with
+        no fallback over them."""
+        return bool(self._excluded_edges or (
+            self._avoided_maps and not self.allow_ranged_hazard_fallback))
+
+    def _for_now(self, error: str) -> str:
+        """``error``, saying so when exits she leaves out for a while, or
+        hazards she would cross when stronger, are why no route was found,
+        or may be when that was not asked (agenda.way_shut)."""
+        if (error.startswith("no component route from") and
+                self._may_open_later() and self._open_later is not False):
+            return error.replace("route from", "route for now from", 1)
+        return error
 
     async def _take_voyage(self, client: AtrinikClient, edge: MapEdge) -> None:
         """Take one dialogue voyage (dialogue_edges.py): walk beside the
@@ -7428,6 +7471,19 @@ class NavigateTask(BotTask):
 
 
 FRIEND_CLOSED = "someone friendly closes the only way"
+_FRIEND_CLOSED_AT = re.compile(rf" at (/\S+) -?\d+,-?\d+: {FRIEND_CLOSED}, at (-?\d+),(-?\d+)")
+
+
+def closing_friend(graph, why: str) -> NamedSpawn | None:
+    """The authored friendly character who closed the only way in the
+    failure ``why`` (NavigateTask.closing_friend put his square there), or
+    None: then it was someone else, or several, and nobody is named."""
+    match = _FRIEND_CLOSED_AT.search(str(why or ""))
+    if match is None:
+        return None
+    path, square = match.group(1), (int(match.group(2)), int(match.group(3)))
+    return next((spawn for spawn in graph.named_spawns.get(path, ())
+                 if spawn.peaceful and (spawn.x, spawn.y) == square), None)
 
 
 class NavigateThenTask(BotTask):
@@ -7852,6 +7908,9 @@ class NavigateThenTask(BotTask):
         if still < self.TRANSIT_NO_STEP_SECONDS and not closed:
             return False
         why = f": {FRIEND_CLOSED}" if closed else ""
+        friend = walk.closing_friend(client) if closed else None
+        if friend is not None:
+            why += f", at {friend[0]},{friend[1]}"
         recorder = getattr(client, "record_action", None)
         if recorder is not None:
             recorder("navigation-no-step",
@@ -15453,6 +15512,13 @@ def _plan_on_copy(twin: "NavigateTask", proxy: Any, *, vary: bool = False) -> tu
                                        twin._exclusion_reopening(proxy))
         except ValueError:
             twin._exclusion_verdict = None
+    if (error is not None and planner.worker_generation() is not None and
+            str(error).startswith("no component route from") and twin._may_open_later()):
+        try:
+            _between_searches(proxy)
+            twin._open_later = twin.graph_route_open(proxy, set())
+        except ValueError:
+            twin._open_later = None
     return route, error, {name: getattr(twin, name)
                           for name in NavigateTask.PLAN_STATE}
 

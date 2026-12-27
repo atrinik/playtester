@@ -38,7 +38,11 @@ last ``PATTERN_DAYS`` days, kept in her memory (``tally``):
 - **Farm balance evidence**: her measured XP per hour on a spot against
   the farming analyzer's prediction (``farm_balance``).
 - **Her own bugs**: the same stall, loop or futile action on several days,
-  one draft per signature (``self_bugs``).
+  or a trip that keeps failing for the same reason, one draft per pattern
+  (``self_bugs``).
+- **Closed ways** (owner decision, 2026-12-27): an authored friendly
+  character who keeps closing the only way she knows to a place, for
+  ``atrinik/content`` (``blocked_ways``).
 """
 
 from __future__ import annotations
@@ -64,10 +68,9 @@ LOCK_PATH = Path(__file__).with_name("dependencies.lock.json")
 
 def versions() -> dict[str, str]:
     """Locked content and Classic server releases and this playtester's
-    build. The server's is the locked source release, which issue versions
-    and recurrence keep using (owner decision, 2026-12-11); the live
-    release her "/version" learns (state.server_release) decides only her
-    "+N" gear rule. The lock is read as JSON, not through the downloader
+    build. The server's is the locked source release; the client puts the
+    live one over it (client.feedback_versions; owner decision,
+    2026-12-27). The lock is read as JSON, not through the downloader
     module."""
     global _VERSIONS
     if _VERSIONS is None:
@@ -340,7 +343,7 @@ STRICT_REPEATS = 10
 # The maps an item names that the errand was refused from (the newest).
 STRICT_SOURCES = 5
 _STRICT_DESTINATION = re.compile(r"no route to (/\S+) avoiding every known hazard")
-_STRICT_SOURCE = re.compile(r"no component route from (/\S+)")
+_STRICT_SOURCE = re.compile(r"no component route(?: for now)? from (/\S+)")
 _STRICT_DAY = re.compile(r"^(\d{4}-\d{2}-\d{2}): ")
 
 
@@ -999,6 +1002,9 @@ STALL_PLUMBING = frozenset(f"navigation.py {function}" for function in (
     "_route_points", "_plan_avoiding", "_plan_strict", "_plan_learned",
     "learned_route", "search", "_plan_tiers", "_plan", "_plan_here",
     "_plan_off_loop")) | {"route_costs.py drain"}
+# The minutes of long stalls on one map that make a report: one of half an
+# hour is no blip.
+LONG_STALL_TOTAL_MINUTES = 30
 SELF_PATTERNS: dict[str, dict[str, Any]] = {
     "loop-stall": {
         "threshold": 10, "days": 2,
@@ -1046,12 +1052,29 @@ SELF_PATTERNS: dict[str, dict[str, Any]] = {
                  "shown name (which may not be authored), which her local decision "
                  "ledger resolves."),
         "expected": "Each item bought or dropped once, unless it was really used up."},
+    "trip-failed": {
+        "threshold": 3, "days": 2,
+        "claim": "her trips to the same place keep failing for the same reason",
+        "title": "Her trips to the same places keep failing for the same reason",
+        "what": ("She set out for a quest or to explore and came to nothing, again "
+                 "and again for the same place and reason (autoplay-trip-failed). "
+                 "Only walks that never got there count, and none ended by danger."),
+        "expected": "A walk that gets there, or a plan that knows it cannot."},
+    "long-stall": {
+        "threshold": LONG_STALL_TOTAL_MINUTES, "days": 1, "amount": "minutes",
+        "claim": "she stands stalled for a long time",
+        "title": "She stands stalled for a long time",
+        "what": ("She gained no XP and got nowhere for a long time (long-stall): held "
+                 "by an attacker she does not see, pacing, circling, or idle with "
+                 "nothing that explains it."),
+        "expected": "That she notices within minutes and does something else."},
 }
 _STALL_STACK = re.compile(r"blocked in (.+?)( \(\d+/\d+ samples\)|$)")
 _FRAME = re.compile(r"^(\S+?):\d+ (\S+)$")
 _QUARANTINE = re.compile(r"^(\S+) until=\d+ after (.+)$")
 _PLAYER_PATH = re.compile(r"/players/\S*")
 _DIGITS = re.compile(r"\d+")
+_LONG_STALL = re.compile(r"^(held|pacing|circling|idle) for (\d+) min on (/\S+)$")
 _ITEM_ACTIONS = {"shop-upgrade-buy": "bought", "obsolete-food-drop": "dropped as obsolete"}
 
 
@@ -1118,6 +1141,14 @@ def self_pattern(action: str, detail: str, *, map_path: str = "", x: int = 0,
         reason = _general(match.group(2).split(":")[0], 80)
         return (f"self|farm-quarantine|{where}|{reason}", "farm-quarantine",
                 {"map": where, "reason": reason})
+    if action == "long-stall":
+        # Its own map: the stall may have ended by leaving it.
+        match = _LONG_STALL.match(detail)
+        where = public_map(match.group(3)) if match else None
+        if match is None or where is None:
+            return None
+        return (f"self|long-stall|{where}|{match.group(1)}", "long-stall",
+                {"map": where, "rule": match.group(1), "minutes": int(match.group(2))})
     if action in _ITEM_ACTIONS:
         item = detail.split(" cost=")[0] if action == "shop-upgrade-buy" else \
             re.sub(r"^\d+\s+", "", detail)
@@ -1131,6 +1162,92 @@ def self_pattern(action: str, detail: str, *, map_path: str = "", x: int = 0,
         return (f"self|repeated-item|{action}|#{_signature(action + '|' + item)}",
                 "repeated-item", {"action": action})
     return None
+
+
+_UNREACHED = re.compile(r"could not reach (/[^\s:]+): (.+)")
+_NO_WALK = re.compile(r"(?:no step towards|no component route(?: for now)? from /\S+ \([^)]*\) to) "
+                      r"(/[^\s:]+)")
+# The maps and squares in a walk's reason: the report names the place itself.
+_PLACES = re.compile(r" (?:from|to|towards|at) /[^\s:]+(?: \(?-?\d+, ?-?\d+\)?)?| \[[^\]]*\]?")
+
+
+def trip_pattern(why: str, blocker: Any = None) -> tuple[str, str, dict[str, Any]] | None:
+    """(key, pattern, info) for a trip whose walk did not get there: a
+    closed way when an authored ``blocker`` (map_path, x, y, named) stood in
+    it, else her own. Only a failure that names the map the walk could not
+    reach: a trip that got there and came to nothing (no key, attacked
+    while reading), or that the owner's block stopped, is no such bug."""
+    why = str(why or "")
+    match = _UNREACHED.search(why)
+    reason = match.group(2) if match else why
+    place = match or _NO_WALK.search(why)
+    where = public_map(place.group(1)) if place else None
+    if where is None or "owner block" in why or "attacked" in reason:
+        return None
+    if blocker is not None:
+        at = public_map(blocker.map_path)
+        if at is None or not blocker.named:
+            return None
+        return (f"blocked|{at}|{blocker.named}", BLOCKED_PATTERN,
+                {"map": where, "at": at, "x": int(blocker.x), "y": int(blocker.y),
+                 "who": str(blocker.named)})
+    reason = _general(_PLACES.sub("", reason.split(";")[0]), 160)
+    if not reason:
+        return None
+    return f"self|trip-failed|{where}|{reason}", "trip-failed", {
+        "map": where, "reason": reason}
+
+
+# Closed ways -> atrinik/content, clarity.
+BLOCKED_PATTERN = "blocked-way"
+BLOCKED_SUBJECT = "map:blocked-way"
+BLOCKED_CLAIM = "a friendly character stands on the only way to a place"
+BLOCKED_TRIPS, BLOCKED_DAYS = 3, 2
+
+
+def blocked_ways(patterns: dict[str, dict], *, stats: dict[str, Any], at: float,
+                 since: str = "") -> Finding | None:
+    """One aggregate finding for ``atrinik/content``: an item per authored
+    character who closed the only way she knows on ``BLOCKED_TRIPS`` or more
+    trips of ``BLOCKED_DAYS`` or more days."""
+    items, dates = [], set()
+    for key, entry in patterns.items():
+        if entry.get("pattern") != BLOCKED_PATTERN:
+            continue
+        days = window(entry, at, since)
+        total = int(sum(amounts.get("n", 0) for _, amounts in days))
+        info = entry.get("info") if isinstance(entry.get("info"), dict) else {}
+        where, place = public_map(info.get("map")), public_map(info.get("at"))
+        if (len(days) < BLOCKED_DAYS or total < BLOCKED_TRIPS or
+                where is None or place is None or not info.get("who")):
+            continue
+        dates.update(day for day, _ in days)
+        items.append({"key": key[len("blocked|"):][:200], "text": prose(
+            name(info["who"]), " at ", name(place),
+            f" ({_int(info.get('x'))},{_int(info.get('y'))}): {total} trips "
+            f"{_span([day for day, _ in days])}, the last one to ", name(where), ".")})
+    if not items:
+        return None
+    return Finding(
+        kind="clarity", repo="atrinik/content", subject=BLOCKED_SUBJECT,
+        claim=BLOCKED_CLAIM,
+        title="Friendly characters stand on the only way to some places",
+        evidence={
+            "what": prose(
+                "On the way to the places below a friendly character stood on the "
+                "only way the playtester found, each time she came, and she gave up. "
+                "A player cannot walk through or past them there. This may be meant "
+                "(a guard); then nothing she met told her how to be let through."),
+            "where": prose("The maps under What she saw."),
+            "versions": versions(),
+            "tried": [prose(f"{day}: waited for the way to clear, and turned back.")
+                      for day in sorted(dates)],
+            "items": items,
+            "expected": prose("Room to pass, or a hint from the character how to be "
+                              "let through."),
+            "state": state_parts(stats),
+        },
+        labels=("maps",), issue_type="Task", occurrence=max(dates))
 
 
 def _chain(frames: list[str]) -> list[Any]:
@@ -1164,6 +1281,14 @@ def _self_where(pattern: str, key: str, info: dict[str, Any]) -> list[Any] | Non
         where = public_map(info.get("map"))
         return prose(*(("Map ", name(where), ", ") if where else ("A map, ",)),
                      "the error ", name(_general(info.get("error") or "unknown", 160)))
+    if pattern == "long-stall":
+        where = public_map(info.get("map"))
+        return prose("Map ", name(where), ", ", name(info.get("rule") or "unknown")
+                     ) if where else None
+    if pattern == "trip-failed":
+        where = public_map(info.get("map"))
+        return prose("To map ", name(where), ", for ", name(
+            _general(info.get("reason") or "unknown", 160))) if where else None
     verb = _ITEM_ACTIONS.get(str(info.get("action")))
     if verb is None:
         return None
@@ -1193,7 +1318,7 @@ def self_bugs(patterns: dict[str, dict], *, stats: dict[str, Any], at: float,
         if spec is None:
             continue
         days = window(entry, at, (since or {}).get(pattern, ""))
-        total = int(sum(amounts.get("n", 0) for _, amounts in days))
+        total = int(sum(amounts.get(spec.get("amount", "n"), 0) for _, amounts in days))
         if len(days) < spec["days"] or total < spec["threshold"]:
             continue
         info = entry.get("info", {}) if isinstance(entry.get("info"), dict) else {}
@@ -1215,7 +1340,8 @@ def self_bugs(patterns: dict[str, dict], *, stats: dict[str, Any], at: float,
                 "versions": versions(),
                 "tried": [prose(f"{day}: it happened again.") for day in dates],
                 "items": [{"key": key[len(f"self|{pattern}|"):][:200],
-                           "text": prose(*where, f": {total} times {_span(days)}.")}
+                           "text": prose(*where, f": {total} "
+                                         f"{spec.get('amount', 'times')} {_span(days)}.")}
                           for total, key, where, days in entries],
                 "expected": prose(spec["expected"]),
                 "state": state_parts(stats),

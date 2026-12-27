@@ -1124,6 +1124,18 @@ class OutingTests(AgendaFixture):
         self.assertEqual(row["fails"], 1)
         self.assertIn("never got to /valley/mill", row["why"])
 
+    def test_exploring_that_reached_another_map_keeps_the_walks_reason(self):
+        self.graph.nodes["/valley/mill"] = node("/valley/mill", "/valley/barn")
+        self.graph.nodes["/valley/barn"] = node("/valley/barn")
+        self.start()
+        why = "could not reach /valley/mill: no component route from /a (1, 2) to /b []"
+        self.task.child.reached = {"/valley/barn"}
+        self.task.child.failures = {"a sign was empty": 1, why: 1}
+        self.task.child.complete()
+        with mock.patch.object(reading.ExploreTask, "tick", mock.AsyncMock()):
+            self.tick()
+        self.assertEqual(self.client.state.outing_tries["map:/valley/mill"]["why"], why)
+
     def test_a_trip_that_runs_too_long_fails(self):
         self.open(MUSHROOM)
         self.start()

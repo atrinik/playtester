@@ -2177,21 +2177,38 @@ def install_action_timer_log(client: AtrinikClient) -> None:
         add_handler(note)
 
 
-def action_timer_since(client: AtrinikClient, since: float,
-                       until: float) -> float | None:
+def action_answer_since(client: AtrinikClient, since: float,
+                        until: float) -> tuple[float, float] | None:
     """The first action timer the server sent at or after ``since`` and
-    before ``until`` (install_action_timer_log); None while none came.
-    Without that log (a client with no event handlers), the latest timer
-    stands in when it came in that window."""
+    before ``until`` (install_action_timer_log), as when it came and its
+    seconds; None while none came. Without that log (a client with no event
+    handlers), the latest timer stands in when it came in that window."""
     updates = getattr(client, "_action_timer_log", None)
     if updates is not None:
-        return next((value for observed, value in updates
-                     if since <= observed < until), None)
+        return next((update for update in updates if since <= update[0] < until), None)
     observed = float(getattr(client.state, "stat_observed_at", {}).get(
         "action_time", 0.0) or 0.0)
     if observed and since <= observed < until:
-        return float(client.state.stats.get("action_time", 0) or 0)
+        return observed, float(client.state.stats.get("action_time", 0) or 0)
     return None
+
+
+def action_timer_since(client: AtrinikClient, since: float,
+                       until: float) -> float | None:
+    """The seconds of that first action timer (action_answer_since)."""
+    answer = action_answer_since(client, since, until)
+    return None if answer is None else answer[1]
+
+
+def action_timers_kept_since(client: AtrinikClient, since: float) -> bool:
+    """Whether every action timer that came after ``since`` is still known,
+    so that none in a window after it means none came."""
+    updates = getattr(client, "_action_timer_log", None)
+    if updates is not None:
+        return len(updates) < ACTION_TIMER_LOG_SIZE or updates[0][0] < since
+    observed = float(getattr(client.state, "stat_observed_at", {}).get(
+        "action_time", 0.0) or 0.0)
+    return observed < since
 
 
 def swing_timer(client: AtrinikClient) -> float:
@@ -4680,6 +4697,8 @@ class FarmTask(BotTask):
     # long was dropped (socket_command_fire drops a fire while the timer
     # runs): it is sent again (cast_timer_ready).
     CAST_ACK_SECONDS = 0.5
+    # A cone's own timer, known by its length, still answers it this late.
+    CAST_LATE_SECONDS = 1.5
     # The cone fight cadence (cone_cast_due) applies this long after her
     # last cone cast.
     CONE_FIGHT_SECONDS = 3.0
@@ -7422,7 +7441,11 @@ class FarmTask(BotTask):
         within half a tick) is its acknowledgement; one tick alone (CONE_FAILED_TIMER_TICKS) means the
         cone failed without its SP. Any other timer answering after the send (an
         automatic swing) means the cone was dropped, and so does no answer
-        in time: she casts again (cast-dropped). A healing cast in flight
+        in time: she casts again (cast-dropped). The answer is the first
+        timer within CAST_ACK_SECONDS of the send (action_answer_since),
+        whenever this is asked: live, on 2026-12-27, a cone that ended a
+        fight was settled at the next one, 4 to 15 s later, by a swing in
+        between, and about 800 a day read as dropped. A healing cast in flight
         holds the cone until its own answer, for at most the heal's own
         wait for one (SafetyPolicy.heal_confirm_seconds), so the two
         answers are never confused: the heal is settled from the first
@@ -7435,22 +7458,32 @@ class FarmTask(BotTask):
         now = time.monotonic() if now is None else now
         observed = float(getattr(client.state, "stat_observed_at", {}).get(
             "action_time", 0.0) or 0.0)
+        install_action_timer_log(client)
         sent = self._cone_cast_sent
         if sent is not None:
-            if observed < sent[0]:
+            answer = action_answer_since(client, sent[0], sent[0] + self.CAST_ACK_SECONDS)
+            tick = SERVER_TICK_SECONDS
+            if answer is None:
+                # A stall of hers can hold the cone's own timer up a little.
+                late = action_answer_since(client, sent[0], sent[0] + self.CAST_LATE_SECONDS)
+                if late is not None and any(abs(late[1] - ticks * tick) <= tick / 2 for ticks in
+                                            (CONE_TIMER_TICKS, CONE_FAILED_TIMER_TICKS)):
+                    answer = late
+            if answer is None:
                 if now - sent[0] < self.CAST_ACK_SECONDS:
                     return False
-                self._cone_cast_dropped(client, sent, "unanswered")
+                if action_timers_kept_since(client, sent[0]):
+                    self._cone_cast_dropped(client, sent, "unanswered")
+                # Else its answer is no longer known: no verdict.
             else:
-                timer = float(client.state.stats.get("action_time", 0) or 0)
-                tick = SERVER_TICK_SECONDS
+                answered, timer = answer
                 if abs(timer - CONE_FAILED_TIMER_TICKS * tick) <= tick / 2:
                     # Taken, but it found no clear first step: no SP spent.
                     self._refund_cone_cast(sent)
                 elif abs(timer - CONE_TIMER_TICKS * tick) <= tick / 2:
                     # The cone's own nine ticks: its round trip is measured.
                     self._ack_latency = min(self.CAST_ACK_SECONDS,
-                                            max(0.0, observed - sent[0]))
+                                            max(0.0, answered - sent[0]))
                 else:
                     # Her swing's timer: the FIRE was dropped while her
                     # action timer ran. Any other timer may be a cast the

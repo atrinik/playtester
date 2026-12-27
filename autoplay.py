@@ -15,7 +15,7 @@ from . import (agenda, ailments, curiosity, guidance, lock_trials, reading, rout
 from .client import AtrinikClient
 from .catalog_quest_tasks import (POLICIES, QuestStepTask, allow_quest_transit,
                                   trip_failure)
-from .navigation import (ERRAND_HOME_ARRIVED, RECALL_REQUIRED_LEVEL,
+from .navigation import (ERRAND_HOME_ARRIVED, RECALL_REQUIRED_LEVEL, closing_friend,
                          FarmCircuitTask, NavigateTask, NavigateThenTask, RecoveryTask,
                          _ArriveTask, _contact_this_life,
                          out_of_league_marks, residents_out_of_league,
@@ -505,9 +505,18 @@ class AutoplayTask(BotTask):
             if choice.maps[0] in child.reached:
                 choice = dataclasses.replace(choice, maps=tuple(sorted(child.reached)))
             else:
-                ended, why = agenda.FAILED, f"she never got to {choice.maps[0]}"
+                goal = choice.maps[0]
+                ended, why = agenda.FAILED, next(
+                    (reason for reason in child.failures
+                     if reason.startswith(f"could not reach {goal}: ")),
+                    f"she never got to {goal}")
+        if choice.kind == agenda.EXPLORE and ended == agenda.FAILED:
+            choice = dataclasses.replace(choice, maps=choice.maps[:1] + tuple(
+                path for path in choice.maps[1:] if path not in child.reached))
         if choice.kind == agenda.KEY:
             note_key_hunt(client, child, "done" if ended == agenda.DONE else why or ended)
+        if ended == agenda.FAILED:
+            client.note_trip_failure(why, closing_friend(self.graph, why))
         waits = self.agenda.finish(client, choice, ended, why, since=self._outing_epoch)
         client.record_action(
             f"autoplay-trip-{ended}",

@@ -32,7 +32,7 @@ from .quests import dialogue_choices, flatten_parts, load_catalog, parse_quest_b
 from .navigation import (BuySpellTask, FarmCircuitTask, FoodProfile,
                          MapEdge, MapNode,
                          KeyCarrier, MorgeeanShipKeyTask, NamedSpawn,
-                         NavigateTask, NavigateThenTask, ServerGameClock,
+                         NavigateTask, NavigateThenTask, ServerGameClock, closing_friend,
                          ShopUpgradeSweepTask, WorldGraph, _checker_requirement,
                          _coordinate_name, content_attr,
                          CONTENT_ROOT)
@@ -25459,7 +25459,7 @@ class NavigationTests(unittest.TestCase):
         """Live, 2026-12-24 in a guild house (world_7_45_-1): a man at his
         authored place stood on the one square out. On a trip to read signs
         she waited over 8 minutes; the walk's own limit is 20."""
-        def stand(seconds, *, gives_up=True, friend=True, leaves=None):
+        def stand(seconds, *, gives_up=True, friend=True, leaves=None, authored=()):
             clock = [1000.0]
             occupant = self._townsperson()
             occupant.is_friend = friend
@@ -25468,6 +25468,9 @@ class NavigationTests(unittest.TestCase):
                                     BuyGroundItemsTask(r"^staple food$", 5))
             trip.navigation, trip.status = walk, TaskStatus.RUNNING
             trip.gives_up_on_friends = gives_up
+            path = client.state.map.path
+            walk.graph.named_spawns[path] = [
+                NamedSpawn(path, x, y, name, (), peaceful=True) for name, x, y in authored]
             with patch("atrinik_bot.navigation.time.monotonic",
                        side_effect=lambda: clock[0]):
                 for tick in range(seconds // 2):
@@ -25486,6 +25489,16 @@ class NavigationTests(unittest.TestCase):
                       dict(client.actions)["navigation-no-step"])
         self.assertEqual(client.steps, [])
         self.assertIn("someone friendly closes the only way", trip.error)
+        # He is no authored character of the map: his square is not told.
+        self.assertTrue(trip.error.endswith("the only way"), trip.error)
+        # Authored there, it is; one who stands by, or another there, is not.
+        for authored, end in (((("Ann", 1, 1), ("Docker", 1, 2)), "the only way, at 1,2"),
+                              ((("Docker", 1, 1),), "the only way"),
+                              ((("Ann", 1, 2),), "the only way")):
+            trip, client, _ = stand(300, authored=authored)
+            self.assertTrue(trip.error.endswith(end), trip.error)
+            self.assertEqual(closing_friend(trip.navigation.graph, trip.error) is not None,
+                             end.endswith("1,2"))
         # Other walks wait on, and so does one behind something else.
         for kept in ({"gives_up": False}, {"friend": False}):
             trip, client, waited = stand(120, **kept)
@@ -25494,6 +25507,43 @@ class NavigationTests(unittest.TestCase):
         trip, client, waited = stand(300, leaves=60)
         self.assertEqual((trip.status, len(client.steps)), (TaskStatus.RUNNING, 1))
         self.assertLess(waited, 66)
+
+    def test_a_route_closed_only_for_now_says_so(self):
+        from . import agenda
+        walk, client = self._stairs_behind_occupant(self._townsperson())
+        error = "no component route from /a (1, 2) to /b []"
+        walk.allow_ranged_hazard_fallback, walk._avoided_maps = True, frozenset({"/c"})
+        self.assertEqual(walk._for_now(error), error)
+        self.assertTrue(agenda.way_shut(error))
+        walk.allow_ranged_hazard_fallback = False
+        self.assertFalse(agenda.way_shut(walk._for_now(error)))
+        walk.allow_ranged_hazard_fallback = True
+        walk._exclude_edge(walk.route[0])
+        self.assertFalse(agenda.way_shut(walk._for_now(error)))
+        # The worker found it shut without them too: then it is.
+        walk._open_later = False
+        self.assertTrue(agenda.way_shut(walk._for_now(error)))
+        walk._open_later = True
+        self.assertFalse(agenda.way_shut(walk._for_now(error)))
+
+    def test_the_worker_tells_a_shut_way_from_one_closed_for_now(self):
+        from . import navigation as nav
+
+        client = type("Client", (), {})()
+        client.state = GameState(phase="playing", player_tag=7)
+        client.state.map = MapState(path="/start", world_x=1, world_y=0)
+        for goal, open_later in (("/goal", True), ("/nowhere", False)):
+            graph = blocks_graph(detour=False)
+            graph.nodes["/nowhere"] = MapNode("/nowhere", width=3, height=3)
+            graph.nodes["/nowhere"].terrain = {(1, 1): 1}
+            task = NavigateTask(graph, goal)
+            task._exclude_edge(MapEdge("/start", "/blocked", 9, 0, 0, 0))
+            with patch.object(nav.planner, "worker_generation", return_value=1):
+                route, error, state = nav._plan_on_copy(task._planning_copy(), client)
+            self.assertIsNone(route)
+            task._adopt(client, state)
+            self.assertIs(task._open_later, open_later, error)
+            self.assertEqual("route for now" in task._for_now(str(error)), open_later)
 
     def test_no_way_round_leads_over_a_map_she_avoids(self):
         from .route_blocks import OwnerWalls
@@ -50869,6 +50919,7 @@ class FeedbackPatternTests(unittest.TestCase):
         self.assertEqual(feedback.relevant_version("atrinik/classic", fp.versions()), version)
         # Live counts are kept under that version too.
         client.note_silent_refusal("unanswered", "minor healing")
+        client._count_silent_refusals(force=True)
         self.assertEqual(list(client._feedback_patterns[fp.refusal_key("unanswered")]["days"]),
                          [f"{time.strftime('%Y-%m-%d', time.gmtime())}@{version}"])
 
@@ -63627,8 +63678,12 @@ class FirestormPackTacticsTests(unittest.TestCase):
     @staticmethod
     def answer(client, timer):
         """The server's new action timer reaches her."""
+        now = time.monotonic()
         client.state.stats["action_time"] = timer
-        client.state.stat_observed_at["action_time"] = time.monotonic()
+        client.state.stat_observed_at["action_time"] = now
+        updates = getattr(client, "_action_timer_log", None)
+        if updates is not None:  # its handler heard the stats event
+            updates.append((now, timer))
 
     @staticmethod
     async def notify(client):
@@ -63682,6 +63737,11 @@ class FirestormPackTacticsTests(unittest.TestCase):
         client.server_ready_at -= seconds
         for name in client.state.stat_observed_at:
             client.state.stat_observed_at[name] -= seconds
+        updates = getattr(client, "_action_timer_log", None)
+        if updates is not None:
+            shifted = [(at - seconds, timer) for at, timer in updates]
+            updates.clear()
+            updates.extend(shifted)
         task._last_action -= seconds
         task._last_spell_at -= seconds
         task._last_finisher_at -= seconds
@@ -68985,6 +69045,8 @@ from .test_danger import (FightNoteTests, LearnedKindsTests,  # noqa: E402,F401
 
 
 # What hit her: creatures, their spells, traps, illnesses (damage_sources.py).
+from .test_blind_spots import (LateConeTests, LongStallTests, ReportTests,  # noqa: E402,F401
+                               ShutWayTests)
 from .test_damage_sources import (AuthoredContentTests, FightNoteSourceTests,  # noqa: E402,F401
                                   LearnFromFightTests, ReviewSourceTests,
                                   TracerTests, TrapSafetyTests)

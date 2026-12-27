@@ -70,6 +70,9 @@ RANK = {"idle": 0, "circling": 1, "pacing": 2, "held": 2}
 # The same rule on the same map this soon again counts in the first scene.
 SCENE_REPEAT_SECONDS = 30 * 60.0
 SCENES_AN_HOUR = 12
+# A stall of this many minutes goes into her decision log, and counts
+# towards a report (feedback_producers, "long-stall").
+LONG_STALL_MINUTES = 10
 SCENE_BYTES = 48 * 1024
 SCENE_MESSAGES = 40
 SCENE_TRAIL = 300
@@ -319,7 +322,8 @@ class _Scene:
         # When she last did what the rule names (circling: entered the map).
         self.seen_at, self.seen = at, now
         self.checked = now
-        self.count, self.seconds = 1, 0.0
+        # ``told``: the seconds already in her decision log (long-stall).
+        self.count, self.seconds, self.told = 1, 0.0, 0.0
         self.ended = 0.0
 
 
@@ -823,6 +827,10 @@ class ActivityRecorder:
                 check and _reported_wait(self.client, self.engine))):
             self._explained = now
             why = "waiting"
+        elif scene.rule == "held" and what.explained and sum(
+                at >= now - HELD_SECONDS for at in self._hits) < HELD_HITS:
+            # The blows stopped, and she had a reason to stand there anyway.
+            why = "waiting"
         else:
             scene.seen, scene.seen_at = now, wall
             return
@@ -838,7 +846,10 @@ class ActivityRecorder:
             found.count += 1
             found.place, found.goal = place, goal
             found.since = found.seen = now
-            found.seconds += min(window, now - found.ended)
+            window = min(window, now - found.ended)
+            found.seconds += window
+            if rule == "held":
+                found.told += window
             found.at, found.seen_at = wall, wall
             self._scene = found
             self._update_scene(found, None, "")
@@ -855,6 +866,9 @@ class ActivityRecorder:
         scene = self._scene = _Scene(f"{self.run:.0f}-{self._scene_number}", rule,
                                      place, goal, wall, now)
         scene.seconds = window
+        if rule == "held":
+            # Why she stood there before the blows is not known.
+            scene.told = window
         self._put("scene", {
             "key": scene.key, "at": wall - window, "rule": rule, "map": place[0],
             "x": place[1], "y": place[2], "run": self.run, "version": self.version,
@@ -918,6 +932,11 @@ class ActivityRecorder:
             while len(self._recent) > 50:
                 del self._recent[next(iter(self._recent))]
         self._update_scene(scene, scene.seen_at, why)
+        minutes = int((scene.seconds - scene.told) // 60)
+        if minutes >= LONG_STALL_MINUTES:
+            scene.told = scene.seconds
+            self.client.record_action(
+                "long-stall", f"{scene.rule} for {minutes} min on {scene.place[0]}")
 
     # Ends.
 

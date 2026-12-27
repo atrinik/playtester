@@ -2299,6 +2299,7 @@ async def enqueue_feedback(server: Any, spec: dict[str, Any]) -> dict[str, Any]:
                                       "a day; nothing was filed"}
     finding = feedback_finding(spec, stats=dict(client.state.stats),
                                map_path=client.state.map.path, at=at)
+    finding.evidence["versions"] = client.feedback_versions()
     stored = await asyncio.to_thread(feedback.note, memory, character,
                                      finding, at=at, private=private, timeout=2.0)
     if stored is None:
