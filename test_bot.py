@@ -6679,7 +6679,7 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
                 scenario([("/a", "rat"), ("/b", "bat")]))
         self.assertEqual(task.leg_index, 0)
         self.assertNotEqual(task.status, TaskStatus.FAILED)
-        self.assertEqual(client.recorded, [])
+        self.assertEqual(client.recorded, [("patrol-stall-held", "resting")])
 
     def test_only_an_unseen_attacker_holds_no_farm_whose_patrol_was_given_up(self):
         # Live on 2026-12-27 one struck her over a map border from a square
@@ -19946,7 +19946,8 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
                     hunting.task._engaged_target = None
                     # Loot she leaves on the ground never holds her there.
                     client.state.ground = [Item(77, name="boss's corpse")]
-                    client.state.inventories = {77: [Item(78, name="junk")]}
+                    client.state.items[78] = Item(78, name="junk")
+                    client.state.inventories = {77: [78]}
                     asyncio.run(task.tick(client))
                     self.assertIsNone(task.child)
                     self.assertEqual(orders, ["quest-hunt-over"])
