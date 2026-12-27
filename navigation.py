@@ -9009,7 +9009,7 @@ class NavigateThenTask(BotTask):
     @classmethod
     def outclassed_in(cls, client: AtrinikClient, threats, *, graph,
                       futile: Callable[[Any], bool] | None = None,
-                      packs: bool = True) -> set[int]:
+                      packs: bool = True, gap: int | None = None) -> set[int]:
         """Threats far below her level, by the authored levels of ``graph``.
 
         One is outclassed when its authored level (the world graph's, for
@@ -9024,7 +9024,9 @@ class NavigateThenTask(BotTask):
         a pack her spell cannot hurt is passed as its members are).
         With ``packs`` False, that pack rule is skipped: each is judged
         alone (the emergency recall's FarmTask.weak_threat_count, where
-        the damage she takes judges a pack).
+        the damage she takes judges a pack). ``gap``: another distance than
+        OUTCLASSED_LEVEL_GAP; at -1, all that cannot be above her level (bow
+        training).
         Live (2026-11-24, the Old Outpost): Sera at level 37 shuffled for
         14 minutes between two squares beside four level 16 lava golems,
         and stood boxed in beside two level 17 stone giants, combat off,
@@ -9033,7 +9035,8 @@ class NavigateThenTask(BotTask):
         """
         player_level = int(client.state.stats.get("level", 0) or 0)
         resolver = getattr(graph, "highest_level", None)
-        if resolver is None or player_level <= cls.OUTCLASSED_LEVEL_GAP:
+        gap = cls.OUTCLASSED_LEVEL_GAP if gap is None else gap
+        if resolver is None or player_level <= gap:
             return set()
         m = client.state.map
         node = getattr(graph, "nodes", {}).get(m.path)
@@ -9047,7 +9050,7 @@ class NavigateThenTask(BotTask):
                  WorldGraph._semantic_name(visual)} & casters):
                 continue
             level = resolver(obj.name, visual, map_path=m.path)
-            if 0 < level < player_level - cls.OUTCLASSED_LEVEL_GAP:
+            if 0 < level < player_level - gap:
                 outclassed.add(obj.target_id)
         pack = [threat for threat in threats
                 if threat[0] <= 4 and threat[3].target_id in outclassed]
@@ -16797,6 +16800,8 @@ class FarmCircuitTask(BotTask):
         # Apartment containers that said they are full (by square), until
         # when storage tries another one first (_storage_spot).
         self._full_spots: dict[tuple[int, int], float] = {}
+        # When _note_held_patrol may record again.
+        self._held_patrol_note_at = float("-inf")
         # The bow taken out for her training kit (_bow_kit_wants), whose
         # arrows may follow in a later batch.
         self._kit_bow = 0
@@ -17914,9 +17919,9 @@ class FarmCircuitTask(BotTask):
         if (not self.analyzer_driven or self.child is None or
                 self._objective not in self.UNDERPERFORMING_OBJECTIVES or
                 client.state.map.path != self.child.navigation.destination or
-                farm.bow_training_now()):
-            # A training kill with her bow is slow on purpose: its time is
-            # no measure of the spot.
+                farm.bow_training_now(client)):
+            # A training kill with her bow is slow on purpose: its time and
+            # XP are no measure of the spot.
             self._yield_at = None
             return False
         now = self.clock()
@@ -22990,6 +22995,22 @@ class FarmCircuitTask(BotTask):
                 FarmCircuitTask._busy_reasons(client, farm) == ["fighting"] and
                 farm.unseen_farm_on(client, time.monotonic()))
 
+    def _note_held_patrol(self, client: AtrinikClient, farm: BotTask | None) -> None:
+        """Say once a minute what keeps her on a farm whose patrol was given
+        up (``patrol-stall-held``): she may stand there for long."""
+        record = getattr(client, "record_action", None)
+        if (record is None or self.clock() < self._held_patrol_note_at or
+                not isinstance(farm, FarmTask) or
+                not farm.patrol_given_up(client)):
+            return
+        self._held_patrol_note_at = self.clock() + 60.0
+        reasons = self._busy_reasons(client, farm)
+        if self._farm_resting(client, farm):
+            reasons.append("resting")
+        if self._unprepared_hold.holding():
+            reasons.append("not prepared to go on")
+        record("patrol-stall-held", ", ".join(reasons) or "nothing named")
+
     @staticmethod
     def _may_leave_given_up(client: AtrinikClient, farm: FarmTask) -> bool:
         """Whether she moves on from a farm whose patrol was given up now:
@@ -23012,7 +23033,7 @@ class FarmCircuitTask(BotTask):
             for _, _, obj in client.state.map.targets(friendly=False))
         corpse_with_contents = any(
             "corpse" in item.name.casefold() and
-            bool(client.state.inventories.get(item.tag))
+            farm._looter.unfinished(client, farm, item.tag)
             for item in client.state.ground)
         ground_corpse_tags = {
             item.tag for item in client.state.ground
@@ -24457,6 +24478,7 @@ class FarmCircuitTask(BotTask):
             # As the dwell exit: never mid-fight, mid-loot or mid-rest.
             await self._leave_stalled_patrol(client, farm, level)
             return
+        self._note_held_patrol(client, farm)
         if (isinstance(farm, FarmTask) and
                 (self._observe_stalled_farm(client, farm) or
                  self._observe_underperforming_spot(client, farm))):
