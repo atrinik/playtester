@@ -10,7 +10,7 @@ so a spell is traced to who can cast it there.
 
 Only what she reads about her fights uses this (her lessons, failure
 reviews and post-mortems). Her outlook, her recall rules and what counts
-as hostile contact go by every hit, whatever its source.
+as hostile contact do not use it.
 """
 
 from __future__ import annotations

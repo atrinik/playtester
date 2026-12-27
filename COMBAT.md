@@ -2859,7 +2859,7 @@ The rules (`danger.py`, `tasks.FarmTask`):
   and model at most every 5 minutes, only after a new fight. The strict
   JSON answer may name per-kind tactics, `split`, `engage` or
   `heal_first`, for the creatures in the notes, never for a spell, a
-  trap or an illness ("What hit her" below); each applies at once and expires
+  trap, a hazard or an illness ("What hit her" below); each applies at once and expires
   after 6 hours (`combat-lesson`). `split` and `heal_first` are refused for
   a kind whose bursts all took under 10% of her health, and under 25% times
   all who attacked at once, with no recall or death (`harmless`). A flee or heal line change within
