@@ -2809,8 +2809,8 @@ surplus sale (`_surplus_equipment`). Differences from the F4 text:
   worth nothing, and a harm counts against its piece. Reflect spells and
   reflect missiles count by the spells and missiles that flew at her (never
   a cone) and the 83% chance to turn one back; other specials stay at 50.
-  A worn piece is valued as if it were off, so two about as good never swap
-  for ever. The name score, the shop's examine score and the caster margin
+  A piece and the worn one it would replace are both valued with that one
+  off, so the better one wins and two about as good never swap for ever. The name score, the shop's examine score and the caster margin
   use the same values, and an item's "(item power+2)" counts for nothing.
 - **Style profiles** from her build (`gear_style`): caster while Wizardry
   trains, bow while an archery skill trains, melee otherwise. Melee damage
