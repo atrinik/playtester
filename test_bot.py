@@ -832,12 +832,14 @@ class ProtocolTests(unittest.TestCase):
 
     @staticmethod
     def _map2_actor_tile(x, y, layer, actor_count, friend=False, face=321,
-                         mask=0):
+                         mask=0, quick_pos=None):
         """Build one MAP2 tile carrying a target-bearing map object."""
         mask |= (x << 11) | (y << 6)
         return (
             mask.to_bytes(2, "big") + bytes((1, layer)) +
-            face.to_bytes(2, "big") + bytes((0, c.MAP_FLAG_MORE)) +
+            face.to_bytes(2, "big") +
+            (bytes((0, c.MAP_FLAG_MORE)) if quick_pos is None else
+             bytes((0, c.MAP_FLAG_MORE | c.MAP_FLAG_MULTI, quick_pos))) +
             c.MAP_FLAG2_TARGET.to_bytes(4, "big") +
             actor_count.to_bytes(4, "big") + bytes((int(friend), 0))
         )
@@ -866,6 +868,15 @@ class ProtocolTests(unittest.TestCase):
             packet.extend(len(body).to_bytes(4, "big"))
             packet.extend(body)
         return bytes(packet)
+
+    def test_map2_says_which_part_of_a_big_creature_it_shows(self):
+        client = AtrinikClient(ClientConfig())
+        payload = self._map2_packet(c.MAP_NEW, [
+            (0, self._map2_actor_tile(5, 4, 5, 100, quick_pos=3 << 4 | 3))])
+        client.state.phase = "playing"
+        asyncio.run(client._handle_map(Cursor(payload), payload))
+        ((x, y, obj),) = client.state.map.targets()
+        self.assertEqual((x, y, obj.target_id, obj.quick_pos), (5, 4, 100, 3 << 4 | 3))
 
     def test_map2_new_tracks_depth_targets_and_preserves_depth_zero_tiles(self):
         async def scenario():
@@ -4908,8 +4919,10 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         detail = stock.extra["examined_gear_detail"]
         self.assertEqual(detail["dam"], 8)
         self.assertEqual(detail["attacks"], 15)
-        # Weighted like the "+12" an item name would show.
-        self.assertEqual(detail["protections"], 12 * 8)
+        # Weighted by what it saves her, like the "+12" an item name shows.
+        from .protection_need import points
+        self.assertEqual(detail["protections"], round(12 * points(client)["cold"]))
+        self.assertGreater(detail["protections"], 0)
         self.assertGreater(task._upgrade_score(client, stock), 0)
 
     def test_shop_upgrade_does_not_score_base_physical_attack_as_bonus(self):
@@ -11681,8 +11694,8 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         mana_ring = ring("bronze ring (mana+5)")
         plus_ring = ring("silver ring +2")
         regen_ring = ring("gold ring (mana reg.+0.4)")
-        # Generic scoring is unchanged: every "+N" counts the same.
-        self.assertEqual(generic.gear_score(pow_ring), 260 + 16)
+        # Generic scoring: every "+N" counts the same, but an item's power.
+        self.assertEqual(generic.gear_score(pow_ring), 260 + 8)
         self.assertEqual(generic.gear_score(mana_ring), 260 + 40)
         self.assertEqual(generic.gear_score(regen_ring), 260)
         # Her live stats: Pow 13, Int 12, 74 max mana, no regeneration gear.
@@ -11690,7 +11703,7 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
             power=13, intelligence=12, maxsp=74, base_maxsp=74.0)
         plain = caster.gear_score(ring("plain ring"))
         # Pow 13 to 14 changes no server table: it is worth nothing.
-        self.assertEqual(caster.gear_score(pow_ring), plain + 8)
+        self.assertEqual(caster.gear_score(pow_ring), plain)
         # Int 12 to 11 changes nothing either; to 10 it costs max mana.
         self.assertEqual(caster.gear_score(ring("ring (Int-1)")), plain)
         self.assertLess(caster.gear_score(ring("ring (Int-2)")), plain)
@@ -11704,7 +11717,7 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         # Pow 15 to 16 is +15% spell damage plus a little mana.
         caster.caster_profile = CasterProfile(
             power=15, intelligence=12, maxsp=74, base_maxsp=74.0)
-        pow_value = caster.gear_score(pow_ring) - plain - 8
+        pow_value = caster.gear_score(pow_ring) - plain
         self.assertEqual(pow_value, 144)
         self.assertGreater(caster.gear_score(regen_ring),
                            caster.gear_score(pow_ring))
@@ -11713,7 +11726,7 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
             power=16, intelligence=12, maxsp=77, base_maxsp=74.0)
         worn = ring("copper ring (Pow+1) (item power+1)")
         worn.flags = c.ITEM_APPLIED
-        self.assertEqual(caster.gear_score(worn) - plain - 8, pow_value)
+        self.assertEqual(caster.gear_score(worn) - plain, pow_value)
         # Weapons add no max mana or regeneration on the server.
         staff = Item(2, item_type=c.TYPE_WEAPON, name="staff (mana reg.+0.4)",
                      quality=80, condition=100)
@@ -11786,7 +11799,7 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
 
     def test_caster_ring_upgrade_takes_off_the_weakest_ring_first(self):
         client = self._ring_client(
-            "brass ring (Protections: force +17%)", "copper ring (Pow+1)",
+            "brass ring (Protections: cleave +17%)", "copper ring (Pow+1)",
             "gold ring (mana reg.+0.4)")
         task = FarmTask(zone="/test", combat_skill="wizardry spells")
         self.assertTrue(asyncio.run(task.maintain_inventory(client)))
@@ -11796,20 +11809,20 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
 
     def test_caster_bonus_displaces_a_protection_ring_only_when_clear(self):
         client = self._ring_client(
-            "brass ring (Protections: force +17%)",
-            "iron ring (Protections: slow +14%)",
+            "brass ring (Protections: cleave +17%)",
+            "iron ring (Protections: fire +14%)",
             "gold ring (mana reg.+0.4)")
         # At full condition: the effective scale counts each protection as
         # the server does, scaled by its condition.
         client.state.items[61].condition = client.state.items[62].condition = 100
         task = FarmTask(zone="/test", combat_skill="wizardry spells")
         asyncio.run(task.maintain_inventory(client))
-        # One regeneration point (235) beats the slow ring (112) but not
+        # One regeneration point (235) beats the fire ring (126) but not
         # by the protection's worth again.
         self.assertEqual(client.applied, [])
         client = self._ring_client(
-            "brass ring (Protections: force +17%)",
-            "iron ring (Protections: slow +14%)",
+            "brass ring (Protections: cleave +17%)",
+            "iron ring (Protections: fire +14%)",
             "gold ring (mana reg.+0.8)")
         task = FarmTask(zone="/test", combat_skill="wizardry spells")
         asyncio.run(task.maintain_inventory(client))
@@ -20789,15 +20802,13 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertTrue(circuit._cure_funding_wants(client)(torch))
         self.assertEqual(circuit._inventory_signature(client), before)
         self.assertEqual([item.tag for item in circuit._identified_junk(client)], [1])
-        self.assertTrue(
-            circuit._new_apartment_storage(client).task.then_retrieve.predicate(torch))
+        self.assertIn(44, circuit._chest_wants(client, [dataclasses.replace(torch, tag=44)]))
         client.state.server_release = (5, 128, 0)
         self.assertFalse(circuit._cure_funding_wants(client)(torch))
         self.assertNotEqual(circuit._inventory_signature(client), before)
         # The junk sale and the storage visit's stock retrieval keep it.
         self.assertEqual(circuit._identified_junk(client), [])
-        self.assertFalse(
-            circuit._new_apartment_storage(client).task.then_retrieve.predicate(torch))
+        self.assertNotIn(44, circuit._chest_wants(client, [dataclasses.replace(torch, tag=44)]))
 
     def test_economy_trips_route_strictly_and_storage_brings_back_sellable_stock(self):
         circuit = FarmCircuitTask(WorldGraph(), [("/farm", "rat")])
@@ -20811,7 +20822,8 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertIsInstance(follow, RetrieveItemsTask)
         self.assertEqual(follow.max_weight_ratio, circuit.STOCK_RETRIEVAL_WEIGHT)
         book = Item(1, item_type=c.TYPE_BOOK, quality=80, name="book of tales")
-        self.assertTrue(follow.predicate(book))
+        with patch("atrinik_bot.tasks._quest_wanted_names", return_value=frozenset()):
+            self.assertEqual(follow.select(client, [book]), {1})
         # Books are never stored, even unidentified: they are sold.
         unread = Item(2, item_type=c.TYPE_BOOK, quality=255, name="book")
         self.assertFalse(InventoryPolicy().apartment_unidentified(unread))
@@ -25197,7 +25209,7 @@ class NavigationTests(unittest.TestCase):
                 self.state = type("State", (), {})()
                 self.state.phase = "playing"
                 self.state.inventory = []
-                self.state.stats = {"speed": 0.5}
+                self.state.stats = {"speed": 0.05}
                 self.state.map = type("Map", (), {
                     "path": "/shattered_islands/world_3_81_-1",
                     "world_x": 10, "world_y": 16,
@@ -25218,8 +25230,8 @@ class NavigationTests(unittest.TestCase):
         task = NavigateTask(
             self.graph, "/shattered_islands/world_3_81_-1", (23, 5),
             allow_locked=False)
-        # At speed 0.5 one movement acknowledgement takes 1 / 0.5 + 0.5 s.
-        self.assertAlmostEqual(task._stall_seconds(client), 2.5)
+        # At speed 0.05 one step takes 20 ticks of 0.125 s, and 0.5 s more.
+        self.assertAlmostEqual(task._stall_seconds(client), 3.0)
         asyncio.run(task.tick(client))
         self.assertEqual(len(client.steps), 1)
         # Two seconds without a step is her normal pace, not a stall.
@@ -25229,7 +25241,7 @@ class NavigationTests(unittest.TestCase):
         self.assertEqual(task._runtime_blocked, set())
         self.assertEqual(len(client.steps), 1)
         # Past one acknowledgement it is a stall again.
-        task._last_progress -= 0.7
+        task._last_progress -= 1.2
         task._last_action = 0.0
         asyncio.run(task.tick(client))
         self.assertIn((11, 16), task._runtime_blocked)
@@ -25237,7 +25249,7 @@ class NavigationTests(unittest.TestCase):
         # never above the cap; an unknown speed keeps the base.
         client.state.stats = {"speed": 1.0}
         self.assertEqual(task._stall_seconds(client), 1.5)
-        client.state.stats = {"speed": 0.05}
+        client.state.stats = {"speed": 0.01}
         self.assertEqual(task._stall_seconds(client), task.STALL_RETRY_MAX_SECONDS)
         client.state.stats = {}
         self.assertEqual(task._stall_seconds(client), task.STALL_RETRY_SECONDS)
@@ -39519,15 +39531,18 @@ class EquipmentTests(unittest.TestCase):
         examiner.shadow(client, force=True)
         # Body armour: the name-based score values the chain mail's quality
         # and the ring mail's "+2" alike and keeps what she wears; effective
-        # stats count the ring mail's better impact protection, and the
+        # stats count what each protection saves her, and the
         # chain mail's speed cap 0.80 slows her from 0.85 (-0.05, 30 points)
         # where the ring mail's 0.90 does not.
-        # The same choices as before examine: nothing new is logged.
-        self.assertEqual(client.recorded, [])
+        # What she takes most is slashes and cleaves (protection_need.PRIOR),
+        # which the chain mail she wears is better against, each counted with
+        # the chain mail off.
+        self.assertEqual(client.recorded, [("gear-shadow", "no divergence")])
+        client.recorded.clear()
         from .equipment import GearScorer
         scorer = GearScorer(client, policy, carried_gear_score(client, policy))
         self.assertEqual((scorer.value(client.state.items[11]),
-                          scorer.value(client.state.items[10])), (710, 780))
+                          scorer.value(client.state.items[10])), (934, 915))
         # Logged once per change, not on every call.
         count = len(examiner.shadow_log)
         examiner.shadow(client, force=True)
@@ -40257,10 +40272,10 @@ class GearScorerTests(unittest.TestCase):
         report = equipment_report(client, policy, carried_gear_score(client, policy))
         family = next(f for f in report["families"] if f["type"] == c.TYPE_GIRDLE)
         self.assertEqual(family["new_choice"]["name"], "forged meteoric steel belt")
-        # AC +1 (20) and 4 x 4.8% protections at condition 95 (154), over
-        # the girdle's 4 x 1.6% at condition 80 (51).
-        self.assertEqual(family["new_choice"]["new_score"], 174)
-        self.assertEqual(family["worn"][0]["new_score"], 51)
+        # AC +1 (20) and 4 x 4.8% protections at condition 95 with the girdle off (151), over
+        # the girdle's 4 x 1.6% at condition 80 (50).
+        self.assertEqual(family["new_choice"]["new_score"], 171)
+        self.assertEqual(family["worn"][0]["new_score"], 50)
 
     def test_style_profiles_value_the_same_gear_differently(self):
         from .equipment import GearScorer, gear_style
@@ -40316,7 +40331,7 @@ class GearScorerTests(unittest.TestCase):
         scorer = gear_scorer(client, InventoryPolicy())
         self.assertEqual(task._upgrade_score(client, stock),
                          scorer.value(stock) - scorer.value(girdle))
-        self.assertEqual(task._upgrade_score(client, stock), 174 - 51)
+        self.assertEqual(task._upgrade_score(client, stock), 171 - 50)
 
     def test_capped_armours_still_rank_below_zero(self):
         # A 0.30 cap costs more than either armour gives: values are signed,
@@ -40451,13 +40466,14 @@ class GearScorerTests(unittest.TestCase):
             self.assertFalse(working_recall(client, clock=lambda: now[0]))  # held
 
     def test_a_ring_is_valued_against_the_ring_it_replaces(self):
+        from .protection_need import points
         from .tasks import InventoryPolicy, gear_scorer
         strong = self.examined(1, c.TYPE_RING, "ring (Protections: fire +20%)",
                                "ring (Protections: fire +20%)", worn=True)
         weak = self.examined(2, c.TYPE_RING, "ring (Protections: cold +2%)",
                              "ring (Protections: cold +2%)", worn=True)
-        candidate = self.examined(3, c.TYPE_RING, "ring (Protections: acid +9%)",
-                                  "ring (Protections: acid +9%)")
+        candidate = self.examined(3, c.TYPE_RING, "ring (Protections: fire +9%)",
+                                  "ring (Protections: fire +9%)")
         client = self.client(strong, weak, candidate,
                              equipment={c.EQUIP_RING_RIGHT: 1, c.EQUIP_RING_LEFT: 2})
         scorer = gear_scorer(client, InventoryPolicy())
@@ -40468,13 +40484,13 @@ class GearScorerTests(unittest.TestCase):
         client.state.remove_item(weak.tag)
         client.state.remove_item(candidate.tag)
         stock = Item(5, flags=c.ITEM_UNPAID, item_type=c.TYPE_RING, quality=80,
-                     condition=100, name="ring (Protections: acid +9%)")
+                     condition=100, name="ring (Protections: fire +9%)")
         client.state.place_item(stock, 0)
         task = BuyShopUpgradeTask()
-        self.assertEqual(task._upgrade_score(client, stock), 9 * 8)
+        self.assertEqual(task._upgrade_score(client, stock), 9 * points(client)["fire"])
         # A carried spare ring she declined to wear is the baseline.
         spare = Item(6, item_type=c.TYPE_RING, quality=80, condition=100,
-                     name="ring (Protections: acid +9%)")
+                     name="ring (Protections: fire +9%)")
         client.state.place_item(spare, 1)
         self.assertLess(task._upgrade_score(client, stock), 0)
 
@@ -40542,6 +40558,7 @@ class GearScorerTests(unittest.TestCase):
         self.assertEqual(BuyShopUpgradeTask()._upgrade_score(client, stock), expected)
 
     def test_the_shops_free_ring_baseline_is_a_wearable_spare(self):
+        from .protection_need import points
         from .tasks import CasterProfile
         worn = self.examined(1, c.TYPE_RING, "ring (Protections: fire +20%)",
                              "ring (Protections: fire +20%)", worn=True)
@@ -40552,17 +40569,19 @@ class GearScorerTests(unittest.TestCase):
                              "ring (Protections: cold +30%)", required_level=90)
         client = self.client(worn, cursed, high, equipment={c.EQUIP_RING_RIGHT: 1})
         stock = Item(5, flags=c.ITEM_UNPAID, item_type=c.TYPE_RING, quality=80,
-                     condition=100, name="ring (Protections: acid +9%)")
+                     condition=100, name="ring (Protections: fire +9%)")
         client.state.place_item(stock, 0)
-        self.assertEqual(BuyShopUpgradeTask()._upgrade_score(client, stock), 9 * 8)
+        self.assertEqual(BuyShopUpgradeTask()._upgrade_score(client, stock),
+                         9 * points(client)["fire"])
         # A caster: a usable spare with protection is the baseline, and a
         # free slot adds no displacement margin on top.
-        spare = self.examined(4, c.TYPE_RING, "ring (Protections: slow +3%)",
-                              "ring (Protections: slow +3%)")
+        spare = self.examined(4, c.TYPE_RING, "ring (Protections: cold +4%)",
+                              "ring (Protections: cold +4%)")
         client.state.place_item(spare, 1)
         caster = BuyShopUpgradeTask(caster_stats=True)
         caster.policy.caster_profile = CasterProfile.from_client(client)
-        self.assertEqual(caster._upgrade_score(client, stock), 9 * 8 - 3 * 8)
+        self.assertEqual(caster._upgrade_score(client, stock),
+                         9 * points(client)["fire"] - 4 * points(client)["cold"])
 
     def test_a_family_is_ordered_on_one_scale(self):
         from .tasks import InventoryPolicy, carried_gear_score, gear_scorer
@@ -58328,6 +58347,125 @@ class InventoryStorageTests(unittest.TestCase):
             restored.load_character_memory("Sera")
             self.assertEqual(restored.state.apartment_storage, [])
 
+    def _loaded(self, bank=100_000_000):
+        client = self._client(bank=bank)
+        nugget = Item(50, item_type=c.TYPE_NUGGET, quality=100, quantity=6, weight=0.75,
+                      name="tin nuggets of big size")
+        painting = Item(51, item_type=c.TYPE_PAINTING, quality=80, weight=1.2,
+                        name="painting of the Green Hill")
+        emerald = Item(52, item_type=c.TYPE_GEM, quality=100, name="Clearhaven emerald")
+        for item in (nugget, painting, emerald):
+            client.state.place_item(item, 7)
+        return client
+
+    def test_nuggets_and_paintings_go_home_and_quest_stones_stay(self):
+        client, circuit = self._loaded(), self._circuit()
+        with patch.object(circuit, "_cash_short", return_value=False), \
+                patch("atrinik_bot.tasks._quest_wanted_names", return_value=frozenset()), \
+                patch("atrinik_bot.navigation._quest_wanted_names", return_value=frozenset()):
+            self.assertEqual({item.tag for item in circuit._storable_items(client)}, {50, 51})
+        # A painting a quest wants stays, and so do all while no one can tell.
+        for wanted in (frozenset({"painting of the green hill"}), None):
+            circuit = self._circuit()
+            with patch.object(circuit, "_cash_short", return_value=False), \
+                    patch("atrinik_bot.tasks._quest_wanted_names", return_value=wanted), \
+                    patch("atrinik_bot.navigation._quest_wanted_names", return_value=wanted):
+                self.assertNotIn(51, {item.tag for item in circuit._storable_items(client)})
+
+    def test_short_of_cash_nuggets_are_sold_and_come_back_out_for_it(self):
+        client, circuit = self._loaded(), self._circuit()
+        stored = Item(60, item_type=c.TYPE_NUGGET, quality=100, quantity=3, weight=0.1,
+                      name="gold nuggets of small size")
+        with patch("atrinik_bot.tasks._quest_wanted_names", return_value=frozenset()), \
+                patch("atrinik_bot.navigation._quest_wanted_names", return_value=frozenset()):
+            with patch.object(circuit, "_cash_short", return_value=True):
+                self.assertNotIn(50, {item.tag for item in circuit._storable_items(client)})
+                self.assertIn(60, circuit._chest_wants(client, [stored]))
+            with patch.object(circuit, "_cash_short", return_value=False):
+                self.assertNotIn(60, circuit._chest_wants(client, [stored]))
+
+    def test_an_unknown_plate_waits_for_the_smith_only_while_it_does_not_slow_her(self):
+        client, circuit = self._client(), self._circuit()
+        client.state.place_item(Item(61, item_type=c.TYPE_ARMOUR, quality=255, weight=24.5,
+                                     name="plate mail"), 7)
+        with patch.object(circuit, "_cure_shortfall", return_value=0), \
+                patch("atrinik_bot.navigation.BuyShopUpgradeTask.wallet_value",
+                      return_value=100_000_000):
+            self.assertTrue(circuit._keep_unknown(client))
+            client.state.place_item(Item(62, item_type=c.TYPE_BOOK, weight=45.0,
+                                         name="book"), 7)
+            self.assertFalse(circuit._keep_unknown(client))
+            self.assertIn(61, {item.tag for item in circuit._storable_items(
+                client, keep_unknown=circuit._keep_unknown(client))})
+
+    def test_what_is_for_sale_never_loads_her_back_up_or_takes_her_bags_room(self):
+        # Limit 100 kg in all of it.
+        client, circuit = self._client(), self._circuit()
+        client.state.stats["weight_limit"] = 100
+        client.state.place_item(Item(62, item_type=c.TYPE_BOOK, weight=48.0, name="book"), 7)
+        nuggets = [Item(70 + n, item_type=c.TYPE_NUGGET, quality=100, weight=6.0,
+                        name=f"gold nugget of size {n}") for n in range(4)]
+        bag = Item(80, item_type=c.TYPE_CONTAINER, quality=80, condition=80, weight=5.0,
+                   flags=c.ITEM_MAGICAL, name="wool bag of medium holding")
+        none = patch("atrinik_bot.tasks._quest_wanted_names", return_value=frozenset())
+        with none, patch.object(circuit, "_cash_short", return_value=True), \
+                patch("atrinik_bot.navigation.storage.bag_wanted", return_value=True):
+            wants = circuit._chest_wants(client, [*nuggets, bag])
+            self.assertIn(80, wants)
+            self.assertEqual(len(wants & {70, 71, 72, 73}), 2)       # 48 + 5 + 12 of 65
+            # Put away before she was short, they come back out all the same.
+            circuit._deposited_tags = {
+                item.tag: (82, item.name) for item in nuggets}
+            self.assertEqual(len(circuit._chest_wants(client, [*nuggets, bag])), 3)
+        # Books for sale share that room: 48 + 5 + 8 of 65, not up to 80.
+        books = [Item(90 + n, item_type=c.TYPE_BOOK, quality=80, weight=4.0,
+                      name="book of tales") for n in range(8)]
+        with none, patch("atrinik_bot.navigation.storage.bag_wanted", return_value=True):
+            self.assertEqual(len(circuit._chest_wants(client, [*books, bag])), 1 + 3)
+        self.assertIsNone(circuit._new_apartment_storage(client).task.then_retrieve.predicate)
+
+    def test_a_small_drop_sends_no_overloaded_her_home(self):
+        client, circuit = self._client(), self._circuit()
+        client.state.stats["weight_limit"] = 100
+        client.state.place_item(Item(62, item_type=c.TYPE_BOOK, weight=70.0, name="book"), 7)
+        with patch("atrinik_bot.tasks._quest_wanted_names", return_value=frozenset()), \
+                patch.object(circuit, "_cash_short", return_value=False), \
+                patch.object(circuit, "_errand_waits", return_value=False), \
+                patch.object(circuit, "_keep_unknown", return_value=False):
+            client.state.place_item(Item(63, item_type=c.TYPE_NUGGET, quality=100, weight=0.01,
+                                         name="gold nugget of small size"), 7)
+            self.assertFalse(circuit._needs_apartment_storage(client))
+            client.state.place_item(Item(64, item_type=c.TYPE_NUGGET, quality=100, weight=6.0,
+                                         name="gold nugget of big size"), 7)
+            self.assertTrue(circuit._needs_apartment_storage(client))
+
+    def test_the_cures_money_trip_takes_her_gems_from_where_they_lie(self):
+        client, circuit = self._client(), self._circuit()
+        client.state.map.path = FarmCircuitTask.APARTMENT
+        nugget = Item(60, item_type=c.TYPE_NUGGET, quality=100, weight=0.1,
+                      name="gold nuggets of small size")
+        first, second = FarmCircuitTask.APARTMENT_CHESTS
+        with patch("atrinik_bot.tasks._quest_wanted_names", return_value=frozenset()):
+            self.assertTrue(circuit._cure_funding_wants(client)(nugget))
+            self.assertEqual(circuit._new_cure_funding(client).navigation.destination_xy, first)
+            client.state.apartment_storage = [
+                {"name": nugget.name, "type": c.TYPE_NUGGET, "spot": list(second),
+                 "weight": 0.1, "quantity": 1, "time": time.time()}]
+            self.assertEqual(circuit._new_cure_funding(client).navigation.destination_xy, second)
+            # A gem she may not sell lies there and nothing else: the other
+            # container is next, then she waits.
+            client.state.apartment_storage.append(
+                {"name": "book of tales", "type": c.TYPE_BOOK, "spot": list(first),
+                 "weight": 0.1, "quantity": 1, "time": time.time()})
+            for spot in (second, first):
+                self.assertEqual(circuit._cure_funding_retry_at, 0.0)
+                circuit._cure_funding = circuit._new_cure_funding(client)
+                self.assertEqual(circuit._cure_funding.navigation.destination_xy, spot)
+                circuit._cure_funding.status = TaskStatus.COMPLETE
+                circuit._settle_cure_funding(client)
+            self.assertGreater(circuit._cure_funding_retry_at, circuit.clock())
+            self.assertEqual(circuit._cure_funding_dry, set())
+
     def test_her_second_chest_takes_what_the_full_first_one_refuses(self):
         # Live, the cheap apartment's 225 kg chest refused every deposit as
         # full while its 125 kg chest by the bed (4,3) stayed unused, so she
@@ -58999,14 +59137,15 @@ class InventoryStorageTests(unittest.TestCase):
         self.assertAlmostEqual(storage.bag_factor(renamed), 0.30)
         self.assertEqual(storage.best_bag([bag, fine, renamed]), renamed)
         circuit = self._circuit()
-        # Light: both bags go home.
+        # Light: both bags go home, and so do gems she need not sell.
         self.assertEqual({item.tag for item in circuit._storable_items(client)},
-                         {bag.tag, fine.tag})
+                         {bag.tag, fine.tag, gem.tag})
         self.assertFalse(asyncio.run(circuit._fill_bag(client)))
         # Above half her limit she keeps the best one, and fills it with gems.
         client.state.place_item(Item(14, item_type=c.TYPE_FOOD, quality=80,
                                      weight=55.0, name="anvil cake"), 7)
-        self.assertEqual({item.tag for item in circuit._storable_items(client)}, {bag.tag})
+        self.assertEqual({item.tag for item in circuit._storable_items(client)},
+                         {bag.tag, gem.tag})
         server = ContainerServer(client)
 
         def tick(quiet=True):
@@ -69044,6 +69183,11 @@ from .test_danger import (FightNoteTests, LearnedKindsTests,  # noqa: E402,F401
                           RepulseTests)
 
 
+# Creatures that stand on several squares (model.body_squares).
+from .test_bodies import BodyTests  # noqa: E402,F401
+# What her protections save her (protection_need.py).
+from .test_protection_need import FightTests as NeedFightTests  # noqa: E402,F401
+from .test_protection_need import WorthTests as NeedWorthTests  # noqa: E402,F401
 # What hit her: creatures, their spells, traps, illnesses (damage_sources.py).
 from .test_blind_spots import (LateConeTests, LongStallTests, ReportTests,  # noqa: E402,F401
                                ShutWayTests)

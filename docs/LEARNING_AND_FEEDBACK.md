@@ -2794,9 +2794,24 @@ style-aware scorer, no flag). It decides in the farm's equip loop
 which now stores the stock's examine base as carried gear's) and the
 surplus sale (`_surplus_equipment`). Differences from the F4 text:
 
-- **No flag and no damage-taken weighting.** Weights stay on the shop
-  examine score's scale (AC 20, a protection percent 8, a special 50);
-  protections are not weighted by recent damage taken.
+- **No flag.** Weights stay on the shop examine score's scale (AC 20, a
+  special 50).
+- **A protection is worth the damage it saves her** (`protection_need.py`;
+  owner request, 2026-12-27: she wore rings and amulets against slow and
+  force, which nothing used on her). After each fight her hits are added up
+  by damage type, before her armour (`GameState.damage_seen`, kept in her
+  memory; older fights fade over about a week of play), on top of what a
+  week of her hits and the authored creatures of her levels showed
+  (`PRIOR`). A percent of a protection is worth the share of the damage
+  still getting through that it stops: 56 points for each percent of all her
+  damage, so an armour piece as good against all four physical types keeps
+  about the 8 a percent it had, one against a type nobody uses on her is
+  worth nothing, and a harm counts against its piece. Reflect spells and
+  reflect missiles count by the spells and missiles that flew at her (never
+  a cone) and the 83% chance to turn one back; other specials stay at 50.
+  A piece and the worn one it would replace are both valued with that one
+  off, so the better one wins and two about as good never swap for ever. The name score, the shop's examine score and the caster margin
+  use the same values, and an item's "(item power+2)" counts for nothing.
 - **Style profiles** from her build (`gear_style`): caster while Wizardry
   trains, bow while an archery skill trains, melee otherwise. Melee damage
   is damage per second: damage × `LEVEL_DAMAGE` (her weapon skill's level)

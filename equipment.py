@@ -47,7 +47,7 @@ import copy
 import logging
 import re
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import Any
@@ -57,7 +57,7 @@ try:
 except ModuleNotFoundError:
     from world_content_audit import load_archetypes
 
-from . import constants as c
+from . import constants as c, protection_need
 from .model import Item
 from .observations import authored_item_name
 
@@ -114,9 +114,9 @@ SPECIALS = ("see invisible", "makes ethereal", "ethereal", "makes invisible",
             "invisible", "xray-vision", "infravision", "lifesaving",
             "reflect spells", "reflect missiles", "stealth", "flying")
 PHYSICAL_ATTACKS = frozenset(("impact", "slash", "cleave", "pierce"))
-# GearScorer's weights. They match the shop examine score
-# (BuyShopUpgradeTask._apply_examine_metadata) so the two scales compare.
-PROTECTION_WEIGHT = 8
+# GearScorer's weight of a special other than reflection, as in the shop
+# examine score (BuyShopUpgradeTask._apply_examine_metadata), so the two
+# scales compare. Protections and reflection: protection_need.points.
 SPECIAL_WEIGHT = 50
 
 
@@ -219,6 +219,18 @@ def parse_description(text: str) -> BaseStats | None:
         speed=one("speed"),
     )
     return None if base == BaseStats() else base
+
+
+def defence_worth(points: dict[str, float], protections: Iterable[tuple[str, float]],
+                  specials: Iterable[str] = (), *,
+                  off: Iterable[tuple[str, float]] = ()) -> float:
+    """What protections and specials are worth: the damage they save her
+    (protection_need.points, protection_need.worth), any other special
+    SPECIAL_WEIGHT."""
+    specials = tuple(specials)
+    return (protection_need.worth(points, protections, specials, off=off) +
+            sum(SPECIAL_WEIGHT for name in specials
+                if name not in protection_need.REFLECTIONS))
 
 
 def magic_from_name(name: str, item_type: int) -> int:
@@ -635,8 +647,8 @@ ENCUMBRANCE_START = 0.65
 ENCUMBRANCE_SCORED = 0.50
 
 GEAR_STYLES = ("melee", "caster", "bow")
-# Scorer weights, on the shop examine score's scale (AC +1 = AC_WEIGHT, a
-# protection percent = PROTECTION_WEIGHT). Damage per second counts
+# Scorer weights, on the shop examine score's scale (AC +1 = AC_WEIGHT; a
+# protection by what it saves her). Damage per second counts
 # DPS_WEIGHT a point after LEVEL_DAMAGE and the Str bonus.
 AC_WEIGHT = 20
 DPS_WEIGHT = 10
@@ -750,6 +762,7 @@ class GearScorer:
             except (TypeError, ValueError):
                 return default
 
+        self.points = protection_need.points(client)
         self.level = stat("level", 1)
         self.stats = {name: stat(name.casefold(), 13) for name in STAT_NAMES}
         inventory = list(getattr(state, "inventory", ()) or ())
@@ -1031,10 +1044,20 @@ class GearScorer:
         shield = (self._shield_worth(rest) if shield_rule and self._two_handed(item) and
                   not self._shield_off(rest) else 0)
         total = (damage + missile + wc + stats.ac * AC_WEIGHT + stats.block * 2 + stats.absorb * 2 +
-                 sum(value for _, value in stats.protections) * PROTECTION_WEIGHT +
+                 self.defence(item, stats.protections, stats.specials) +
                  attacks + hp + floor + maxsp + regen + stats.regen_hp +
-                 len(stats.specials) * SPECIAL_WEIGHT + caster + speed_term - shield)
+                 caster + speed_term - shield)
         return round(total)
+
+    def defence(self, item: Item, protections: Iterable[tuple[str, float]],
+                specials: Iterable[str] = ()) -> float:
+        """What an item's protections and specials are worth to her, with
+        what it replaces off (its own, when worn)."""
+        kept = {worn.tag for worn in self._rest(item)}
+        replaced = [self.context_stats(worn) or parse_description(worn.name)
+                    for tag, worn in self.worn.items() if tag not in kept]
+        return defence_worth(self.points, protections, specials, off=[
+            pair for stats in replaced if stats is not None for pair in stats.protections])
 
     def score(self, item: Item) -> int:
         """For ordering: the effective value, else the fallback."""
@@ -1074,15 +1097,17 @@ class GearScorer:
 
     def displacement_margin(self, item: Item, effective: bool) -> int:
         """What a caster upgrade must beat by once more to take off this
-        item (``InventoryPolicy.displacement_margin``): its protections'
+        item: its protections'
         worth, from its effective stats on the effective scale."""
         if not effective:
-            return int(self.policy.displacement_margin(item))
+            if not getattr(self.policy, "caster_stats", False):
+                return 0
+            shown = parse_description(item.name)
+            return round(max(0.0, self.defence(item, shown.protections))) if shown else 0
         stats = self.effective(item)
         if self.style != "caster" or stats is None:
             return 0
-        return round(sum(max(0.0, value) for _, value in stats.protections) *
-                     PROTECTION_WEIGHT)
+        return round(max(0.0, self.defence(item, stats.protections)))
 
     def fills(self, candidate: Item) -> bool:
         """Whether a free slot takes this item: anything that is not a net
@@ -1177,7 +1202,7 @@ def equipment_report(client: Any, policy: Any,
                 return best[1] if best is not None else None
             worst = min(worn, key=old_score)
             return (best[1] if best[0] > old_score(worst) + CHOICE_MARGIN +
-                    policy.displacement_margin(worst) else None)
+                    scorer.displacement_margin(worst, False) else None)
 
         def decided() -> Item | None:
             """The candidate GearScorer puts on, as the equip loop does."""

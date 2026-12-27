@@ -640,8 +640,9 @@ consumables. The rest goes to her apartment chests, and some is sold:
   so sacks are only placed in her top apartment: a full cheap apartment
   buys the normal one instead.
 - **Trips.** A storage trip leaves for a valuable, once 8
-  items wait or she carries 65% of her weight limit (where encumbrance
-  slows her), at most once per 30 minutes. On her farm, storage, a junk
+  items wait or what waits lightens a load of 65% of her weight limit
+  (where encumbrance slows her: back under it, or by 5% of the limit), at
+  most once per 30 minutes. On her farm, storage, a junk
   sale, a routine identify-all and a bank deposit wait until an hour after
   her last town trip ended (`ERRAND_SPACING_SECONDS`), a valuable too, and
   then go together. A load of 65% of her limit, a sale's own proceeds and
@@ -694,8 +695,8 @@ consumables. The rest goes to her apartment chests, and some is sold:
   any build counting what her chest holds (by its index), and inferior
   to what she wears under every style she can field, magical and quality
   pieces included (owner decision, 2026-12-07). A routine storage visit
-  also takes such pieces out of the chest for the sale, 8 at a time, in
-  the room under 65% of her limit left after what else it takes out, so
+  also takes such pieces (and, short of cash, gems and nuggets) out of
+  the chest for the sale, 8 at a time, in the room under 65% of her limit left after what else it takes out, so
   the chest keeps room for what has a later use. Gear above her level,
   cursed gear, named pieces (a capital letter or a possessive), rarities
   (artifact, unique, exceptional, quest, key, talisman) and anything a
@@ -718,8 +719,11 @@ consumables. The rest goes to her apartment chests, and some is sold:
   she was last quoted, or 1g before any quote, while none of hers works,
   and the price of her spell goal), she also sells her carried gems, jewels, pearls and nuggets (any shop
   floor pays a fifth of their value) on any junk sale, after the rest
-  and only until the buffer is met; the rest stay (none goes into her
-  bag meanwhile). On the cure-funding farm they send her to the shop
+  and only until the buffer is met, and a chest visit brings up to 8
+  stored stacks out for it (none goes into her bag meanwhile). While she
+  is not short they go home, and so do identified paintings no quest
+  asks for: live on 2026-12-27 she walked at an eighth of her pace under
+  45 kg of both. On the cure-funding farm they send her to the shop
   alone only once 8 stacks wait; else they go with other junk or at her
   break home. Her protector no longer locks a single jewel, pearl or
   nugget, and undoes an older lock of its own first. Never a
@@ -820,7 +824,9 @@ consumables. The rest goes to her apartment chests, and some is sold:
   is taken out of the chest first, and the next storage trip puts it back;
   if that fetch fails, she identifies what she carries and the fetch waits.
   Unknown gear stays carried while identify-all is affordable, and goes home
-  while it is not. She never wears an unidentified item. While she cannot
+  while it is not, or while she carries 65% of her weight limit, where her
+  load starts to slow her (the cure's batch stays). A storage visit takes
+  nothing out past that share but a bag of holding she needs. She never wears an unidentified item. While she cannot
   pay, the dashboard shows `identify-unfunded` ("Identify needs N copper
   ...; drop gold to help"): the owner may drop gold at her feet (operator
   assist). While depleted for the temple the note is not shown: the cure

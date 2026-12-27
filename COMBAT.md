@@ -999,6 +999,15 @@ The rules:
     - Live, on 2026-12-11, she paced every 2 seconds between the group's
       square (16, 23) at `underground_city_0_1` and the pull square
       (17, 22) beside it while she waited for respawns.
+- **Creatures of several squares.** The server names a dragon, troll or
+  other 2x2 creature on one square, usually its south-east one, and says
+  which part that is. `model.body_squares` gives all of them: walks go
+  round the whole body, a retreat never steps into it and keeps its
+  distance from its nearest square, and an aimed spell is not sent through
+  a bystander's. Selecting it still takes the square the server named.
+- **How long a step may take.** `movement_ack_timeout` waits for a step as
+  long as her speed needs (her speed is steps a server tick of 0.125 s)
+  and half a second more, at least 1.5 s.
 - **Patrol steps that do not land.** A patrol step that has not landed
   when she is off the square she stepped from, or still on it after
   `movement_ack_timeout`, marks the square it went to as blocked, and
