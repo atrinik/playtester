@@ -22471,6 +22471,53 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         circuit._swap_build = "aoe"
         self.assertEqual(circuit._chest_wants(client, spare), set())
 
+    def test_throwing_weapons_and_empty_bags_are_sold_whatever_her_cash(self):
+        # Owner request, 2026-12-27: 591 items, many of them these, had
+        # filled her chest.
+        client = self._encumbered_client()
+        for tag in (2, 3, 4):
+            client.state.remove_item(tag)
+        client.state.bank_balance_known, client.state.bank_balance = True, 10_000_000
+        ammo, bag = c.TYPE_ARROW, c.TYPE_CONTAINER
+        go = [Item(300, item_type=ammo, quality=80, weight=0.2, quantity=3,
+                   flags=c.ITEM_MAGICAL, name="iron throwing daggers of cold"),
+              Item(301, item_type=ammo, quality=80, weight=0.2, name="throwing star"),
+              Item(302, item_type=bag, quality=80, weight=0.05, name="soft pouch"),
+              Item(303, item_type=bag, quality=92, weight=0.3, name="griffon rucksack"),
+              Item(304, item_type=bag, quality=80, weight=0.25, name="basilisk bolt quiver")]
+        holding = Item(314, item_type=bag, quality=80, weight=0.2, name="bag")
+        holding.extra["bag_factor"] = 0.5
+        stay = [Item(310, item_type=ammo, quality=80, weight=0.075, quantity=80,
+                     name="pine arrows"),
+                Item(311, item_type=ammo, quality=80, weight=0.075, name="ash bolt"),
+                Item(312, item_type=bag, quality=80, weight=0.6, name="wool sack"),
+                Item(313, item_type=bag, quality=80, weight=0.25, name="linen sack"),
+                holding,
+                Item(315, item_type=bag, quality=80, weight=0.2, flags=c.ITEM_MAGICAL,
+                     name="bag"),
+                Item(316, item_type=bag, weight=0.2, name="bag"),
+                Item(317, item_type=ammo, quality=80, weight=0.2, flags=c.ITEM_UNPAID,
+                     name="throwing axe")]
+        circuit = FarmCircuitTask(WorldGraph(), [("/farm", "rat")])
+        self.assertFalse(circuit._cash_short(client))
+        # Out of the chest, all at once, for the next sale.
+        wants = circuit._chest_wants(client, [*go, *stay])
+        self.assertEqual(wants & {item.tag for item in (*go, *stay)} - {314},
+                         {item.tag for item in go})
+        for item in (*go, *stay):
+            client.state.place_item(item, 7)
+        circuit = FarmCircuitTask(WorldGraph(), [("/farm", "rat")])
+        tags = {item.tag for item in go}
+        self.assertEqual({item.tag for item in circuit._identified_junk(client)}, tags)
+        self.assertEqual(tags & {item.tag for item in circuit._storable_items(client)}, set())
+        # Nor do they go into a needed bag of holding.
+        client.state.items[310].weight = 1.2
+        with patch("atrinik_bot.storage.bag_wanted", return_value=True):
+            for item in stay[:2]:
+                client.state.remove_item(item.tag)
+            self.assertIsNone(circuit._bag_fill_item(client, holding))
+        self.assertTrue(circuit._cure_funding_wants(client)(go[2]))
+
     def test_named_and_quest_gear_is_never_sold_as_a_spare(self):
         client = self._encumbered_client()
         client.state.place_item(Item(
@@ -58518,6 +58565,59 @@ class InventoryStorageTests(unittest.TestCase):
             FarmCircuitTask.STORAGE_FULL_RETRY_SECONDS - 1)
         self.assertEqual(circuit._storage_spot(client), first)
 
+        # One that took small things and had no room for the rest sends her
+        # on too. Live, 591 items filled the first chest that way.
+        circuit = self._circuit()
+
+        def no_room(trip):
+            refused(trip).error = f"{DepositItemsTask.STORAGE_REFUSED}: 4 item(s) not stored"
+            trip.task.full = True
+            return trip
+
+        circuit._storage = no_room(circuit._new_apartment_storage(client))
+        asyncio.run(circuit._tick_running_service(client))
+        self.assertEqual(circuit._storage_spot(client), second)
+        self.assertLessEqual(circuit._storage_retry_at, circuit.clock())
+        # The last one stays open for small things, after the usual wait,
+        # and does not count as an apartment that is full.
+        client.state.apartment_full = False
+        circuit._storage = no_room(circuit._new_apartment_storage(client))
+        asyncio.run(circuit._tick_running_service(client))
+        self.assertEqual(circuit._storage_spot(client), second)
+        self.assertAlmostEqual(circuit._storage_retry_at - circuit.clock(), 1800, delta=5)
+        self.assertFalse(client.state.apartment_full)
+        # Nor does the last one when it refuses all she brings on from one
+        # that took small things: one heavy piece is no full apartment.
+        circuit = self._circuit()
+        circuit._storage = no_room(circuit._new_apartment_storage(client))
+        asyncio.run(circuit._tick_running_service(client))
+        circuit._storage = refused(circuit._new_apartment_storage(client))
+        asyncio.run(circuit._tick_running_service(client))
+        self.assertAlmostEqual(circuit._storage_retry_at - circuit.clock(), 1800, delta=5)
+        self.assertFalse(client.state.apartment_full)
+        self.assertEqual(circuit._storage_spot(client), first)
+        self.assertIsNone(circuit._upgrade_due(client))
+        # When neither takes anything, it is.
+        for _ in range(2):
+            circuit._storage = refused(circuit._new_apartment_storage(client))
+            asyncio.run(circuit._tick_running_service(client))
+        self.assertTrue(client.state.apartment_full)
+        client.state.apartment_full = False
+        # A refusal that is not about room sends her nowhere.
+        circuit = self._circuit()
+        trip = no_room(circuit._new_apartment_storage(client))
+        trip.task.full = False
+        circuit._storage = trip
+        asyncio.run(circuit._tick_running_service(client))
+        self.assertEqual(circuit._storage_spot(client), first)
+
+        # Her index holds a chest of many small things whole.
+        rows = [{"name": f"ring {n}", "type": c.TYPE_RING, "weight": 0.4} for n in range(600)]
+        storage.save(client, rows)
+        self.assertEqual(len(storage.load_index(client.state.apartment_storage)), 600)
+        self.assertAlmostEqual(storage.stored_weight(client.state), 240.0)
+        storage.save(client, [])
+
         # Each chest's visit replaces only its own rows of the index.
         labels = lambda client, items: {}
         chest = Item(90, name="chest")
@@ -60307,18 +60407,22 @@ class InventoryStorageTests(unittest.TestCase):
                       quality=80, condition=80, name="potion of evil liquid (lvl 11)")
         heal = Item(41, item_type=c.TYPE_POTION, quality=80, condition=80,
                     name="potion of minor healing")
+        # A sort she may use keeps one of each name; every empty ordinary
+        # one goes (test_throwing_weapons_and_empty_bags_are_sold_...).
         pouches = [Item(42 + index, item_type=c.TYPE_CONTAINER, quality=80, condition=80,
                         weight=0.05, name="soft leather pouch") for index in range(3)]
+        cases = [Item(50 + index, item_type=c.TYPE_CONTAINER, quality=80, condition=80,
+                      weight=1.0, name="scroll case") for index in range(2)]
         key_ring = Item(46, item_type=c.TYPE_CONTAINER, quality=80, condition=80,
                         weight=0.05, name="forged meteoric steel key ring")
-        for item in (cursed, heal, *pouches, key_ring):
+        for item in (cursed, heal, *pouches, *cases, key_ring):
             client.state.place_item(item, 7)
         circuit = self._circuit()
         self.assertEqual({item.tag for item in circuit._identified_junk(client)},
-                         {cursed.tag, pouches[1].tag, pouches[2].tag})
-        # One pouch goes home; the key ring and the heal stay carried.
+                         {cursed.tag, *(item.tag for item in pouches), cases[1].tag})
+        # One case goes home; the key ring and the heal stay carried.
         self.assertEqual([item.tag for item in circuit._storable_items(client)],
-                         [pouches[0].tag])
+                         [cases[0].tag])
 
 
 class BuildPerSpotTests(unittest.TestCase):

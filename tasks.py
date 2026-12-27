@@ -2073,6 +2073,14 @@ def sellable_valuables(client: AtrinikClient,
             not item.flags & c.ITEM_MAGICAL]
 
 
+def unused_stock(client: AtrinikClient, items: Sequence[Item] | None = None) -> list[Item]:
+    """Carried throwing weapons and empty ordinary bags (or ``items``', a
+    chest's): sold whatever her cash (owner request, 2026-12-27), as they
+    filled her chest. Only ordinary loot (_plain_sale_candidates)."""
+    return [item for item in _plain_sale_candidates(client, items)
+            if storage.throwing_weapon(item) or storage.empty_plain_bag(item)]
+
+
 # What an unknown gem, jewel, pearl or nugget pays once identified, by the
 # treasure difficulty it dropped at, as (difficulty from, copper) steps:
 # the expected shop price over how the server makes one. A random_gem roll

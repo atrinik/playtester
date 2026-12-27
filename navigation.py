@@ -102,6 +102,7 @@ from .terrain import (DAMAGE_OVER_TIME, features as terrain_features,
                       tile_directions)
 from .tasks import (RECALL_REQUIRED_LEVEL, CasterProfile, gear_scorer, heal_consumables,
                     reads_scrolls, sellable_valuables, dead_weight_consumables,
+                    unused_stock,
                     identify_kind, identify_payoff, weaker_than_her_cast,
                     _quest_wanted_names,
                     own_force_names, HOME_WALK, RECALL_ERRAND,
@@ -16796,6 +16797,8 @@ class FarmCircuitTask(BotTask):
         # Apartment containers that said they are full (by square), until
         # when storage tries another one first (_storage_spot).
         self._full_spots: dict[tuple[int, int], float] = {}
+        # Those of them that still took small things (_tick_running_service).
+        self._small_room: set[tuple[int, int]] = set()
         # She had her bow training kit this session (_bow_spot_safe).
         self._bow_trained = False
         # A failed apartment upgrade (_upgrade_due) waits until then.
@@ -19910,6 +19913,7 @@ class FarmCircuitTask(BotTask):
         old = self._apartment(client)
         move_into_apartment(client, target)
         self._full_spots.clear()
+        self._small_room.clear()
         self._storage_retry_at = self.clock()
         log.info("bought the %s apartment; putting her things away",
                  APARTMENT_LAYOUTS[target].tier)
@@ -20444,7 +20448,8 @@ class FarmCircuitTask(BotTask):
         recharged: recharge_recall_wand), every other empty wand
         (tasks.empty_wands), duplicate plain containers
         (one of each name is kept; only an empty-weight duplicate goes),
-        consumables she never uses (tasks.dead_weight_consumables), spare
+        consumables she never uses (tasks.dead_weight_consumables),
+        throwing weapons and empty ordinary bags (tasks.unused_stock), spare
         empty key rings (storage.spare_key_rings), and,
         while her wallet is below her cash buffer, her ordinary gems,
         jewels, pearls and nuggets (_valuable_sale_tags)."""
@@ -20453,6 +20458,7 @@ class FarmCircuitTask(BotTask):
                 if item.item_type == c.TYPE_POTION and policy.identified(item) and
                 item.flags & (c.ITEM_CURSED | c.ITEM_DAMNED)}
         tags.update(item.tag for item in dead_weight_consumables(client))
+        tags.update(item.tag for item in unused_stock(client))
         tags.update(item.tag for item in self._recall_wands(client)[1:]
                     if wand_known_empty(client, item))
         # Only a recall wand is ever recharged, so any other empty one is
@@ -20617,8 +20623,9 @@ class FarmCircuitTask(BotTask):
         up to STORE_BATCH consumables she never uses
         (tasks.dead_weight_consumables) and as many gems and nuggets
         (tasks.sellable_valuables), for the next junk sale: an earlier
-        swap trip stored her weak area wands; and spare gear no build of
-        hers uses, for the same sale. On a build change's swap
+        swap trip stored her weak area wands; and, whatever her cash, spare
+        gear no build of hers uses, throwing weapons and empty bags
+        (tasks.unused_stock), for the same sale. On a build change's swap
         trip, items deposited earlier this session may come back too: the
         build that put them away no longer applies."""
         state = client.state
@@ -20666,7 +20673,8 @@ class FarmCircuitTask(BotTask):
             for_sale.append(self._surplus_equipment(client, here, extra=contents))
         policy = InventoryPolicy(plus_n_effect=live_plus_n_effect(client))
         junk = [] if self._swap_build else [
-            item for item in here if policy.sellable_junk(item)]
+            *(item for item in here if policy.sellable_junk(item)),
+            *unused_stock(client, here)]
         room = float(state.stats.get("weight_limit", 0) or 0) * self.STORE_WEIGHT - sum(
             item.weight * item.quantity
             for item in (*state.inventory,
@@ -20778,6 +20786,7 @@ class FarmCircuitTask(BotTask):
                      if item.tag != bag.tag and item.tag not in self._bag_fill_tried and
                      item.tag not in training and
                      item.tag not in for_sale and
+                     not storage.throwing_weapon(item) and    # sold, never kept
                      storage.bag_fill(item) and policy.identified(item) and
                      not item.flags & c.ITEM_MAGICAL and
                      not (item.quality != 255 and item.quality >= 90) and
@@ -21642,6 +21651,7 @@ class FarmCircuitTask(BotTask):
                     identify_smith(client)[3] + IDENTIFY_RESERVE)
         return lambda item: (
             policy.sellable_junk(item) or
+            bool(unused_stock(client, [item])) or
             bool(sellable_valuables(client, [item])) or
             bool(dead_weight_consumables(client, [item])) or
             (identify and policy.apartment_unidentified(item) and
@@ -23265,6 +23275,7 @@ class FarmCircuitTask(BotTask):
             log.info("storage trip planned for her old apartment; planning again")
             self._storage, self._storage_deposit = None, None
             self._full_spots.clear()
+            self._small_room.clear()
             self._storage_retry_at = self.clock()
             return True
         if self._bank_sync is not None:
@@ -23787,10 +23798,33 @@ class FarmCircuitTask(BotTask):
                 self._storage_retry_at = self.clock() + self.failure_backoff(
                     self._storage.error, 1800.0)
                 spot = getattr(self._storage, "storage_spot", None)
-                if (spot is not None and self._storage.error.startswith(
-                        DepositItemsTask.STORAGE_FULL)):
-                    # A full chest: the next one, if any, right away.
+                full = self._storage.error.startswith(DepositItemsTask.STORAGE_FULL)
+                if spot is not None and not full and getattr(deposit, "full", False):
+                    # It took some and had no room for the rest. Live
+                    # (2026-12-27), her 225 kg chest went on taking small
+                    # things for days while the empty one beside it stayed
+                    # unused. The last container stays open for small things.
+                    held = self._full_spots.get(spot, 0.0)
+                    self._full_spots[spot] = self.clock() + self.STORAGE_FULL_RETRY_SECONDS
+                    full = self._open_spot(client) is not None
+                    if full:
+                        self._small_room.add(spot)
+                    else:
+                        self._full_spots[spot] = held
+                elif spot is not None and full:
                     self._full_spots[spot] = self._storage_retry_at
+                    self._small_room.discard(spot)
+                    if self._open_spot(client) is None and self._small_room:
+                        # She brought only what another one had no room for:
+                        # that one is open again after the usual wait, and
+                        # her apartment is not full.
+                        for other in (*self._small_room, spot):
+                            self._full_spots.pop(other, None)
+                        self._small_room.clear()
+                        self._storage_retry_at = self.clock() + 1800.0
+                        full = False
+                if spot is not None and full:
+                    # A full chest: the next one, if any, right away.
                     nxt = self._open_spot(client)
                     if nxt is None:
                         # Every container is full: remembered until a bigger
