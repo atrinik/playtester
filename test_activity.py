@@ -764,6 +764,30 @@ class ActivitySceneTests(Fixture):
         self.play(2)
         self.assertEqual(self.scenes()[0]["reason"], "other goal")
 
+    def test_a_hunt_goes_in_and_out_on_purpose(self):
+        def in_and_out():
+            for index in range(20):
+                self.go(1, 1, CAVE if index % 2 else FIELD)
+                for step in range(24):
+                    self.go(1 + step % 2, 1)
+                    self.tick(1)
+        self.what, self.goal = activity.Doing("hunt", "Hunting a red wyrm"), "farm:/isle"
+        in_and_out()
+        self.assertEqual(self.scenes(), [])
+        # The walk to its door is judged as any.
+        self.goal = "/valley/vault"
+        in_and_out()
+        self.assertTrue(self.scenes())
+
+    def test_a_hunt_counts_no_stops(self):
+        # Its tally is no exploring trip's: 0 stops would read as a trip that
+        # did nothing (review._empty).
+        from . import hunts
+        from .test_hunts import world, wyrm
+        graph = world(wyrm(12, 10))
+        task = hunts.HuntTask(graph, *hunts.doors(graph))
+        self.assertIsNone(getattr(task, "counts", None))
+
     def test_the_same_map_for_other_goals_is_no_circling(self):
         for index in range(24):
             self.goal = f"/valley/shop{index}"

@@ -4663,6 +4663,7 @@ class AtrinikClient:
                     obj.animation=face; obj.animation_speed=body.u8(); obj.direction=body.u8(); anim=body.u8()
                     if anim & ~15: raise ProtocolError("invalid MAP2 animation")
                     if anim & c.ANIM_MOVING: body.u8()
+                    obj.anim_flags = anim
                 if flags & c.MAP_FLAG_HEIGHT: body.i16()
                 if flags & c.MAP_FLAG_ALIGN: body.i16()
                 if flags & c.MAP_FLAG_MORE:

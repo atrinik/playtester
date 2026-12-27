@@ -60,7 +60,7 @@ map changes (at most one every 5 seconds):
 | --- | --- |
 | `at`, `seconds` | When the row ends, and how long it stands for |
 | `run`, `version` | This process's start, and the bot's version |
-| `activity` | One of: farm, respawn-wait, rest, waiting, town, quest, explore, reading, errand, recovery, travel, go-here, stopped, other |
+| `activity` | One of: farm, respawn-wait, rest, waiting, town, quest, hunt, explore, reading, errand, recovery, travel, go-here, stopped, other |
 | `subject` | The farm spot, quest or trip |
 | `map`, `x`, `y` | Where |
 | `exp`, `level`, `hp`, `sp` | Her figures at the end |

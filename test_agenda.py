@@ -17,7 +17,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 from . import (agenda, ailments, autoplay as autoplay_module, constants as c, curiosity,
-               lock_trials, navigation, planner, quest_keys, reading, requirements)
+               hunts, lock_trials, navigation, planner, quest_keys, reading, requirements)
 from .autoplay import AutoplayTask
 from .catalog_quest_tasks import (NPC, POLICIES, RECOMMENDED_QUEST_ORDER,
                                   SUGGESTED_LEVELS, Action, CatalogQuestTask,
@@ -76,12 +76,14 @@ class AgendaFixture(unittest.TestCase):
         self.graph = FakeGraph(node(HOME, "/valley/farm", "/valley/mill"),
                                node("/valley/farm", HOME))
         self.closed: set[str] = set()
+        self.doors: tuple[hunts.Door, ...] | None = ()
         # Maps she cannot walk home from.
         self.one_way: set[str] = set()
         patches = ExitStack()
         patches.enter_context(mock.patch.object(
             planner.Answers, "ask",
             lambda answers, fn, *args: (True, None if fn is quest_keys.next_key else
+                                        self.doors if fn is hunts.doors else
                                         frozenset(self.graph.nodes) - self.one_way)))
         patches.enter_context(mock.patch.object(
             navigation, "route_death_origin", lambda client, graph: (HOME, None, 0, None)))
@@ -295,6 +297,8 @@ class QuestKeyTests(AgendaFixture):
             if fn is quest_keys.shut_places:
                 self.assertIn(place, args[-1])
                 return True, frozenset({place})
+            if fn is hunts.doors:
+                return True, ()
             return True, (None if fn is quest_keys.next_key else
                           frozenset(self.graph.nodes))
 
@@ -324,6 +328,8 @@ class QuestKeyTests(AgendaFixture):
         self.asked = []
 
         def ask(fn, *args):
+            if fn is hunts.doors:
+                return True, ()
             if fn is not quest_keys.next_key:
                 return True, frozenset(self.graph.nodes) - self.one_way
             self.asked.append(args)
@@ -845,6 +851,95 @@ class ExploreChoiceTests(AgendaFixture):
         self.assertEqual(self.agenda.choose(self.client).kind, agenda.QUEST)
 
 
+def door(name="red wyrm", x=9, level=52):
+    return hunts.Door(name, level, 600, ("/isle/nest", x, 9), "/valley/mill", (4, 3), (3, 3),
+                      "/isle/shore", (5, 10), (4, 10), (5, 10), (12, 10), 1, 0)
+
+
+class HuntChoiceTests(AgendaFixture):
+    """A dragon shot from a doorway (hunts.py) takes turns with exploring."""
+
+    def setUp(self):
+        super().setUp()
+        for name in ("/valley/mill", "/isle/shore"):
+            self.graph.nodes[name] = node(name)
+        self.client.state.route_map_visits["/isle/shore"] = (1.0, time.time())
+        self.client.state.stats.update(speed=0.6, maxhp=900, hp=900)
+        self.doors = (door(),)
+        rod = mock.patch.object(navigation.FarmTask, "emergency_recall_candidates",
+                                return_value=[ROD])
+        rod.start()
+        self.addCleanup(rod.stop)
+
+    def test_hunts_and_exploring_take_turns(self):
+        now, kinds = time.time(), []
+        self.doors = (door(), door(x=20), door(x=30))
+        for name in ("/valley/barn", "/valley/pond"):
+            self.graph.nodes[name] = node(name)
+        for _ in range(4):
+            choice = self.agenda.choose(self.client, now=now)
+            kinds.append(choice.kind)
+            self.agenda.finish(self.client, choice, agenda.DONE, now=now)
+            self.assertIsNone(self.agenda.choose(self.client, now=now + 60))
+            now += agenda.FARM_STRETCH_SECONDS + 1
+        self.assertEqual(kinds, [agenda.HUNT, agenda.EXPLORE] * 2)
+
+    def test_one_hunted_waits_a_day_and_another_goes_first(self):
+        now = time.time()
+        first = self.agenda.choose(self.client, now=now)
+        self.assertEqual((first.kind, first.key, first.maps),
+                         (agenda.HUNT, "hunt:/isle/nest:9,9", ("/valley/mill", "/isle/shore")))
+        self.agenda.finish(self.client, first, agenda.DONE, "killed it", now=now)
+        self.assertEqual(self.client.state.outing_tries[first.key]["why"], "killed it")
+        reach = frozenset(self.graph.nodes)
+        self.assertIsNone(self.agenda._hunt(self.client, reach, (), now + 3600))
+        self.assertIn("killed it", self.agenda.why)
+        self.doors = (door(), door("blue wyrm", 20))
+        later = now + hunts.AGAIN_SECONDS + 1
+        self.assertIn("blue", self.agenda._hunt(self.client, reach, (), later).label)
+
+    def test_a_danger_waits_as_any_and_marks_no_other_map(self):
+        choice = self.agenda.choose(self.client)
+        self.client.decision_history = [{"action": "emergency-recall", "map": "/isle/shore",
+                                         "time": time.time(), "detail": "critical health"}]
+        self.agenda.finish(self.client, choice, agenda.DANGER, "recall", since=time.time() - 60)
+        row = self.client.state.outing_tries[choice.key]
+        self.assertEqual(row["deaths"], 1)
+        self.assertGreater(row["until"], time.time() + 5 * 3600)
+        self.assertEqual(self.client.state.route_hazards, {})
+
+    def test_what_keeps_her_from_a_hunt(self):
+        reach = frozenset(self.graph.nodes)
+
+        def why():
+            self.agenda.why = ""
+            self.assertIsNone(self.agenda._hunt(self.client, reach, (), time.time()))
+            return self.agenda.why
+        self.client.state.stats["speed"] = 0.15
+        self.assertIn("too slow", why())
+        self.client.state.stats["speed"] = 0.6
+        self.client.state.farm_zone_quarantine["/isle/shore"] = time.time() + 60
+        self.assertIn("stays off /isle/shore", why())
+        self.client.state.farm_zone_quarantine.clear()
+        with mock.patch.object(navigation.FarmTask, "emergency_recall_candidates",
+                               return_value=[]):
+            self.assertIn("no ready rod", why())
+        # The record of the island walked in on keeps no hunt back.
+        self.client.set_outing_tries({"place:/isle/nest": {
+            "deaths": 5, "until": time.time() + 9e4, "level": 50, "why": "recall"}})
+        self.assertIsNotNone(self.agenda._hunt(self.client, reach, (), time.time()))
+        # Off the farm (no circuit) she goes on no hunt.
+        choice = self.agenda.choose(self.client, farming=False)
+        self.assertTrue(choice is None or choice.kind != agenda.HUNT)
+
+    def test_not_worked_out_yet_is_no_no(self):
+        ask = planner.Answers.ask
+        with mock.patch.object(planner.Answers, "ask", lambda answers, fn, *args: (
+                (False, None) if fn is hunts.doors else ask(answers, fn, *args))):
+            self.assertIsNone(self.agenda.choose(self.client))
+        self.assertTrue(self.agenda.undecided)
+
+
 class Walk(BotTask):
     """A child whose end the test sets."""
 
@@ -1111,6 +1206,23 @@ class OutingTests(AgendaFixture):
             self.tick()
         self.assertEqual(walked, [1, 1])
         self.assertIsNone(self.task._trip_cures.task)
+
+    def test_a_hunt_is_a_trip_of_its_own(self):
+        self.graph.nodes["/valley/mill"] = node("/valley/mill")
+        self.doors = (door(),)
+        self.client.state.stats.update(speed=0.6, maxhp=900, hp=900)
+        choice = agenda.Choice(agenda.HUNT, "hunt:/isle/nest:9,9", "Hunting a red wyrm", "why",
+                               maps=("/valley/mill", "/isle/shore"), carrier=door())
+        with mock.patch.object(self.task.agenda, "choose", return_value=choice), \
+                mock.patch.object(hunts.HuntTask, "tick", mock.AsyncMock()):
+            self.tick()
+            hunt = self.task.child
+            self.assertIsInstance(hunt, hunts.HuntTask)
+            self.assertEqual((self.task.phase, hunt.task.safety.flee_below), (agenda.HUNT, 0.80))
+            hunt.result = "killed it"
+            hunt.complete()
+            self.tick()
+        self.assertEqual(self.client.state.outing_tries[choice.key]["why"], "killed it")
 
     def test_exploring_that_never_got_there_fails(self):
         self.graph.nodes["/valley/mill"] = node("/valley/mill", "/valley/barn")

@@ -41,7 +41,8 @@ choice carries its reason:
 2. **A quest step** (`QuestStepTask`): a quest she has started first, then
    `RECOMMENDED_QUEST_ORDER`.
 3. **A key** for a quest behind a locked door (`quest_keys.py`).
-4. **Exploring** (`reading.ExploreTask`), once she has farmed for
+4. **A dragon hunt** (`hunts.HuntTask`) **or exploring**
+   (`reading.ExploreTask`), in turns, once she has farmed for
    `FARM_STRETCH_SECONDS` (45 minutes) since the last trip.
 5. **A lead or a short curious outing** (`curiosity.py`).
 6. **Farming**, whenever none of these is due.
@@ -170,6 +171,40 @@ She goes no further once her health is under `MIN_HEALTH`, a hostile that is
 not far below her or a hostile player is in view, or something out of sight
 attacks her. Hurt or attacked, she ends the trip there. A trip that
 autoplay itself ends keeps what she saw until then.
+
+## Dragon hunts
+
+A dragon (authored race `dragon`) is far below her level, but it breathes five
+squares far and stands among others. So she shoots one from a doorway
+(`hunts.py`): she steps in by a walk-on exit beside it, fires magic bullets
+from six or seven squares away, steps out when it comes close, waits outside
+and goes in again. A dragon does not heal, and rests about five seconds after
+each spell.
+
+- **Doors.** `hunts.doors` looks for them once, on the planner worker: nothing
+  hostile outside, a square at most `STEPS` (8) from the exit with a clear line
+  to all of its body and crossing nobody else's, and no other creature's notice
+  radius on the way.
+- **When.** Only between farm pulls, with a ready rod of recall, at a speed of
+  at least `SPEED_LEAST` (0.5), for a dragon at most `LEVELS_ABOVE` (3) above
+  her combat level, and rated at least `SAFETY` (0.80, the owner's limit). The
+  rating counts one breath a visit, and two when a second dragon wakes, against
+  the lower of her fire and cold protection. An island that nearly killed her
+  on foot does not count against it: a hunt has records of its own.
+- **A visit ends** when the dragon is within five squares, another strong one
+  wakes or is within `CLOSE` (3), she is at 80% health, or her mana would go
+  below three heals. On the way out she only steps, as a heal would cancel the
+  step (the emergency recall still watches); blocked for `STUCK_SECONDS` (6),
+  she gives the hunt up, and her usual walks fight or recall her out.
+- **Outside** she stands still (the cave there is full of other exits) for at
+  least 12 seconds, until she has 95% health and mana for two bolts.
+- **The hunt ends** when it is dead or not there: that dragon waits a day. It
+  fails, once she is outside, after three visits that did not hurt it, one that
+  cost more than its rating allows, a minute without a clear shot, or 15
+  minutes at the door.
+- She takes no loot, and uses no other spell or bow, yet.
+
+Decisions: `lone-bolt`, `hunt-leave`, and `hunt-end` with what it cost.
 
 ## Failures and deaths
 

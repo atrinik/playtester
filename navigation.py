@@ -216,6 +216,10 @@ class NamedSpawn:
     # The mean seconds its spawn point takes to bring one back
     # (spawn_point_seconds), 0 when not authored.
     respawn_seconds: float = 0.0
+    # Its authored race, and the squares its body covers besides its own, as
+    # offsets (a dragon is 2x2): hunts.doors.
+    race: str = ""
+    body: tuple[tuple[int, int], ...] = ()
 
     def available_at(self, minute: float) -> bool:
         if self.start_minute is None or self.end_minute is None:
@@ -1427,7 +1431,10 @@ class WorldGraph:
                         spawn_point_seconds(
                             one(parent["attrs"], "speed", point_base.get("speed")),
                             one(parent["attrs"], "last_grace",
-                                point_base.get("last_grace"))))
+                                point_base.get("last_grace"))),
+                        str(one(attrs, "race", base.get("race")) or ""),
+                        tuple((dx, dy) for dx, dy, _ in
+                              multipart_footprints.get(obj["arch"], ())))
                     if spawn not in self.named_spawns[source]:
                         self.named_spawns[source].append(spawn)
                 destination = one(attrs, "slaying", base.get("slaying"))
