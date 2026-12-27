@@ -69,9 +69,10 @@ TRIP_SECONDS = 45 * 60.0
 # Live, on 2026-12-24, a map border kept refusing her on the way to an unseen
 # map with nothing to read: she walked the same 7-minute round for 24 minutes.
 EXPLORE_WALK_SECONDS = 10 * 60.0
-# A failure reason kept at most this long (map paths are long: the part
-# after one is what says why).
-REASON_CHARS = 240
+# A failure reason kept at most this long (it names up to three map paths of
+# up to 78 characters, and what says why comes last: navigation.FRIEND_CLOSED
+# and his square).
+REASON_CHARS = 400
 STOP_SECONDS = 150.0
 # Stops one trip plans at most (on the tick: bounded work).
 MAX_STOPS = 120

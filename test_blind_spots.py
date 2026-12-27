@@ -136,6 +136,19 @@ class ReportTests(AgendaFixture):
         found, = fp.self_bugs(self.tally(SOMEONE, (0, 1, 2)), stats={}, at=AT)
         self.assertNotIn("Tom", str(found.evidence))
 
+    def test_long_map_names_do_not_cut_the_blocker_off(self):
+        from . import agenda
+        from .reading import ExploreTask
+        goal, gate = "/valley/" + "h" * 70, "/valley/" + "g" * 70
+        trip = SimpleNamespace(failures={})
+        ExploreTask._note_failure(trip, (
+            f"could not reach {goal}: no step towards {goal} for 90s at {gate} 22,23: "
+            f"{FRIEND_CLOSED}, at 23,23"))
+        (why,) = trip.failures
+        tom = self.spawn(map_path=gate)
+        self.assertIs(closing_friend(SimpleNamespace(named_spawns={gate: (tom,)}), why), tom)
+        self.assertTrue(agenda.way_shut(why))
+
     def test_only_a_walk_that_never_got_there_counts(self):
         for why in (NO_ROUTE.replace("/valley/hall", "/players/x"),
                     "no key after 25 minutes (15 minutes on its map)",
@@ -210,6 +223,28 @@ class LongStallTests(ActivityFixture):
             self.play(20)
         (told,) = self.told()
         self.assertRegex(told, r"^held for 1[0-4] min on ")
+
+    def beaten(self, minutes):
+        for _ in range(minutes * 2):
+            self.say("ghoul hit you for 5 (0) weapon damage.")
+            self.play(30)
+
+    def test_held_stalls_add_up(self):
+        for _ in range(2):
+            self.beaten(11)
+            self.go(self.client.state.map.world_x + 10, 10)
+            self.play(20)
+        (told,) = self.told()
+        self.assertEqual(told, "held for 18 min on /valley/field")
+
+    def test_waiting_on_after_the_blows_is_not_held(self):
+        self.what = Doing("respawn-wait", "Old Mill", True)
+        self.play(60)
+        self.beaten(3)
+        self.play(40 * 60)
+        self.go(self.client.state.map.world_x + 10, 10)
+        self.play(20)
+        self.assertEqual(self.told(), [])
 
 
 class ShutWayTests(AgendaFixture):

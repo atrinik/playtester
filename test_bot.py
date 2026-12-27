@@ -25520,6 +25520,30 @@ class NavigationTests(unittest.TestCase):
         walk.allow_ranged_hazard_fallback = True
         walk._exclude_edge(walk.route[0])
         self.assertFalse(agenda.way_shut(walk._for_now(error)))
+        # The worker found it shut without them too: then it is.
+        walk._open_later = False
+        self.assertTrue(agenda.way_shut(walk._for_now(error)))
+        walk._open_later = True
+        self.assertFalse(agenda.way_shut(walk._for_now(error)))
+
+    def test_the_worker_tells_a_shut_way_from_one_closed_for_now(self):
+        from . import navigation as nav
+
+        client = type("Client", (), {})()
+        client.state = GameState(phase="playing", player_tag=7)
+        client.state.map = MapState(path="/start", world_x=1, world_y=0)
+        for goal, open_later in (("/goal", True), ("/nowhere", False)):
+            graph = blocks_graph(detour=False)
+            graph.nodes["/nowhere"] = MapNode("/nowhere", width=3, height=3)
+            graph.nodes["/nowhere"].terrain = {(1, 1): 1}
+            task = NavigateTask(graph, goal)
+            task._exclude_edge(MapEdge("/start", "/blocked", 9, 0, 0, 0))
+            with patch.object(nav.planner, "worker_generation", return_value=1):
+                route, error, state = nav._plan_on_copy(task._planning_copy(), client)
+            self.assertIsNone(route)
+            task._adopt(client, state)
+            self.assertIs(task._open_later, open_later, error)
+            self.assertEqual("route for now" in task._for_now(str(error)), open_later)
 
     def test_no_way_round_leads_over_a_map_she_avoids(self):
         from .route_blocks import OwnerWalls

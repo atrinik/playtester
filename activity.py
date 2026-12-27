@@ -827,6 +827,10 @@ class ActivityRecorder:
                 check and _reported_wait(self.client, self.engine))):
             self._explained = now
             why = "waiting"
+        elif scene.rule == "held" and what.explained and sum(
+                at >= now - HELD_SECONDS for at in self._hits) < HELD_HITS:
+            # The blows stopped, and she had a reason to stand there anyway.
+            why = "waiting"
         else:
             scene.seen, scene.seen_at = now, wall
             return
@@ -842,9 +846,10 @@ class ActivityRecorder:
             found.count += 1
             found.place, found.goal = place, goal
             found.since = found.seen = now
-            found.seconds += min(window, now - found.ended)
+            window = min(window, now - found.ended)
+            found.seconds += window
             if rule == "held":
-                found.told = found.seconds
+                found.told += window
             found.at, found.seen_at = wall, wall
             self._scene = found
             self._update_scene(found, None, "")

@@ -4185,6 +4185,10 @@ class NavigateTask(BotTask):
         # round enters one. None when it named none (no plan yet, or one
         # with learned costs): then there is no way round.
         self._avoided_maps: frozenset[str] | None = None
+        # Whether the map graph is open without her exclusions and hazards,
+        # asked on the worker when the last plan found no route (_for_now);
+        # None when it was not.
+        self._open_later: bool | None = None
         self._route_threat_maps: set[str] = set()
         self._threat_fallback = False
         self.allow_ranged_hazard_fallback = False
@@ -4305,7 +4309,7 @@ class NavigateTask(BotTask):
                   "learned_plan", "_route_threat_maps", "_threat_fallback",
                   "hazard_fallback_taken", "_tiers_failed_at",
                   "_deferred", "_variety_done", "_exclusion_verdict",
-                  "_avoided_maps")
+                  "_avoided_maps", "_open_later")
     # An essential or critical trip's plan the worker has not started after
     # this long (a job that never reaches planner.serve_urgent, or hangs) is
     # planned on the loop after all: a stall beats a survival trip that
@@ -4781,6 +4785,7 @@ class NavigateTask(BotTask):
             self._offer = dialogue_edges.dialogue_offer(client, self.graph)
         self._plan_client, self._crossed, self._bounded = client, (), ()
         self._avoided_maps = None
+        self._open_later = None
         learned = learned_route_costs(client)
         try:
             route = self._plan_tiers(client, origin=origin)
@@ -7159,13 +7164,18 @@ class NavigateTask(BotTask):
         if pending == "staging":
             self._care_staging_started(client)
 
+    def _may_open_later(self) -> bool:
+        """Whether her last plan left out exits for a while, or hazards with
+        no fallback over them."""
+        return bool(self._excluded_edges or (
+            self._avoided_maps and not self.allow_ranged_hazard_fallback))
+
     def _for_now(self, error: str) -> str:
         """``error``, saying so when exits she leaves out for a while, or
-        hazards she would cross when stronger, may be why no route was
-        found (agenda.way_shut)."""
-        if (error.startswith("no component route from") and (
-                self._excluded_edges or
-                (self._avoided_maps and not self.allow_ranged_hazard_fallback))):
+        hazards she would cross when stronger, are why no route was found,
+        or may be when that was not asked (agenda.way_shut)."""
+        if (error.startswith("no component route from") and
+                self._may_open_later() and self._open_later is not False):
             return error.replace("route from", "route for now from", 1)
         return error
 
@@ -15502,6 +15512,12 @@ def _plan_on_copy(twin: "NavigateTask", proxy: Any, *, vary: bool = False) -> tu
                                        twin._exclusion_reopening(proxy))
         except ValueError:
             twin._exclusion_verdict = None
+    if (error is not None and planner.worker_generation() is not None and
+            str(error).startswith("no component route from") and twin._may_open_later()):
+        try:
+            twin._open_later = twin.graph_route_open(proxy, set())
+        except ValueError:
+            twin._open_later = None
     return route, error, {name: getattr(twin, name)
                           for name in NavigateTask.PLAN_STATE}
 
