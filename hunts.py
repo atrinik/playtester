@@ -23,17 +23,26 @@ import time
 from dataclasses import dataclass
 from typing import Any, Callable, Iterable
 
-from . import constants as c
+from . import builds, constants as c
 from .model import MapObject, body_gap, body_squares
 from .navigation import (NavigateThenTask, _ArriveTask, optional_trip)
 from .tasks import (SERVER_TICK_SECONDS, BotTask, ConeShot, FarmTask, SafetyPolicy,
-                    TaskStatus, movement_ack_timeout, ray_split, tiled_neighbours,
+                    TaskStatus, ray_split, tiled_neighbours,
                     area_caster_identities)
 
 log = logging.getLogger(__name__)
 
 RACE = "dragon"
 SPELL = "magic bullet"
+# Five bullets for one cast, once she knows it. Its timer holds her other
+# spells and her rod for eleven seconds, so she leaves at once. The five start
+# within 0.6 s, each aimed only if she still sees the dragon then: the last
+# may miss when a rock hides it on her way out. Waiting in its sight would cost
+# more. Those in the air fly on without her.
+SWARM, SWARM_WIZARDRY = "bullet swarm", 65
+# All but the last start beside her: a step this many eighths of a turn off
+# the FIRE direction, and one step back (types/swarm_spell.c).
+SWARM_STARTS = {1: (-3, -2, -1, 0, 0, 0, 1, 2, 3), 0: (-3, -2, -2, -1, 0, 0, 1, 2, 2, 3)}
 # The squares she shoots from: outside a cone's reach (5), within sight.
 NEAR, FAR = 6, 7
 STEPS = 8
@@ -207,7 +216,10 @@ class HuntTask(BotTask):
     CASTS = 2                       # with mana for at least so many
     FRUITLESS = 3
     NO_SHOT_SECONDS = 60.0
+    LANDED_SECONDS = 3.0            # a swarm's last bullet has hit by then
     EMPTY_SECONDS = 3.0
+    # A step not taken is sent again after this; her timer holds no step.
+    STEP_SECONDS = 1.5
     # On the way out she moves this often, or gives the hunt up.
     STUCK_SECONDS = 6.0
     # A stranger this near ends the visit, awake or not.
@@ -240,6 +252,7 @@ class HuntTask(BotTask):
         self._fruitless = 0
         self._shot_at = 0.0
         self._empty_since: float | None = None
+        self._swarmed = False       # her swarm of this visit is away
         self._first: dict[int, tuple] = {}
         self._sent: tuple[tuple, float] | None = None
         self._stood: tuple[tuple, float] | None = None
@@ -291,7 +304,7 @@ class HuntTask(BotTask):
         """One step towards ``goal`` on this map; False with no way."""
         path, *here = place = self._here(client)
         if self._sent is not None and self._sent[0] == place and (
-                now - self._sent[1] < movement_ack_timeout(client)):
+                now - self._sent[1] < self.STEP_SECONDS):
             return True
         m = client.state.map
         taken = {(m.world_x + bx - m.width // 2, m.world_y + by - m.height // 2)
@@ -383,10 +396,10 @@ class HuntTask(BotTask):
                 return True
         return False
 
-    def _settle_visit(self, client: Any, now: float) -> None:
-        """She is outside again: what that visit brought and cost."""
-        self._inside_since, self._out_since = None, now
-        self.leaving, self._sent = "", None
+    def _settle_visit(self, client: Any) -> None:
+        """She was outside for a while, her last bullets landed: what that
+        visit brought and cost."""
+        self._inside_since = None
         lost = max(0, self._entered[1] - self._least)
         self.tally["lost"] += lost
         self.tally["most"] = max(self.tally["most"], lost)
@@ -403,18 +416,24 @@ class HuntTask(BotTask):
                 self.trouble = f"{self.FRUITLESS} visits in a row did not hurt it"
 
     async def _outside(self, client: Any, now: float) -> None:
-        if self._inside_since is not None:
-            self._settle_visit(client, now)
-        if self.result or self.trouble:
-            self._end(client, self.trouble)
-            return
         seen = self._creatures(client)
         weak = self._far_below(client, seen)
-        if any(gap <= self.CLOSE and obj.target_id not in weak for _, _, obj, gap in seen):
+        company = any(gap <= self.CLOSE and obj.target_id not in weak
+                      for _, _, obj, gap in seen)
+        if self._inside_since is not None:
+            if self._out_since < self._inside_since:
+                self._out_since, self.leaving, self._sent = now, "", None
+            if (company or not self._swarmed or self._killed(client) or
+                    now - self._out_since >= self.LANDED_SECONDS):
+                self._settle_visit(client)
+        if self._inside_since is None and (self.result or self.trouble):
+            self._end(client, self.trouble)
+            return
+        if company:
             # The walk home defends her; standing here nothing would.
             self._end(client, "something hostile was at the door")
             return
-        if now - self._at_door > self.DOOR_SECONDS:
+        if self._inside_since is None and now - self._at_door > self.DOOR_SECONDS:
             self._end(client, "a quarter of an hour at its door was not enough")
             return
         # She stands still: the cave outside is full of other exits.
@@ -446,9 +465,12 @@ class HuntTask(BotTask):
                     wanted, self.HEALTHY * int(stats.get("maxsp", 0) or 0)))
 
     def _spell(self, client: Any) -> Any:
-        return next((item for item in client.state.inventory
-                     if item.item_type == c.TYPE_SPELL and
-                     item.name.casefold() == SPELL), None)
+        known = {item.name.casefold(): item for item in client.state.inventory
+                 if item.item_type == c.TYPE_SPELL}
+        if (SWARM in known and
+                builds.skill_level(client.state, "wizardry spells") >= SWARM_WIZARDRY):
+            return known[SWARM]
+        return known.get(SPELL)
 
     def _leave_reason(self, client: Any, now: float, seen: list,
                       target: tuple | None) -> str:
@@ -459,6 +481,8 @@ class HuntTask(BotTask):
             return self.result
         if share <= self.task.safety.flee_below:
             return "she was hurt"
+        if self._swarmed:
+            return "her swarm is away"
         at_square = self._here(client)[1:] == self.door.square
         for x, y, obj, gap in seen:
             awake = self._awake(client, x, y, obj)
@@ -488,7 +512,7 @@ class HuntTask(BotTask):
             self._entered = time.time(), int(client.state.stats.get("hp", 0) or 0)
             self._least = self._entered[1]
             self._first, self._sent, self._stood = {}, None, None
-            self._empty_since = None
+            self._empty_since, self._swarmed = None, False
             self.tally["visits"] += 1
         self._weak = self._far_below(client, seen)
         target = self._target(client, seen)
@@ -528,14 +552,38 @@ class HuntTask(BotTask):
         if await self.task.safety.enforce(client, top_up=False):
             await self._shoot(client, target, now)
 
+    def _swarm_direction(self, client: Any, target: tuple, direction: int) -> int:
+        """The FIRE direction that lets most of a swarm through: it decides
+        only where the bullets start, and one that starts in a rock is lost.
+        ``direction``, towards the target, wins a tie."""
+        x, y, obj, _ = target
+        m, fighter = client.state.map, self.task
+        here = m.width // 2, m.height // 2
+
+        def share(way: int) -> float:
+            back, starts = c.DIRECTION_DELTAS[way], SWARM_STARTS[way & 1]
+            clear = 0
+            for turn in starts:
+                step = c.DIRECTION_DELTAS[(way + turn - 1) % 8 + 1]
+                offset = step[0] - back[0], step[1] - back[1]
+                clear += (not fighter._ray_blocked_by_terrain(client, here, offset) and
+                          fighter.bullet_ray_clear(client, x, y, obj.target_id, origin=(
+                              here[0] + offset[0], here[1] + offset[1])))
+            return clear / len(starts)
+
+        return max(c.DIRECTION_DELTAS, key=lambda way: (share(way), way == direction))
+
     async def _shoot(self, client: Any, target: tuple, now: float) -> None:
         x, y, obj, gap = target
         spell, fighter = self._spell(client), self.task
         if not fighter.cast_timer_ready(client, now):
             return
-        direction = fighter.aimed_fire_direction(client, spell, x, y, obj.target_id)
-        if direction is None:
+        m, swarm = client.state.map, spell.name.casefold() == SWARM
+        if not fighter.bullet_ray_clear(client, x, y, obj.target_id):
             return
+        direction = fighter._attack_direction(m.width // 2, m.height // 2, x, y)
+        if swarm:
+            direction = self._swarm_direction(client, target, direction)
         if await fighter.send_cone_cast(client, spell, ConeShot(
                 target_id=obj.target_id, x=x, y=y, direction=direction, distance=gap,
                 ring=gap, aligned=False, covered=(obj.target_id,), hits=1, bystanders=0)):
@@ -543,4 +591,6 @@ class HuntTask(BotTask):
             fighter._cone_effect = None
             self._shot_at = now
             self.tally["bolts"] += 1
-            client.record_action("lone-bolt", f"{self.door.named} at {gap}")
+            self._swarmed = swarm
+            client.record_action("lone-bolt", (
+                f"{self.door.named} at {gap}" + (", a swarm" if swarm else "")))

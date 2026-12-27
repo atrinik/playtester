@@ -203,6 +203,140 @@ class HuntTests(unittest.TestCase):
         self.assertEqual(self.did("hunt-leave"), ["killed it"])
         self.assertIn("killed it; 6 bolts in 1 visits, 0 HP lost", self.did("hunt-end")[0])
 
+    def learn_the_swarm(self, wizardry=70):
+        self.client.state.place_item(Item(2, item_type=c.TYPE_SPELL, name="bullet swarm", extra={
+            "cost": 43, "flags": c.SPELL_DESC_DIRECTION}), 7)
+        self.client.state.place_item(Item(3, item_type=c.TYPE_SKILL, name="wizardry spells",
+                                          extra={"level": wizardry}), 7)
+        self.landing, self.tags = [], []
+
+        async def fire(direction, tag):
+            self.tags.append(tag)
+            self.client.state.stats["sp"] -= 43
+            self.client.state.stat_observed_at["action_time"] = self.now + 0.1
+            self.client.state.stats["action_time"] = 87 / 8
+            self.landing.append(self.now + 1.5)
+        self.client.fire = fire
+
+        def land():
+            if self.landing and self.now >= self.landing[0]:
+                self.landing.pop(0)
+                self.dragon["hp"] -= 575
+                self.say("You hit red wyrm for 115 (0) with weapon magic.")
+                if self.dragon["hp"] <= 0:
+                    self.say("You killed red wyrm with magic bullet.")
+        return land
+
+    def test_a_swarm_is_one_cast_a_visit_and_lands_without_her(self):
+        land, away = self.learn_the_swarm(), []
+
+        def each():
+            land()
+            away.append((self.at[0], bool(self.landing)))
+        self.run_for(120, each)
+        self.assertEqual(self.task.result, "killed it")
+        self.assertEqual(self.tags, [2, 2])
+        self.assertEqual((self.task.tally["bolts"], self.task.tally["visits"],
+                          self.task.tally["hurt"]), (2, 2, 2))
+        self.assertEqual(self.did("hunt-leave"), ["her swarm is away"] * 2)
+        self.assertEqual(self.did("cast-dropped"), [])          # its long timer is its own
+        self.assertIn((CAVE, True), away)                       # she did not wait for it
+        self.assertEqual(self.did("lone-bolt")[0], "red wyrm at 7, a swarm")
+
+    def test_a_swarm_that_never_lands_is_a_visit_for_nothing(self):
+        self.learn_the_swarm()
+        self.run_for(200)
+        self.assertEqual(self.task.error, "3 visits in a row did not hurt it")
+        self.assertEqual(self.task.tally["visits"], 3)
+
+    def test_company_at_the_door_while_the_swarm_flies(self):
+        land = self.learn_the_swarm()
+        self.dragon["hp"] = 100
+        real = self.put
+
+        def put(path, x, y):
+            real(path, x, y)
+            if path == ISLE and self.tags:
+                self.client.state.stats["hp"] = 700
+            if path == CAVE and self.tags:
+                self.client.state.map.tile(9, 8).objects[5] = MapObject(
+                    5, 1, 0, 0, name="red wyrm", target_id=70, quick_pos=SHAPE)
+        self.put = put
+        self.run_for(60, land)
+        self.assertEqual(self.task.status, TaskStatus.FAILED)
+        self.assertEqual(self.task.error, "something hostile was at the door")
+        self.assertEqual(self.task.tally["visits"], 1)
+        # What the visit cost is still told.
+        self.assertIn("42 HP lost", self.did("hunt-end")[0])
+
+    def test_a_lost_step_out_is_sent_again_despite_the_long_timer(self):
+        land, real, sent = self.learn_the_swarm(), self.client.move, []
+
+        async def move(direction, run=False):
+            if self.tags:
+                sent.append(self.now)
+                if len(sent) == 1:
+                    return              # someone stepped into her way
+            await real(direction, run)
+        self.client.move = move
+        self.run_for(20, land)
+        self.assertLessEqual(sent[1] - sent[0], 2.0)
+
+    def test_the_door_limit_waits_for_the_swarm(self):
+        land = self.learn_the_swarm()
+        self.dragon["hp"] = 100
+
+        def each():
+            if self.tags and self.at[0] == CAVE:
+                self.task._at_door = float("-inf")
+                land()
+        real = self.client.fire
+
+        async def fire(direction, tag):
+            await real(direction, tag)
+            self.landing[-1] = self.now + 3
+        self.client.fire = fire
+        self.run_for(60, each)
+        self.assertEqual((self.task.status, self.task.result),
+                         (TaskStatus.COMPLETE, "killed it"))
+
+    def test_a_swarm_starts_where_no_rock_is(self):
+        # At one real door most bullets would start in the rocks behind her,
+        # were it sent towards the target.
+        self.learn_the_swarm()
+        self.put(ISLE, 5, 10)
+        target = self.task._target(self.client, self.task._creatures(self.client))
+        toward = self.task.task._attack_direction(8, 8, *target[:2])
+        self.task.task.walk_terrain_lent = self.task._lend(self.client)
+        self.assertEqual(self.task._swarm_direction(self.client, target, toward), toward)
+        node = self.graph.nodes[ISLE]
+        dx, dy = c.DIRECTION_DELTAS[toward]
+        rocks = {(5 + sx - dx, 10 + sy - dy) for sx, sy in c.DIRECTION_DELTAS.values()
+                 if (sx, sy) != (dx, dy)} - {(5, 10)}
+        node.blocked = set(node.blocked) | rocks
+        self.task._terrain = None
+        self.task.task.walk_terrain_lent = self.task._lend(self.client)
+        # The starts alone, whatever flies from them.
+        with mock.patch.object(type(self.task.task), "bullet_ray_clear", lambda *_, **__: True):
+            chosen = self.task._swarm_direction(self.client, target, toward)
+        self.assertNotEqual(chosen, toward)
+
+    def test_the_swarm_goes_the_chosen_way(self):
+        land, sent = self.learn_the_swarm(), []
+        real = self.client.fire
+
+        async def fire(direction, tag):
+            sent.append(direction)
+            await real(direction, tag)
+        self.client.fire = fire
+        with mock.patch.object(HuntTask, "_swarm_direction", lambda *_: 7):
+            self.run_for(20, land)
+        self.assertEqual(sent[0], 7)
+
+    def test_without_the_wizardry_she_stays_with_her_bullet(self):
+        self.learn_the_swarm(wizardry=64)
+        self.assertEqual(self.task._spell(self.client).name, "magic bullet")
+
     def test_past_a_sleeping_one_she_goes_on_to_her_square(self):
         # She may land nearer to it than its breath reaches.
         self.task.door = self.door = dataclasses.replace(self.door, square=(6, 13))
@@ -324,8 +458,8 @@ class HuntTests(unittest.TestCase):
         self.assertEqual((self.task.result, self.task.tally["visits"]), ("killed it", 1))
 
     def test_a_minute_without_a_clear_shot_ends_it_outside(self):
-        with mock.patch.object(type(self.task.task), "aimed_fire_direction",
-                               lambda *_: None):
+        with mock.patch.object(type(self.task.task), "bullet_ray_clear",
+                               lambda *_: False):
             self.run_for(59)
             self.assertEqual(self.did("hunt-leave"), [])
             self.run_for(10)
