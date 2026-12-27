@@ -15515,6 +15515,7 @@ def _plan_on_copy(twin: "NavigateTask", proxy: Any, *, vary: bool = False) -> tu
     if (error is not None and planner.worker_generation() is not None and
             str(error).startswith("no component route from") and twin._may_open_later()):
         try:
+            _between_searches(proxy)
             twin._open_later = twin.graph_route_open(proxy, set())
         except ValueError:
             twin._open_later = None
