@@ -9069,7 +9069,7 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         wand.flags |= c.ITEM_APPLIED
         self.assertTrue(asyncio.run(task.emergency_recall(
             client, ratio=0.30, nearby_count=1, hostile_contact=True)))
-        self.assertEqual(client.fired, [(0, 0)])
+        self.assertEqual(client.fired, [(0, 77)])
         self.assertEqual(task._emergency_recall_origin, "/test")
 
     def test_loadout_upkeep_leaves_a_readied_recall_wand_until_it_fires(self):
@@ -9102,7 +9102,7 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertTrue(wand.flags & c.ITEM_APPLIED)
         self.assertTrue(asyncio.run(task.emergency_recall(
             client, ratio=0.30, nearby_count=1, hostile_contact=True)))
-        self.assertEqual(client.fired, [(0, 0)])
+        self.assertEqual(client.fired, [(0, 77)])
         # A stale apply never keeps the wand readied.
         client, task, wand = readied()
         task._emergency_recall_apply_at -= task.RECALL_APPLY_WINDOW_SECONDS + 1
@@ -12797,12 +12797,12 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         task = FarmTask(zone="/test")
         self.assertTrue(asyncio.run(task.emergency_recall(
             client, ratio=0.30, nearby_count=1, hostile_contact=True)))
-        self.assertEqual(client.fired, [(0, 0)])
+        self.assertEqual(client.fired, [(0, 77)])
         client.state.messages.append(
             (time.time() + 0.1, 2, "ffffff", "The wand says poof."))
         self.assertTrue(asyncio.run(task.emergency_recall(
             client, ratio=0.30, nearby_count=1, hostile_contact=True)))
-        self.assertEqual(client.fired, [(0, 0), (0, 71)])
+        self.assertEqual(client.fired, [(0, 77), (0, 71)])
         self.assertIn("recall-wand-empty",
                       [action for action, _ in client.recorded])
 
@@ -20667,7 +20667,7 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         client.state.items[22].flags |= c.ITEM_APPLIED
         client.state.equipment[c.EQUIP_WEAPON_RANGED] = 22
         asyncio.run(task.tick(client))
-        self.assertEqual(client.fires, [(0, 0)])
+        self.assertEqual(client.fires, [(0, 22)])
         client.state.items[20].quality = 80
         asyncio.run(task.tick(client))
         self.assertEqual(client.applied, [22, 21])
@@ -30713,7 +30713,7 @@ class AnalyzerFarmSelectionTests(RouteDeathReachIsolation, unittest.TestCase):
         wand.flags |= c.ITEM_APPLIED
         client.state.stats["hp"] = 200
         self.assertTrue(asyncio.run(circuit._transit_emergency_recall(client, farm)))
-        self.assertEqual(client.fired, [(0, 0)])
+        self.assertEqual(client.fired, [(0, 77)])
         # It counts once the server says the recall force is building.
         self.assertNotIn("emergency-recall",
                          [entry["action"] for entry in client.decision_history])
@@ -30731,7 +30731,7 @@ class AnalyzerFarmSelectionTests(RouteDeathReachIsolation, unittest.TestCase):
         client.state.messages.clear()
         self.assertFalse(asyncio.run(
             fresh._transit_emergency_recall(client, fresh.child.task)))
-        self.assertEqual(client.fired, [(0, 0)])
+        self.assertEqual(client.fired, [(0, 77)])
         # The circuit's own transit tick asks it before healing or fleeing.
         client.state.messages.extend(saved)
         wand.flags &= ~c.ITEM_APPLIED
@@ -30752,7 +30752,7 @@ class AnalyzerFarmSelectionTests(RouteDeathReachIsolation, unittest.TestCase):
         circuit = self.circuit(client, trees)
         farm = circuit.child.task
         self.assertTrue(asyncio.run(circuit._transit_emergency_recall(client, farm)))
-        self.assertEqual(client.fired, [(0, 0)])
+        self.assertEqual(client.fired, [(0, 77)])
         client.state.add_message(
             0, "ffffff", "You feel a force starting to build up inside you.")
         # Crossing a seam while the force builds, still hurt and in contact:
@@ -30763,7 +30763,7 @@ class AnalyzerFarmSelectionTests(RouteDeathReachIsolation, unittest.TestCase):
         # landed at the savebed, the hits still inside the contact window:
         client.state.map.path = self.RESPAWN[0]
         self.assertFalse(asyncio.run(circuit._transit_emergency_recall(client, farm)))
-        self.assertEqual(client.fired, [(0, 0)])
+        self.assertEqual(client.fired, [(0, 77)])
         self.assertEqual([entry["action"] for entry in client.decision_history
                           if entry["action"] == "emergency-recall"],
                          ["emergency-recall"])
@@ -30773,7 +30773,7 @@ class AnalyzerFarmSelectionTests(RouteDeathReachIsolation, unittest.TestCase):
         client.state.add_message(2, "ff0000",
                                  "brown cave pudding hit you for 40 (-40) acid damage.")
         self.assertTrue(asyncio.run(circuit._transit_emergency_recall(client, farm)))
-        self.assertEqual(client.fired, [(0, 0), (0, 0)])
+        self.assertEqual(client.fired, [(0, 77), (0, 77)])
 
     def test_transit_recall_works_on_an_outdoor_savebed_map_away_from_the_bed(self):
         client, trees, wand = self.recall_client()
@@ -30835,7 +30835,7 @@ class AnalyzerFarmSelectionTests(RouteDeathReachIsolation, unittest.TestCase):
         # The swing has recovered: the next tick fires.
         client.state.stats["action_time"] = 0
         self.assertTrue(asyncio.run(circuit._transit_emergency_recall(client, farm)))
-        self.assertEqual(client.fired, [(0, 0)])
+        self.assertEqual(client.fired, [(0, 77)])
         # Until the server answers, nothing clears it from the server's
         # buffer (live, 2026-12-26); her heals go on.
         self.assertFalse(asyncio.run(circuit._transit_emergency_recall(client, farm)))
@@ -30892,7 +30892,7 @@ class AnalyzerFarmSelectionTests(RouteDeathReachIsolation, unittest.TestCase):
         # The timer clears: the recall fires at once and is confirmed.
         client.state.stats["action_time"] = 0
         self.assertTrue(asyncio.run(circuit._transit_emergency_recall(client, farm)))
-        self.assertEqual(client.fired, [(0, 0)])
+        self.assertEqual(client.fired, [(0, 77)])
         self.assertFalse(recall_waiting(client))
         client.state.add_message(0, "ffffff", self.BUILDING)
         self.assertFalse(asyncio.run(circuit._transit_emergency_recall(client, farm)))
@@ -30907,7 +30907,7 @@ class AnalyzerFarmSelectionTests(RouteDeathReachIsolation, unittest.TestCase):
         farm = FarmTask()
         client.state.stats["action_time"] = 1.0
         client.state.stat_observed_at["action_time"] = 1000.0
-        for now, fired in ((1001.05, []), (1001.2, [(0, 0)])):
+        for now, fired in ((1001.05, []), (1001.2, [(0, 77)])):
             with patch("atrinik_bot.tasks.time.monotonic", return_value=now):
                 self.assertEqual(asyncio.run(farm._fire_when_recovered(client, wand)),
                                  bool(fired))
@@ -30945,19 +30945,19 @@ class AnalyzerFarmSelectionTests(RouteDeathReachIsolation, unittest.TestCase):
         circuit = self.circuit(client, trees)
         farm = circuit.child.task
         self.assertTrue(asyncio.run(circuit._transit_emergency_recall(client, farm)))
-        self.assertEqual(client.fired, [(0, 0)])
+        self.assertEqual(client.fired, [(0, 77)])
         # Awaiting the answer, she keeps retreating and fires nothing more.
         self.assertFalse(asyncio.run(circuit._transit_emergency_recall(client, farm)))
-        self.assertEqual(client.fired, [(0, 0)])
+        self.assertEqual(client.fired, [(0, 77)])
         # No answer: dropped, and fired again on this tick, not in 30 s,
         # though not while the timer her last fire set still runs.
         farm._emergency_recall_sent_at -= FarmTask.RECALL_CONFIRM_SECONDS + 0.1
         client.state.stats["action_time"] = 0.5
         self.assertFalse(asyncio.run(circuit._transit_emergency_recall(client, farm)))
-        self.assertEqual(client.fired, [(0, 0)])
+        self.assertEqual(client.fired, [(0, 77)])
         client.state.stats["action_time"] = 0
         self.assertTrue(asyncio.run(circuit._transit_emergency_recall(client, farm)))
-        self.assertEqual(client.fired, [(0, 0), (0, 0)])
+        self.assertEqual(client.fired, [(0, 77), (0, 77)])
         actions = [entry["action"] for entry in client.decision_history]
         self.assertIn("emergency-recall-dropped", actions)
         self.assertNotIn("emergency-recall", actions)
@@ -30987,13 +30987,13 @@ class AnalyzerFarmSelectionTests(RouteDeathReachIsolation, unittest.TestCase):
         for _ in range(3):
             client.state.map.world_x += 1
             self.assertFalse(asyncio.run(circuit._transit_emergency_recall(client, farm)))
-        self.assertEqual(client.fired, [(0, 0)])
+        self.assertEqual(client.fired, [(0, 77)])
         self.assertIn("emergency-recall-dropped",
                       [entry["action"] for entry in client.decision_history])
         # On another map the same wand fires again.
         client.state.map.path = self.UC + "0_1"
         self.assertTrue(asyncio.run(circuit._transit_emergency_recall(client, farm)))
-        self.assertEqual(client.fired, [(0, 0), (0, 0)])
+        self.assertEqual(client.fired, [(0, 77), (0, 77)])
 
     def test_an_uncharged_rod_gives_way_until_it_recharges(self):
         from .tasks import FarmTask
@@ -31005,7 +31005,7 @@ class AnalyzerFarmSelectionTests(RouteDeathReachIsolation, unittest.TestCase):
         circuit = self.circuit(client, trees)
         farm = circuit.child.task
         self.assertTrue(asyncio.run(circuit._transit_emergency_recall(client, farm)))
-        self.assertEqual(client.fired, [(0, 0)])
+        self.assertEqual(client.fired, [(0, 78)])
         client.state.add_message(
             0, "ffffff",
             "The rod of word of recall whines for a while, but nothing happens.")
@@ -31240,7 +31240,7 @@ class AnalyzerFarmSelectionTests(RouteDeathReachIsolation, unittest.TestCase):
         client.state.add_message(2, "ff0000",
                                  "orc berserker hit you for 60 (-60) physical damage.")
         asyncio.run(circuit.tick(client))
-        self.assertEqual(fired, [(0, 0)])
+        self.assertEqual(fired, [(0, 77)])
         client.state.add_message(0, "ffffff", self.BUILDING)
         asyncio.run(circuit.tick(client))
         self.assertIn("emergency-recall",
@@ -32273,7 +32273,7 @@ class AnalyzerFarmSelectionTests(RouteDeathReachIsolation, unittest.TestCase):
         previous = circuit.child.task
         self.assertTrue(asyncio.run(previous.emergency_recall(
             client, ratio=0.30, nearby_count=1, hostile_contact=True)))
-        self.assertEqual(fired, [(0, 0)])
+        self.assertEqual(fired, [(0, 77)])
         # An earlier recall's decision triggers the circuit's adaptation and
         # child rebuild before the server reports that the wand was empty.
         client.decision_history.append({
@@ -32285,7 +32285,7 @@ class AnalyzerFarmSelectionTests(RouteDeathReachIsolation, unittest.TestCase):
         client.state.add_message(2, "ffffff", "The wand says poof.")
         self.assertTrue(asyncio.run(rebuilt.emergency_recall(
             client, ratio=0.30, nearby_count=1, hostile_contact=True)))
-        self.assertEqual(fired, [(0, 0), (0, 71)])
+        self.assertEqual(fired, [(0, 77), (0, 71)])
         self.assertEqual(wand_charges(client)[77], 0)
         self.assertIn("recall-wand-empty",
                       [entry["action"] for entry in client.decision_history])
@@ -34283,13 +34283,13 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertIs(walk.recall_home, recovery.guard)
         self.assertEqual(applied, [76])
         asyncio.run(recovery.tick(client))
-        self.assertEqual(fired, [(0, 0)])
+        self.assertEqual(fired, [(0, 76)])
         # Answered, then in flight: she holds, with no step and no second
         # fire, and the walk is not planned.
         client.state.add_message(0, "ffffff", self.BUILDING)
         for _ in range(3):
             asyncio.run(recovery.tick(client))
-        self.assertEqual((fired, self.moves), ([(0, 0)], []))
+        self.assertEqual((fired, self.moves), ([(0, 76)], []))
         self.assertIs(recovery._home_walk, walk)
         self.assertEqual(walk.navigation.status, TaskStatus.READY)
         # No emergency: nothing for the failure review, and the recall in
@@ -34297,7 +34297,7 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertNotIn("emergency-recall", self.actions(client))
         self.assertFalse(asyncio.run(recovery.guard.emergency_recall(
             client, ratio=0.05, nearby_count=2, hostile_contact=True)))
-        self.assertEqual(fired, [(0, 0)])
+        self.assertEqual(fired, [(0, 76)])
         # It lands her at her savebed: the walk is done without a step.
         self.place(client, self.HOME)
         asyncio.run(recovery.tick(client))
@@ -34377,7 +34377,7 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
             self.place(client, self.SHOP)
             asyncio.run(recovery.tick(client))
             # Already readied, it fires on the first tick.
-            self.assertEqual((applied, fired), ([], [(0, 0)]))
+            self.assertEqual((applied, fired), ([], [(0, 76)]))
             client.state.add_message(0, "ffffff", answer or self.BUILDING)
             asyncio.run(recovery.tick(client))
             return client, recovery, fired
@@ -34394,7 +34394,7 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
         for _ in range(3):
             walk._recall_home_next_try = 0.0
             asyncio.run(recovery.tick(client))
-        self.assertEqual(fired, [(0, 0)])
+        self.assertEqual(fired, [(0, 76)])
         self.assertNotEqual(self.moves, [])
         # Out of charge: she walks, and the rod gives way to the next
         # emergency source for RECALL_DEVICE_RETRY_SECONDS only.
@@ -34421,7 +34421,7 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
                          (0.0, 0.0))
         self.assertTrue(asyncio.run(guard.emergency_recall(
             client, ratio=0.05, nearby_count=2, hostile_contact=True)))
-        self.assertEqual(fired, [(0, 0), (0, 0)])
+        self.assertEqual(fired, [(0, 76), (0, 76)])
 
     def test_every_other_end_of_a_recall_home_is_a_walk_or_no_trip(self):
         from .tasks import RECALL_HOME, RECALL_HOME_DROPPED, FarmTask
@@ -34525,7 +34525,7 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
         farm._emergency_recall_cast_at -= FarmTask.RECALL_IN_FLIGHT_SECONDS + 1
         self.assertTrue(asyncio.run(farm.emergency_recall(
             client, ratio=0.05, nearby_count=2, hostile_contact=True)))
-        self.assertEqual(fired, [(0, 0), (0, 0)])
+        self.assertEqual(fired, [(0, 76), (0, 76)])
         self.assertEqual(farm._home_recall_at, 0.0)
         self.assertEqual(self.details(client, RECALL_HOME_DROPPED)[-1],
                          "not home within 30 s of the force building")
@@ -34596,7 +34596,7 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertEqual(fired, [])
         client.state.stats["action_time"] = 0
         asyncio.run(walk.tick(client))
-        self.assertEqual(fired, [(0, 0)])
+        self.assertEqual(fired, [(0, 76)])
         client.state.add_message(0, "ffffff", self.BUILDING)
         asyncio.run(walk.tick(client))
         self.assertEqual(walk.status, TaskStatus.RUNNING)
@@ -34616,7 +34616,7 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
         self.place(client, self.SHOP)
         walk = farm_home_walk(built_graph(), client, self.HOME)
         asyncio.run(walk.tick(client))
-        self.assertEqual(fired, [(0, 0)])
+        self.assertEqual(fired, [(0, 76)])
         client.state.add_message(0, "ffffff", self.BUILDING)
         asyncio.run(walk.tick(client))
         self.assertTrue(walk._recall_home_busy)
@@ -34647,7 +34647,7 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
                                        walk.safety.flee_below)
         asyncio.run(walk.tick(client))
         self.assertEqual((defend.await_count, retreat.await_count), (1, 1))
-        self.assertEqual(fired, [(0, 0)])
+        self.assertEqual(fired, [(0, 76)])
         self.assertTrue(walk._recall_home_busy)
 
     def test_a_walk_resumes_after_a_recall_home_fails_on_the_way(self):
@@ -34669,7 +34669,7 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
         client.recall_device_retry_at.clear()
         walk._recall_home_next_try = 0.0
         asyncio.run(walk.tick(client))
-        self.assertEqual(fired, [(0, 0)])
+        self.assertEqual(fired, [(0, 76)])
         self.moves.clear()
         client.state.add_message(0, "ffffff", "Something blocks your spell.")
         for _ in range(3):
@@ -34680,7 +34680,7 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
         # She walks on, and fires no second recall on this walk.
         self.assertIsNone(walk.recall_home)
         self.assertNotEqual(self.moves, [])
-        self.assertEqual(fired, [(0, 0)])
+        self.assertEqual(fired, [(0, 76)])
 
     def test_no_recall_home_mid_way_through_a_voyage_dialogue(self):
         from .navigation import farm_home_walk
@@ -34800,7 +34800,7 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
         asyncio.run(recovery.tick(client))
         self.assertEqual(applied, [76])
         asyncio.run(recovery.tick(client))
-        self.assertEqual(fired, [(0, 0)])
+        self.assertEqual(fired, [(0, 76)])
         client.state.add_message(0, "ffffff", self.BUILDING)
         asyncio.run(recovery.tick(client))
         self.place(client, self.HOME)
@@ -34846,7 +34846,7 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
             "+ 30 for the recall"])
         self.assertEqual(applied, [76])
         asyncio.run(circuit._tick_running_service(client))
-        self.assertEqual(fired, [(0, 0)])
+        self.assertEqual(fired, [(0, 76)])
         client.state.add_message(0, "ffffff", self.BUILDING)
         asyncio.run(circuit._tick_running_service(client))
         self.assertEqual(self.moves, [])
@@ -35039,7 +35039,7 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertEqual(costs.call_count, 1)
         self.assertEqual(applied, [76])
         asyncio.run(circuit._tick_running_service(client))
-        self.assertEqual(fired, [(0, 0)])
+        self.assertEqual(fired, [(0, 76)])
         client.state.add_message(0, "ffffff", self.BUILDING)
         asyncio.run(circuit._tick_running_service(client))
         self.place(client, self.HOME)
@@ -35192,7 +35192,7 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
         with patch("atrinik_bot.navigation._recall_first_costs",
                    return_value=(900.0, 40.0)):
             asyncio.run(circuit._tick_running_service(client))
-        self.assertEqual(fired, [(0, 0)])
+        self.assertEqual(fired, [(0, 76)])
         client.state.add_message(0, "ffffff", "Something blocks your spell.")
         asyncio.run(circuit._tick_running_service(client))
         self.assertIsNone(trip.recall_first)
@@ -35203,7 +35203,7 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertNotIn(RECALL_HOME_DROPPED, self.actions(client))
         # No second recall on this trip.
         asyncio.run(circuit._tick_running_service(client))
-        self.assertEqual(fired, [(0, 0)])
+        self.assertEqual(fired, [(0, 76)])
 
     def test_a_recall_first_holds_while_compared_and_only_where_armed(self):
         import concurrent.futures
@@ -35379,7 +35379,7 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
         with patch("atrinik_bot.autoplay.farming_unsafe_reason", return_value=""):
             asyncio.run(autoplay.tick(client))
             asyncio.run(autoplay.tick(client))
-            self.assertEqual((applied, fired), ([76], [(0, 0)]))
+            self.assertEqual((applied, fired), ([76], [(0, 76)]))
             client.state.add_message(0, "ffffff", self.BUILDING)
             asyncio.run(autoplay.tick(client))
             self.place(client, self.HOME)
@@ -69266,6 +69266,10 @@ from .test_farm_visits import (FarmedSpotTests, FarmVisitTests,  # noqa: E402,F4
 # Quest purchases, needless armour and empty wands (test_shop_errands.py).
 from .test_shop_errands import (EmptyWandTests, QuestPurchaseTests,  # noqa: E402,F401
                                 StarterArmourTests)
+
+# Whole kills with a short bow, and the recall beside it (test_bow_training.py).
+from .test_bow_training import (BowBuildTests, BowFarmTests,  # noqa: E402,F401
+                                BowStorageTests, RecallWithABowTests)
 
 # Her activity record: samples, events and stall scenes (test_activity.py).
 from .test_activity import (ActivityDoingTests, ActivityEventTests,  # noqa: E402,F401

@@ -856,7 +856,8 @@ class RoutedChoiceTests(ChoiceTestCase):
         listed = builds.choice_options(ratings, choice, warn=lambda r: bool(r.get("warn")),
                                        rated=bool, current="melee")
         self.assertEqual({name: bound for name, bound, _ in listed},
-                         {"melee": "", "aoe": "", "single": "unrated", "bow": "warned-build"})
+                         {"melee": "", "aoe": "", "single": "unrated",
+                          "bow": "unfinished-build"})
         held = builds.choice_options(ratings, choice, warn=lambda r: bool(r.get("warn")),
                                      rated=bool, current="melee", held=True)
         self.assertEqual(dict((n, b) for n, b, _ in held)["aoe"], "build-hold")

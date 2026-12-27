@@ -26,6 +26,7 @@ agree.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from typing import Any, Iterable, Mapping
 
@@ -56,7 +57,7 @@ BUILDS: dict[str, Build] = {
                  "area spell kite (Wizardry)"),
     "single": Build("single", "Single-target caster", "caster", "ranged-kite",
                     "single-target spell kite (Wizardry)"),
-    "bow": Build("bow", "Bow", "bow", "ranged-kite",
+    "bow": Build("bow", "Bow", "bow", "melee",
                  "launcher pull, then her weapon"),
 }
 BUILD_NAMES = tuple(BUILDS)
@@ -127,6 +128,74 @@ def launcher(state: Any) -> tuple[Any, str, int] | None:
                 skill_level(state, best[1]), best[2]):
             best = entry
     return best
+
+
+# Bow training (docs/AUTOPLAY.md, "Bow training"; owner decision,
+# 2026-12-27): on an ordinary farm she makes whole kills with a short bow,
+# for the experience, until this bow archery level.
+BOW_TRAINING_SKILL = "bow archery"
+BOW_TRAINING_UNTIL = 40
+# The arrows she carries for it from her chest.
+BOW_TRAINING_ARROWS = 100
+_SHORT_BOW = re.compile(r"\bshort bow\b", re.I)
+
+
+def _plus(item: Any) -> int:
+    found = re.search(r"\+(\d{1,3})\b", item.name)
+    return int(found.group(1)) if found else 0
+
+
+def _usable(item: Any) -> bool:
+    # A quality of 255 is an unidentified item's (InventoryPolicy.identified).
+    return not item.flags & _BAD and item.quality != 255
+
+
+def training_bow(items: Iterable[Any], level: int) -> Any | None:
+    """The best short bow of ``items`` to train with at this bow archery
+    ``level``: identified, paid for, neither cursed nor damned, and one the
+    server lets her ready (its level against her archery's)."""
+    return max((item for item in items
+                if item.item_type == c.TYPE_BOW and _SHORT_BOW.search(item.name) and
+                _usable(item) and item.required_level <= level),
+               key=lambda item: (_plus(item), item.condition, -item.tag), default=None)
+
+
+def training_arrows(items: Iterable[Any], level: int) -> list[Any]:
+    """The stacks of ``items`` a short bow fires, usable as the bow must
+    be: the readied one first, then the largest."""
+    return sorted((item for item in items
+                   if item.item_type == c.TYPE_ARROW and _usable(item) and
+                   item.required_level <= level and
+                   any(word in item.name.casefold()
+                       for word in AMMO_WORDS[BOW_TRAINING_SKILL])),
+                  key=lambda item: (not item.flags & c.ITEM_APPLIED,
+                                    -max(1, item.quantity), item.tag))
+
+
+def training_level(state: Any) -> int:
+    """Her bow archery level while bow training goes on, else 0 (no such
+    skill, or BOW_TRAINING_UNTIL reached)."""
+    level = skill_level(state, BOW_TRAINING_SKILL)
+    return level if level < BOW_TRAINING_UNTIL else 0
+
+
+def training_kit(state: Any) -> tuple[Any, list[Any]] | None:
+    """The short bow and arrow stacks she carries to train with, or None:
+    training is over, no usable bow, or fewer than MIN_AMMO arrows."""
+    level = training_level(state)
+    if not level:
+        return None
+    bow = training_bow(state.inventory, level)
+    arrows = training_arrows(state.inventory, level)
+    if bow is None or sum(max(1, item.quantity) for item in arrows) < MIN_AMMO:
+        return None
+    return bow, arrows
+
+
+def training_tags(state: Any) -> set[int]:
+    """The tags of the kit she carries (training_kit), or none."""
+    kit = training_kit(state)
+    return {kit[0].tag, *(item.tag for item in kit[1])} if kit else set()
 
 
 def gaps(name: str, state: Any, spell_levels: Mapping[str, int]) -> list[str]:
@@ -263,7 +332,9 @@ def choose(state: Any, spot: str, ratings: Mapping[str, Mapping[str, Any] | None
     warn and it is SWITCH_SAFETY_GAIN safer: at once) or
     earns SWITCH_XP_GAIN more (not while ``held``, HOLD_SECONDS since she
     took it up). Unrated, she keeps ``current``
-    while she can field it, else melee (her default plan).
+    while she can field it, else melee (her default plan). Auto never picks
+    the bow build, whose routine only pulls with it: she carries a bow and
+    arrows for bow training (training_kit), not to field it.
     """
     missing = {name: gaps(name, state, spell_levels) for name in BUILD_NAMES}
     missing = {name: reasons for name, reasons in missing.items() if reasons}
@@ -274,6 +345,9 @@ def choose(state: Any, spot: str, ratings: Mapping[str, Mapping[str, Any] | None
         return None
     if chosen != AUTO and chosen not in missing:
         return Choice(chosen, chosen, "operator's choice", missing, False, wanted)
+    ready = [name for name in ready if name != "bow"]
+    if not ready:
+        return None
     scored = {name: ratings.get(name) for name in ready
               if ratings.get(name) and rated(ratings.get(name))}
 
@@ -322,8 +396,9 @@ def choice_options(ratings: Mapping[str, Mapping[str, Any] | None], choice: Choi
     """The builds a model may pick among on auto (choices.py), as (name,
     bound, facts): ``choose``'s pick always, every other build she can
     field that the analyzer rated without a warning unless ``held`` (then
-    bound "build-hold", as choose holds), and the rest bound "warned-build"
-    or "unrated". On the operator's choice, or with no pick, none: the
+    bound "build-hold", as choose holds), the bow build bound
+    "unfinished-build" (choose), and the rest bound "warned-build" or
+    "unrated". On the operator's choice, or with no pick, none: the
     operator's choice is never routed."""
     if choice is None or choice.chosen != AUTO:
         return []
@@ -342,6 +417,8 @@ def choice_options(ratings: Mapping[str, Mapping[str, Any] | None], choice: Choi
                          warning=warned)
         if name == choice.build:
             bound = ""
+        elif name == "bow":
+            bound = "unfinished-build"
         elif not scored:
             bound = "unrated"
         elif warned:

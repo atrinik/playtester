@@ -16813,6 +16813,8 @@ class FarmCircuitTask(BotTask):
         # level she has since reached, or a new name (identified), lets it
         # come back.
         self._deposited_tags: dict[int, tuple[int, str]] = {}
+        # The most a chest visit takes of a stack (_chest_wants).
+        self._chest_most: dict[int, int] = {}
         # The identify fetch's backoff after it failed (on ``clock``).
         self._identify_fetch_retry_at = 0.0
         # The running storage trip's deposit (its sent items are
@@ -17905,7 +17907,10 @@ class FarmCircuitTask(BotTask):
         """
         if (not self.analyzer_driven or self.child is None or
                 self._objective not in self.UNDERPERFORMING_OBJECTIVES or
-                client.state.map.path != self.child.navigation.destination):
+                client.state.map.path != self.child.navigation.destination or
+                farm.bow_training_now()):
+            # A training kill with her bow is slow on purpose: its time is
+            # no measure of the spot.
             self._yield_at = None
             return False
         now = self.clock()
@@ -19056,6 +19061,20 @@ class FarmCircuitTask(BotTask):
             self._end_visit(
                 client, "swept" if farm.patrol_swept() else "quiet")
 
+    def _trains_bow(self) -> bool:
+        """Whether bow training may go on in this circuit: her weapon's
+        build, chosen by herself, with no spell in training."""
+        return (self._auto_combat_build and self._build_name == "melee" and
+                not self.combat_spell)
+
+    def _bow_spot_safe(self, client: AtrinikClient) -> bool:
+        """Whether her spot passes the encounter limits rated with her bow
+        and without her shield (farm_analyzer.build_profile, "bow"); not
+        rated, no."""
+        rate = getattr(getattr(client, "farm_analyzer", None), "spot_ratings", None)
+        rating = (rate(self.spot) if callable(rate) else {}).get("bow")
+        return bool(rating) and farm_analyzer_plan.encounter_cleared(rating)
+
     def _farm_trip(self, zone: str, target: str, *,
                    hunt: tuple[KeyCarrier, str] | None = None,
                    rating: dict | None = None) -> NavigateThenTask:
@@ -19098,6 +19117,9 @@ class FarmCircuitTask(BotTask):
         farm.fielded_caster = bool(self._build_spell)
         if hunt is None:
             self._child_build = (self._build_name, self._build_spell)
+        if hunt is None and rating is None and self._trains_bow():
+            # Bow training, on her own spot only (FarmTask.bow_training_shot).
+            farm.bow_spot_safe = self._bow_spot_safe
         if self._auto_combat_build and self._build_name != "melee":
             farm.gear_style_override = builds.BUILDS[self._build_name].gear_style
         farm._lore_book_attempts = self._lore_book_attempts
@@ -20143,7 +20165,8 @@ class FarmCircuitTask(BotTask):
             name, predicate=lambda item: item.tag in tags, indexer=indexer,
             then_retrieve=RetrieveItemsTask(
                 name, select=self._chest_wants, indexer=indexer,
-                max_weight_ratio=self.STOCK_RETRIEVAL_WEIGHT))
+                max_weight_ratio=self.STOCK_RETRIEVAL_WEIGHT,
+                most=self._chest_most))
         self._storage_deposit = deposit
         task = NavigateThenTask(
             self.graph, self._apartment(client), deposit,
@@ -20514,6 +20537,13 @@ class FarmCircuitTask(BotTask):
         state = client.state
         build = self._build(client)
         active = storage.set_tags(self._owned_sets(client, builds=(build,)))
+        # Her melee and caster sets name a launcher they never fire: she
+        # carries one only for bow training, with its arrows, while that
+        # goes on (builds.training_tags).
+        training = builds.training_tags(state)
+        if build != "bow":
+            active -= {item.tag for item in state.inventory
+                       if item.item_type in (c.TYPE_BOW, c.TYPE_ARROW)}
         junk = {item.tag for item in self._identified_junk(client)}
         recall = self._recall_wands(client)
         kept_wand = recall[0].tag if recall else 0
@@ -20538,6 +20568,7 @@ class FarmCircuitTask(BotTask):
             if (item.flags & (c.ITEM_APPLIED | c.ITEM_UNPAID) or
                     item.tag in sacks or
                     item.tag in junk or item.tag in active or
+                    item.tag in training or
                     item.tag in self._storage_refused or
                     item.tag in (kept_wand, kept_bag) or
                     item.item_type in (c.TYPE_SPELL, c.TYPE_SKILL, c.TYPE_MONEY,
@@ -20602,7 +20633,8 @@ class FarmCircuitTask(BotTask):
             return not changed
         chest = {item.tag for item in contents if not stays(item)}
         sets = self._owned_sets(client, contents, builds=(build,))
-        wants = self._set_upgrades(client, build, sets, chest)
+        # A launcher only for the bow build, or for bow training below.
+        wants = self._set_upgrades(client, build, sets, chest, launchers=build == "bow")
         # Her build's consumables (ammunition, area-spell wands) come too.
         wants.update(item.tag for item in contents
                      if item.tag in chest and self._consumable(client, item) and
@@ -20635,6 +20667,12 @@ class FarmCircuitTask(BotTask):
             item.weight * item.quantity
             for item in (*state.inventory,
                          *(item for item in contents if item.tag in wants)))
+        self._chest_most.clear()
+        if not self._swap_build:
+            kit = self._bow_kit_wants(client, here, room)
+            wants.update(kit)
+            self._chest_most.update(kit)
+            room -= sum(item.weight * kit[item.tag] for item in here if item.tag in kit)
         for items in (*for_sale, junk):
             taken = 0
             for item in items:
@@ -20646,6 +20684,37 @@ class FarmCircuitTask(BotTask):
                     taken += 1
                     room -= weight
         return wants
+
+    def _bow_kit_wants(self, client: AtrinikClient, chest: list[Item],
+                       room: float) -> dict[int, int]:
+        """What bow training takes out of the chest (tag -> number): her best
+        short bow when she carries none she can use, and arrows up to
+        builds.BOW_TRAINING_ARROWS once MIN_AMMO are missing. Nothing unless
+        she then has the whole kit, within ``room`` (under STORE_WEIGHT)."""
+        state = client.state
+        level = builds.training_level(state) if self._trains_bow() else 0
+        if not level:
+            return {}
+        wants: dict[int, int] = {}
+        if builds.training_bow(state.inventory, level) is None:
+            bow = builds.training_bow(chest, level)
+            if bow is None or bow.weight > room:
+                return {}
+            wants[bow.tag] = 1
+            room -= bow.weight
+        carried = sum(max(1, item.quantity)
+                      for item in builds.training_arrows(state.inventory, level))
+        missing = builds.BOW_TRAINING_ARROWS - carried
+        if missing >= builds.MIN_AMMO:
+            for item in builds.training_arrows(chest, level):
+                number = min(missing, max(1, item.quantity),
+                             int(room / item.weight) if item.weight > 0 else missing)
+                if number > 0:
+                    wants[item.tag] = number
+                    carried += number
+                    missing -= number
+                    room -= number * item.weight
+        return wants if carried >= builds.MIN_AMMO else {}
 
     # Applies the unready sequence (open, then close) may take in all,
     # and applies whose flag change the server did not show within
@@ -20698,8 +20767,10 @@ class FarmCircuitTask(BotTask):
         policy = InventoryPolicy(plus_n_effect=live_plus_n_effect(client))
         build = self._build(client)
         for_sale = self._valuable_sale_tags(client)
+        training = builds.training_tags(state)
         return next((item for item in state.inventory
                      if item.tag != bag.tag and item.tag not in self._bag_fill_tried and
+                     item.tag not in training and
                      item.tag not in for_sale and
                      storage.bag_fill(item) and policy.identified(item) and
                      not item.flags & c.ITEM_MAGICAL and
@@ -21645,7 +21716,8 @@ class FarmCircuitTask(BotTask):
         valuable = {item.tag for item in surplus if policy.preserve(item)}
         return self._junk_policy((item.tag for item in surplus),
                                  sell_tags=self._sell_tags(client) | valuable,
-                                 keep_tags=self._best_tags(client),
+                                 keep_tags=(self._best_tags(client) |
+                                            builds.training_tags(client.state)),
                                  plus_n_effect=policy.plus_n_effect)
 
     def _stored_gear(self, client: AtrinikClient) -> list[Item]:
@@ -21729,6 +21801,10 @@ class FarmCircuitTask(BotTask):
 
         # The best of some build is kept for that build's set, never sold.
         best = self._best_tags(client, extra)
+        bow = builds.training_bow((*client.state.inventory, *extra),
+                                  builds.training_level(client.state))
+        if bow is not None and builds.training_level(client.state):
+            best.add(bow.tag)  # Bow training's (builds.training_kit).
         # Anything a formal quest asks for stays; unreadable quest data
         # keeps every magical or quality piece (as _plain_sale_candidates).
         wanted = _quest_wanted_names()

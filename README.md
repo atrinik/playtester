@@ -541,7 +541,9 @@ more XP, an hour's hold; a safer build wins at once). A caster's spell
 damage is her sampled hits, kept in her memory, or before any the server
 formula's estimate; a caster build is rated on a spot only when one bar
 kills a monster there. A build whose profile her real numbers cannot give
-is never rated. A build she cannot
+is never rated. Auto never fields the bow build; she uses a short bow only to
+train archery, one weak monster at a time
+([docs/AUTOPLAY.md](docs/AUTOPLAY.md#bow-training)). A build she cannot
 field falls back with a "Build gap" alert, and a "get this build" errand
 learns the spell it needs from a spell seller (first Firestorm from
 Dunowen) once she can pay it from true surplus (after identifying what

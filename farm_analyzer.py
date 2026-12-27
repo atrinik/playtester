@@ -122,6 +122,10 @@ HEALED_TEXT = re.compile(r"^The spell heals you for (\d{1,9}) hp", re.I)
 # A heal answer this soon after her FIRE of a healing spell is that spell's.
 HEAL_ATTRIBUTION_SECONDS = 2.0
 HEAL_SAMPLES = 30
+# An arrow that reaches its target hits without a roll against its AC (server
+# projectile.c common_object_projectile_hit), so the bow is rated with a
+# to-hit no monster's AC reaches.
+ARROW_WEAPON_CLASS = 1000
 # The analyzer's combat styles (--combat-style) for her two kits.
 MELEE_STYLE = "melee"
 RANGED_KITE_STYLE = "ranged-kite"
@@ -374,6 +378,14 @@ def encounter_passes(spot: dict) -> bool:
     about it (encounter_warning), or it did not rate it (an older
     analyzer, or before the encounter run for this ranking is in)."""
     return not encounter_warning(spot)
+
+
+def encounter_cleared(spot: dict) -> bool:
+    """Whether the encounter model rated a spot and lets her farm it, both of
+    its numbers known: bow training's stricter encounter_passes, where a
+    missing rating is no."""
+    return (encounter_rated(spot) and _number(spot.get("encounter_safety")) is not None and
+            _number(spot.get("worst_pack")) is not None and not encounter_warning(spot))
 
 
 def encounter_deadly(spot: dict) -> bool:
@@ -790,6 +802,36 @@ def healing_rate(state, heal: float, swing: float) -> float:
     return round(rate, 2)
 
 
+def launcher_readied(state) -> bool:
+    ranged = state.items.get(state.equipment.get(c.EQUIP_WEAPON_RANGED, 0))
+    return (ranged is not None and ranged.item_type == c.TYPE_BOW and
+            bool(ranged.flags & c.ITEM_APPLIED))
+
+
+def shield_stats(client):
+    """What the shield she wears adds (equipment.EffectiveStats), or None:
+    no shield, or one whose numbers are unknown."""
+    from .equipment import item_effective_stats
+    state = client.state
+    shield = state.items.get(state.equipment.get(c.EQUIP_SHIELD, 0))
+    if shield is None:
+        return None
+    try:
+        return item_effective_stats(client, shield)
+    except Exception:  # No examine or archetype data.
+        return None
+
+
+def _shifted_protections(protections: tuple[tuple[str, int], ...], shield,
+                         sign: int) -> tuple[tuple[str, int], ...]:
+    values = dict(protections)
+    for name, value in shield.protections:
+        name = name.casefold().replace("_", "").replace(" ", "")
+        # Rounded against her either way.
+        values[name] = max(-100, min(100, math.floor(values.get(name, 0) + sign * value)))
+    return tuple(sorted((name, value) for name, value in values.items() if value))
+
+
 def combat_profile(client, spell_damage: float = 0.0,
                    spell_attack: str = "", heal: float = 0.0, *,
                    cadence: float = 0.0,
@@ -840,6 +882,11 @@ def combat_profile(client, spell_damage: float = 0.0,
         for index, name in enumerate(c.ATTACK_NAMES)
         for value in (state.protections.get(index, 0),)
         if value))
+    if launcher_readied(state) and (shield := shield_stats(client)) is not None:
+        # A readied launcher takes her shield off her sheet (_without_shield):
+        # her ordinary profile keeps it, or each bow kill would rank anew.
+        armour_class += shield.ac
+        protections = _shifted_protections(protections, shield, 1)
     # Training Wizardry, every hit is the spell (kill XP is split by damage
     # share), so it is ranked at that skill's level on spots that send one
     # monster at a time, killing with the spell's damage and mana. Until a
@@ -1053,9 +1100,12 @@ def build_profile(client, build: str, spell: str, base: "CombatProfile",
       range: a 90-degree cone that deep covers about a circle half as
       wide). Whether her bar and crystal kill a spot's monsters is judged
       from its rating (spot_affordable).
-    - bow: her launcher's and its ammunition's examined missile damage and
-      WC (equipment.item_effective_stats), its delay, at her archery
-      skill's level, one monster at a time.
+    - bow: whole kills with the short bow she trains with
+      (builds.training_kit), else with her launcher, standing where she is
+      as in melee: the arrow's damage at her archery level
+      (arrow_get_damage), its to-hit (arrow_get_wc), the launcher's delay
+      and the arrow's, and no shield, which a two-handed launcher takes off
+      (living.c). None while her shield's own numbers are unknown.
     """
     state = client.state
     stats = state.stats
@@ -1108,34 +1158,49 @@ def build_profile(client, build: str, spell: str, base: "CombatProfile",
             damage_estimated=not hits, **inputs)
     if build == "bow":
         from . import builds
-        from .equipment import item_effective_stats
-        found = builds.launcher(state)
-        if found is None:
-            return None
-        bow, skill, _ = found
-        ammo = next((item for item in state.inventory
-                     if item.item_type == c.TYPE_ARROW and
-                     not item.flags & (c.ITEM_CURSED | c.ITEM_DAMNED | c.ITEM_UNPAID) and
-                     any(word in item.name.casefold() for word in builds.AMMO_WORDS[skill])),
-                    None)
+        from .equipment import (ARROW_REFERENCE_DELAY, DAM_BONUS, _table,
+                                item_effective_stats)
+        kit = builds.training_kit(state)
+        if kit is not None:
+            bow, skill, ammo = kit[0], builds.BOW_TRAINING_SKILL, kit[1][0]
+        else:
+            found = builds.launcher(state)
+            if found is None:
+                return None
+            bow, skill, _ = found
+            ammo = next((item for item in state.inventory
+                         if item.item_type == c.TYPE_ARROW and
+                         not item.flags & (c.ITEM_CURSED | c.ITEM_DAMNED | c.ITEM_UNPAID) and
+                         any(word in item.name.casefold()
+                             for word in builds.AMMO_WORDS[skill])), None)
         try:
             launched = item_effective_stats(client, bow)
             fired = item_effective_stats(client, ammo) if ammo is not None else None
         except Exception:  # No examine or archetype data.
             return None
         level = owned_skill_level(state, skill)
-        if launched is None or fired is None or level < 1:
+        if launched is None or fired is None or level < 1 or not launched.delay:
             return None
-        damage = int(launched.missile_dam + fired.missile_dam)
-        delay = float(launched.delay or base.weapon_speed or 0)
-        if damage < 1 or delay <= 0:
+        shield = shield_stats(client)
+        if shield is None and state.items.get(state.equipment.get(c.EQUIP_SHIELD, 0)) is not None:
+            return None
+        # LEVEL_DAMAGE, her Strength's share and the better condition of the
+        # two (arrow_get_damage), rounded down.
+        damage = int((launched.missile_dam + fired.missile_dam) * (0.75 + 0.25 * level) *
+                     (1.0 + _table(DAM_BONUS, int(stats.get("str", 0) or 0)) / 10.0) *
+                     min(100, max(bow.condition, ammo.condition)) / 100.0)
+        if damage < 1:
             return None
         return dataclasses.replace(
             base, skill=skill, skill_level=level, attack="pierce", damage=damage,
-            weapon_class=int(base.weapon_class + launched.missile_wc + fired.missile_wc),
-            weapon_speed=round(delay, 3), max_aggro_pack=1, spell_damage=0.0,
+            weapon_class=ARROW_WEAPON_CLASS,
+            weapon_speed=round(launched.delay + ARROW_REFERENCE_DELAY, 3),
+            armour_class=base.armour_class - (shield.ac if shield is not None else 0),
+            protections=(_shifted_protections(base.protections, shield, -1)
+                         if shield is not None else base.protections),
+            max_aggro_pack=SINGLE_TARGET_MAX_AGGRO_PACK, spell_damage=0.0,
             cast_delay=0.0, mana_cost=0, mana_regen=0.0, max_mana=0, spell_attack="",
-            combat_style=RANGED_KITE_STYLE, spell="", mana_reserve=0, mana_crystal=0,
+            combat_style=MELEE_STYLE, spell="", mana_reserve=0, mana_crystal=0,
             crystal_charge=0, health_regen=0.0, heal_amount=0.0, heal_cost=0,
             heal_delay=0.0, rest_health=0.0)
     return None
