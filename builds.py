@@ -421,19 +421,25 @@ def load_build_state(value: Any) -> dict:
 # firebolt (Wizardry 20) from Galion in the Wizards' Tower. Learning one
 # only makes it known and owned: which spell fights a spot stays her
 # build's (build_spell), whose choice belongs to the combat and analyzer
-# work.
-SPELL_GOALS = ("firebolt",)
+# work. Bullet swarm (2026-12-27; Wizardry 65, from Olain there) is for her
+# dragon hunts (hunts.py): five bullets for one cast, which no dragon
+# resists. Meteor swarm and frost nova burst five squares wide and would
+# wake the next dragon.
+SPELL_GOALS = ("firebolt", "bullet swarm")
+# She saves for a goal only this close to its Wizardry level.
+GOAL_AHEAD = 5
 
 
 def goal_target(state: Any, offers: Iterable[Any]) -> Any | None:
     """Her spell goal: the first of SPELL_GOALS she does not know that a
-    known seller sells (the cheapest such offer), castable yet or not.
-    None before she knows an area spell, when she knows them all, or
-    when no seller has one."""
+    known seller sells (the cheapest such offer), castable yet or within
+    GOAL_AHEAD levels. None before she knows an area spell, when she knows
+    them all, or when no seller has one."""
     known = known_spells(state)
     if not known & set(AREA_SPELLS):
         return None
-    offers = list(offers)
+    most = skill_level(state, "wizardry spells") + GOAL_AHEAD
+    offers = [offer for offer in offers if offer.level <= most]
     for name in SPELL_GOALS:
         if name in known:
             continue

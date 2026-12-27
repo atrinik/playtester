@@ -11942,6 +11942,10 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
             combat_spell="cause light wounds", neutral_targets=True)
         self.assertIsNone(task.primary_combat_spell(client))
         self.assertIsNotNone(task.pull_spell_item(client))
+        # A swarm never pulls: its timer would hold her for eleven seconds.
+        client.state.inventory[-1].name = "bullet swarm"
+        self.assertIsNone(task.pull_spell_item(client))
+        client = self._wizard_training_client(50)
 
         target = client.state.map.tile(11, 8).objects[3]
         target.target_hp = 15
@@ -61228,8 +61232,19 @@ class BuildPerSpotTests(unittest.TestCase):
         client.state.place_item(Item(402, item_type=c.TYPE_ROD, quality=80, condition=80,
                                      name="rod of word of recall"), 7)
         self.assertEqual(spell_goal_reserve(client), reserve)
-        # Known: no goal, and the buffer drops back to her reserves.
+        # Known: no goal, and the buffer drops back to her reserves. The
+        # next one is not saved for until its Wizardry is near.
+        olain = SpellOffer("Olain", "/shattered_islands/world_17_2_2", 18, 13,
+                           "bullet swarm", 65, 175_000)
+        circuit.graph.spell_offers = lambda: [galion, olain]
         client.state.place_item(Item(301, item_type=c.TYPE_SPELL, name="firebolt"), 7)
+        self.assertIsNone(circuit._spell_goal(client))
+        wizardry.extra["level"] = 60
+        self.assertEqual(circuit._spell_goal(client), olain)
+        self.assertIsNone(circuit._learn_offer(client))
+        wizardry.extra["level"] = 65
+        self.assertEqual(circuit._learn_offer(client), olain)
+        wizardry.extra["level"] = 59
         self.assertIsNone(circuit._spell_goal(client))
         self.assertIsNone(circuit._learn_offer(client))
         self.assertEqual(circuit._cash_buffer(client), reserve)

@@ -202,7 +202,13 @@ each spell.
   fails, once she is outside, after three visits that did not hurt it, one that
   cost more than its rating allows, a minute without a clear shot, or 15
   minutes at the door.
-- She takes no loot, and uses no other spell or bow, yet.
+- **Bullet swarm** (Wizardry 65, her spell goal after firebolt) takes the
+  bullet's place once she knows it: five bullets for one cast, and nothing
+  resists them. Its timer holds her other spells and her rod for eleven
+  seconds, so she leaves at once and the bullets fly on; outside she waits
+  `LANDED_SECONDS` (3) before she judges the visit. Meteor swarm and frost nova
+  burst five squares wide and would wake the next dragon.
+- She takes no loot, and uses no bow, yet.
 
 Decisions: `lone-bolt`, `hunt-leave`, and `hunt-end` with what it cost.
 

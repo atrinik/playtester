@@ -558,7 +558,9 @@ random recall wand costs) while no recall of hers works: the learn
 errand runs before recall shopping. Until then the dashboard shows `spell-goal`
 ("Saving for Firebolt from Galion: needs Wizardry 20 (she has 16) and
 ...", info). Learning it only makes it known: which spell fights a spot
-stays her build's. A build change of gear style makes one apartment trip
+stays her build's. The next goal is bullet swarm (17g 50s from Olain in the
+same tower, Wizardry 65), for her dragon hunts; she saves for a goal only
+from five levels below its Wizardry. A build change of gear style makes one apartment trip
 to swap sets when the chest holds something better, and the Farming tab
 suggests the best owned set for the spot's build.
 

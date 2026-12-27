@@ -683,6 +683,9 @@ CONE_ELEMENTS = (("firestorm", "fire"), ("icestorm", "cold"))
 # (socket_command_fire). A cast whose cone found no clear first step fails
 # without its SP and answers with the skill tick alone.
 CONE_TIMER_TICKS = 9
+# The spells she casts whose own timer is longer (include/spellist.h time,
+# and one).
+SPELL_TIMER_TICKS = {"bullet swarm": 87}
 CONE_FAILED_TIMER_TICKS = 1
 # The live server's tick at its default speed (MAX_TIME, 125 ms): any
 # answer within half a tick of the cone's is the cone's. A server running
@@ -4824,6 +4827,7 @@ class FarmTask(BotTask):
         # cast was sent; and when the combat guard last sent combat off
         # (cast_timer_ready, cone_cast_due, hold_caster_combat_off).
         self._cone_cast_sent: tuple[float, int, int] | None = None
+        self._cone_cast_ticks = CONE_TIMER_TICKS    # that cast's own timer
         self._last_cone_cast_at = 0.0
         self._combat_guard_at = 0.0
         # When a breakout or stand last turned to the sword (no cone shot);
@@ -7469,7 +7473,7 @@ class FarmTask(BotTask):
                 # A stall of hers can hold the cone's own timer up a little.
                 late = action_answer_since(client, sent[0], sent[0] + self.CAST_LATE_SECONDS)
                 if late is not None and any(abs(late[1] - ticks * tick) <= tick / 2 for ticks in
-                                            (CONE_TIMER_TICKS, CONE_FAILED_TIMER_TICKS)):
+                                            (self._cone_cast_ticks, CONE_FAILED_TIMER_TICKS)):
                     answer = late
             if answer is None:
                 if now - sent[0] < self.CAST_ACK_SECONDS:
@@ -7482,8 +7486,8 @@ class FarmTask(BotTask):
                 if abs(timer - CONE_FAILED_TIMER_TICKS * tick) <= tick / 2:
                     # Taken, but it found no clear first step: no SP spent.
                     self._refund_cone_cast(sent)
-                elif abs(timer - CONE_TIMER_TICKS * tick) <= tick / 2:
-                    # The cone's own nine ticks: its round trip is measured.
+                elif abs(timer - self._cone_cast_ticks * tick) <= tick / 2:
+                    # The cast's own timer: its round trip is measured.
                     self._ack_latency = min(self.CAST_ACK_SECONDS,
                                             max(0.0, answered - sent[0]))
                 else:
@@ -7614,6 +7618,8 @@ class FarmTask(BotTask):
         now = time.monotonic()
         self._cone_cast_sent = (
             now, int(spell.extra.get("cost", 0) or 0), shot.target_id)
+        self._cone_cast_ticks = SPELL_TIMER_TICKS.get(
+            spell.name.casefold(), CONE_TIMER_TICKS)
         _set_client(client, "offensive_cast_pending_until",
                     now + self.CAST_ACK_SECONDS)
         m = client.state.map
@@ -7673,6 +7679,7 @@ class FarmTask(BotTask):
         await client.clear_target()
         self._settle_cone_effect(client, now, force=True)
         self._cone_cast_sent = (now, int(spell.extra.get("cost", 0) or 0), 0)
+        self._cone_cast_ticks = CONE_TIMER_TICKS
         _set_client(client, "offensive_cast_pending_until",
                     now + self.CAST_ACK_SECONDS)
         await client.fire(direction, spell.tag)
@@ -10162,10 +10169,12 @@ class FarmTask(BotTask):
         if configured is not None:
             return configured
         # Never a cone: it does not reach that far, and in a fight
-        # attack_now casts it.
+        # attack_now casts it. Never a swarm: its long timer would hold
+        # her heals and swings.
         return next((item for item in client.state.inventory
                      if item.item_type == c.TYPE_SPELL and
                      not cone_spell(item) and
+                     not UNAIMED_SPELL.search(item.name) and
                      int(item.extra.get("flags", 0) or 0) &
                      (c.SPELL_DESC_DIRECTION | c.SPELL_DESC_ENEMY) and
                      not re.search(r"heal|cure|protection", item.name, re.I)),
