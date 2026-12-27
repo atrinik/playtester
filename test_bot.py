@@ -69378,7 +69378,7 @@ from .test_shop_errands import (EmptyWandTests, QuestPurchaseTests,  # noqa: E40
                                 StarterArmourTests)
 
 # Whole kills with a short bow, and the recall beside it (test_bow_training.py).
-from .test_bow_training import (BowBuildTests, BowFarmTests,  # noqa: E402,F401
+from .test_bow_training import (BowBuildTests, BowFarmTests, BowQuestTests,  # noqa: E402,F401
                                 BowStorageTests, RecallWithABowTests)
 
 # Her activity record: samples, events and stall scenes (test_activity.py).
