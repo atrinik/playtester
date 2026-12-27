@@ -17919,9 +17919,9 @@ class FarmCircuitTask(BotTask):
         if (not self.analyzer_driven or self.child is None or
                 self._objective not in self.UNDERPERFORMING_OBJECTIVES or
                 client.state.map.path != self.child.navigation.destination or
-                farm.bow_training_now()):
-            # A training kill with her bow is slow on purpose: its time is
-            # no measure of the spot.
+                farm.bow_training_now(client)):
+            # A training kill with her bow is slow on purpose: its time and
+            # XP are no measure of the spot.
             self._yield_at = None
             return False
         now = self.clock()

@@ -4674,6 +4674,7 @@ class BowFight:
     shot_at: float = float("-inf")
     target_hp: int = 101    # its lowest health seen, in percent, and since when
     progress_at: float = 0.0
+    step_at: float = 0.0    # its last step with the bow
 
 
 class FarmTask(BotTask):
@@ -5145,6 +5146,9 @@ class FarmTask(BotTask):
         # and each target given up on.
         self.bow_spot_safe: Callable[[AtrinikClient], bool] | None = None
         self._bow_fight: BowFight | None = None
+        # The target she last shot at, whose kill is no measure of the spot
+        # whatever ends it (bow_training_now), and until when at least.
+        self._bow_worn: tuple[int, float] = (0, 0.0)
         self._bow_step_at = float("-inf")
         self._bow_apply: tuple[int, float] = (0, 0.0)
         self._bow_put_away_at = float("-inf")
@@ -10583,6 +10587,9 @@ class FarmTask(BotTask):
     # squares), and how long an apply of the bow or arrows may stay
     # unanswered; then it was refused, and the bow is left alone.
     BOW_RANGE = 9
+    # She takes the bow out only this far above her heal line, and keeps it
+    # in hand down to the line.
+    BOW_HEALTH_MARGIN = 0.08
     BOW_APPLY_SECONDS = 3.0
     BOW_REFUSED_SECONDS = 600.0
     # How often the same reason not to shoot is recorded (_no_bow).
@@ -10606,10 +10613,27 @@ class FarmTask(BotTask):
         return (time.monotonic() - max(self._bow_step_at, self._bow_put_away_at) <=
                 self.BOW_IDLE_SECONDS)
 
-    def bow_training_now(self) -> bool:
+    def bow_training_now(self, client: AtrinikClient) -> bool:
         """Whether a training kill is under way: its slow XP says nothing
-        about the spot (FarmCircuitTask._observe_underperforming_spot)."""
-        return self._bow_fight is not None
+        about the spot (FarmCircuitTask._observe_underperforming_spot). Nor
+        does a kill her arrows began and her weapon ends: it lasts until the
+        target is neither fought nor in view, and BOW_IDLE_SECONDS more for
+        its XP to arrive."""
+        now = time.monotonic()
+        target_id, until = self._bow_worn
+        if self._bow_fight is not None:
+            return True
+        if not target_id:
+            return False
+        if (self._engaged_target is not None and self._engaged_target[0] == target_id or
+                any(obj.target_id == target_id
+                    for _, _, obj in client.state.map.targets(friendly=False))):
+            self._bow_worn = (target_id, now + self.BOW_IDLE_SECONDS)
+            return True
+        if now < until:
+            return True
+        self._bow_worn = (0, 0.0)
+        return False
 
     def bow_training_shot(self, client: AtrinikClient, ratio: float) -> BowShot | None:
         """The creature she may shoot for archery experience now, or None
@@ -10618,16 +10642,22 @@ class FarmTask(BotTask):
         All of it must hold: her spot passes the encounter limits with her
         bow and without her shield (bow_spot_safe); her weapon's own rules
         fight here (graded_build) and no spell trains; she carries the kit
-        (builds.training_kit); her health is above her heal line; her
+        (builds.training_kit); her health is above her heal line, by
+        BOW_HEALTH_MARGIN when she has yet to take the bow out, and what the
+        next burst needs (heal_first); her
         recall rod can fire here, and no recall is open or in flight; and
         exactly one hostile is in view, no caster and never above her level,
         whatever its spawn rolled (outclassed_ids), within BOW_RANGE with a
         clear flight path, on a square its corpse can be reached on."""
         from . import agenda, builds
         now = time.monotonic()
+        least = self.safety.heal_below
+        if now - self._bow_step_at > self.BOW_IDLE_SECONDS:
+            # Not in hand: health about the line would swap it in and out.
+            least = max(least, min(0.98, least + self.BOW_HEALTH_MARGIN))
         if (self.bow_spot_safe is None or now < self._bow_refused_until or
                 not self.graded_build(client) or self.combat_spell or
-                ratio <= self.safety.heal_below or
+                ratio <= least or
                 recall_open(client) or self._recall_under_way() or
                 self._emergency_recall_landing(client)):
             return None
@@ -10643,6 +10673,7 @@ class FarmTask(BotTask):
         entry = next(iter(seen.values()))
         distance, x, y, obj = entry
         if (not 1 <= distance <= self.BOW_RANGE or
+                self.ignore_unrequested_peaceful(client, obj) or
                 now < self._bow_given_up.get(obj.target_id, 0.0) or
                 not self.within_farm_map(client, x, y) or
                 not self.target_tile_walkable(client, x, y) or
@@ -10657,11 +10688,12 @@ class FarmTask(BotTask):
         kit = (builds.training_kit(client.state, least=1)
                if fight is not None and fight.target_id == obj.target_id
                else builds.training_kit(client.state))
-        if kit is None:
+        if kit is None or ratio < self.heal_first(client, [entry], lesson=False):
             return None
         if self.outclassed_ids is None or obj.target_id not in self.outclassed_ids(
                 client, [entry], packs=False, gap=-1):
-            return self._no_bow(client, f"{obj.name} may be above her level or casts")
+            name = obj.name or map_object_visual_name(client, obj) or "a creature"
+            return self._no_bow(client, f"{name} casts, or may be above her level")
         if not agenda.ready_rod(client) or spell_blocked_here(client):
             return self._no_bow(client, "no recall by rod here")
         if not self.bow_spot_safe(client):
@@ -10691,7 +10723,7 @@ class FarmTask(BotTask):
             hp = int(client.state.stats.get("hp", 0) or 0)
             fight.lost += max(0, fight.hp - hp)
             fight.hp = hp
-            if now - max(self._bow_step_at, fight.started_at) > self.BOW_FIGHT_GAP_SECONDS:
+            if now - fight.step_at > self.BOW_FIGHT_GAP_SECONDS:
                 self.end_bow_fight(client, "stopped")
         if (self.allow_launchers or self.bow_spot_safe is None or recall_open(client) or
                 now - self._bow_put_away_at <= self.BOW_IDLE_SECONDS or
@@ -10725,7 +10757,7 @@ class FarmTask(BotTask):
                 target_id, builds.training_level(client.state), shot.distance, now,
                 int(client.state.stats.get("hp", 0) or 0), progress_at=now)
             await client.clear_actions()
-        self._bow_step_at = now
+        self._bow_step_at = fight.step_at = now
         self.remember_engagement(client, shot.x, shot.y, target_id)
         await self.hold_caster_combat_off(client, now)
         if getattr(client.state, "combat", False):
@@ -10774,6 +10806,7 @@ class FarmTask(BotTask):
         await client.fire(shot.direction, shot.bow.tag)
         fight.shots += 1
         fight.shot_at = now
+        self._bow_worn = (target_id, now + self.BOW_IDLE_SECONDS)
         return True
 
     def end_bow_fight(self, client: AtrinikClient, result: str) -> None:

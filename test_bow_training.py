@@ -341,7 +341,7 @@ class BowFarmTests(Clocked):
         with self.subTest("at her heal line"):
             client, farm = self.farm()
             self.assertIsNone(farm.bow_training_shot(client, farm.safety.heal_below))
-            self.assertIsNotNone(farm.bow_training_shot(client, farm.safety.heal_below + 0.01))
+            self.assertIsNotNone(farm.bow_training_shot(client, farm.safety.heal_below + 0.09))
 
     def test_she_shoots_what_cannot_be_above_her_level(self):
         # Live: every farm's spawns could roll more than ten levels below
@@ -367,7 +367,7 @@ class BowFarmTests(Clocked):
                 self.assertEqual(farm.weak_threat_count(client, [entry]), 0)
         with self.subTest("she says why, once in half an hour"):
             for reason, more, change in (
-                    ("old wolf may be above her level or casts", {},
+                    ("old wolf casts, or may be above her level", {},
                      lambda farm: setattr(farm, "outclassed_ids", lambda *a, **k: set())),
                     ("no recall by rod here", {"items": (
                         short_bow(), arrows(), skill(5))}, lambda farm: None),
@@ -497,6 +497,51 @@ class BowFarmTests(Clocked):
         self.assertTrue(record.startswith("gave up"))
         self.assertEqual(client.ranged, 0)
         self.assertIn(("combat", True), client.sent)
+
+    def test_health_about_her_heal_line_does_not_swap_the_bow_in_and_out(self):
+        client, farm = self.farm()
+        line = farm.safety.heal_below
+        self.assertIsNone(farm.bow_training_shot(client, line + 0.05))
+        self.ticks(client, farm, 6)
+        self.assertEqual(client.ranged, BOW)
+        # In hand it stays down to the line.
+        self.assertIsNotNone(farm.bow_training_shot(client, line + 0.01))
+        for tick in range(40):
+            client.state.stats["hp"] = int(700 * (line + (0.02 if tick % 4 < 2 else -0.02)))
+            self.ticks(client, farm, 1)
+        self.assertEqual(client.applied.count(BOW), 2)  # out once, away once
+        self.assertEqual(client.ranged, 0)
+
+    def test_no_bow_below_what_the_next_burst_needs(self):
+        client, farm = self.farm()
+        with mock.patch.object(farm, "heal_first", lambda *args, **more: 0.97):
+            self.assertIsNone(farm.bow_training_shot(client, 0.96))
+            self.assertIsNotNone(farm.bow_training_shot(client, 0.97))
+
+    def test_another_player_is_no_target_and_never_named(self):
+        client, farm = self.farm(safe=False)
+        client.see(5, 2, name="Some Player")
+        with mock.patch("%s.other_player" % FarmTask.__module__, lambda client, obj: True):
+            self.assertIsNone(farm.bow_training_shot(client, 1.0))
+        self.assertEqual(client.said("bow-training-no"), [])
+
+    def test_a_kill_her_weapon_ends_is_no_measure_of_the_spot(self):
+        client, farm = self.farm()
+        self.ticks(client, farm, 40)
+        self.assertTrue(farm.bow_training_now(client))
+        client.state.stats["hp"] = int(700 * (farm.safety.heal_below - 0.05))
+        # The fight goes on for BOW_FIGHT_GAP_SECONDS without a shot, then
+        # is over as a training kill, but its target is worn down.
+        self.ticks(client, farm, 16)
+        self.assertEqual(client.said("bow-training"), [])
+        self.ticks(client, farm, 10)
+        self.assertEqual(len(client.said("bow-training")), 1)
+        self.assertTrue(farm.bow_training_now(client))
+        client.unsee(5, 2)
+        farm._engaged_target = None
+        self.assertTrue(farm.bow_training_now(client))
+        self.now += farm.BOW_IDLE_SECONDS + 0.1
+        self.assertFalse(farm.bow_training_now(client))
 
     def test_a_kill_s_time_is_no_measure_of_the_spot(self):
         circuit = FarmCircuitTask(WorldGraph(), [("/farm", "wolf")])

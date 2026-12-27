@@ -224,7 +224,8 @@ no control of its own. A bow kill is slow: at archery 1 about three minutes.
 - **When she shoots.** All of this must hold, checked every tick: exactly one
   hostile in view, no caster and not above her level at the highest its spawn
   can roll (owner decision, 2026-12-27; at more than 10 levels below her, no
-  farm she had was open to it), within 9 squares with a clear flight path; her health above her heal line; her rod of
+  farm she had was open to it), within 9 squares with a clear flight path; her health above her heal line (by 8
+  points of a hundred to take the bow out) and what the next burst needs; her rod of
   recall ready and no recall readied, sent or on its way; a short bow and at
   least 20 arrows she carries, identified, paid for, neither cursed nor damned
   and within her archery level; and her spot within the encounter limits
@@ -236,7 +237,7 @@ no control of its own. A bow kill is slow: at archery 1 about three minutes.
   steps back, and she fights as usual.
 - **Giving up.** A kill has no time limit while the target's health keeps
   falling, and may use her last arrow: the 20 are needed only to start one.
-  At archery 1 a hundred arrows leave about a sixth of a usual target's health
+  At archery 1 a hundred arrows leave about a sixth to a quarter of a usual target's health
   to her weapon. After 45 seconds without a new low she fights it with her weapon.
   An apply of the bow or arrows not answered within 3 seconds counts as
   refused, is not sent again, and she leaves the bow alone for 10 minutes.
@@ -254,8 +255,8 @@ no control of its own. A bow kill is slow: at archery 1 about three minutes.
   it away).
 
 Carrying the kit never makes automatic play choose the bow build, whose
-routine only pulls with the bow. A training kill's time does not count towards
-the spot's measured XP.
+routine only pulls with the bow. A kill her arrows began does not count towards
+the spot's measured XP, whatever ends it.
 
 Decisions: one `bow-training` record per kill or give-up, with the result
 (`killed` only by an arrow, else `finished without the bow`), her
