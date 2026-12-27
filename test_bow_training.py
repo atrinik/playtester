@@ -608,6 +608,9 @@ class BowStorageTests(Clocked):
             self.assertNotIn(BOW, {item.tag for item in circuit._identified_junk(client)})
             self.assertEqual({item.tag for item in circuit._find_storable(client, False)},
                              {BOW, ARROWS})
+            # With one as good at home, a looted one is a spare, and sold.
+            client.state.apartment_storage[0]["name"] = "short bow +4"
+            self.assertIn(BOW, {item.tag for item in self.circuit()._identified_junk(client)})
 
     def test_looted_arrows_beyond_the_hundred_go_home(self):
         client = Server(skill(5), short_bow(), arrows(100), arrows(200, 30), arrows(150, 31))

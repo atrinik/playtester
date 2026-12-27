@@ -244,7 +244,8 @@ no control of its own. A bow kill is slow: at archery 1 about three minutes.
   trip is made for it, and the bow and arrows must lie in the container she
   visits. Arrows that hit come back with the corpse's loot. Of looted
   arrows she keeps only what makes up the 100. Below 20 arrows, or at archery
-  40, the next visit puts bow and arrows away, and she does not fetch them or
+  40, the next visit puts bow and arrows away (at 40 a plain bow no build
+  needs may be sold instead), and she does not fetch them or
   another bow again until the bot restarts.
 - **Recall first.** Every recall by rod or wand is fired by the device's own
   tag, so a readied bow can never answer it with an arrow, and an apply of the

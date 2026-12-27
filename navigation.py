@@ -21729,8 +21729,7 @@ class FarmCircuitTask(BotTask):
         surplus = self._surplus_equipment(client)
         # Bow training's bow, also while she has too few arrows for the kit:
         # it goes home, though a plain one's name reads as junk.
-        archery = builds.training_level(client.state)
-        bow = builds.training_bow(client.state.inventory, archery) if archery else None
+        bow = self._training_bow(client)
         policy = InventoryPolicy(plus_n_effect=live_plus_n_effect(client))
         valuable = {item.tag for item in surplus if policy.preserve(item)}
         return self._junk_policy((item.tag for item in surplus),
@@ -21753,6 +21752,16 @@ class FarmCircuitTask(BotTask):
                 for index, row in enumerate(storage.stored(client.state))
                 if row["identified"] and not row["cursed"] and
                 row["type"] in policy.equipment_types]
+
+    def _training_bow(self, client: AtrinikClient,
+                      extra: Iterable[Item] = ()) -> Item | None:
+        """The one short bow kept for bow training while it goes on, of what
+        she carries and what her chest holds (as _best_tags): a looted one
+        no better than the one at home is a spare."""
+        level = builds.training_level(client.state)
+        return builds.training_bow(
+            (*client.state.inventory, *(list(extra) or self._stored_gear(client))),
+            level) if level else None
 
     def _best_tags(self, client: AtrinikClient, extra: Iterable[Item] = ()) -> set[int]:
         """Each build's best set from what she carries and what her chest
@@ -21821,9 +21830,8 @@ class FarmCircuitTask(BotTask):
 
         # The best of some build is kept for that build's set, never sold.
         best = self._best_tags(client, extra)
-        bow = builds.training_bow((*client.state.inventory, *extra),
-                                  builds.training_level(client.state))
-        if bow is not None and builds.training_level(client.state):
+        bow = self._training_bow(client, extra)
+        if bow is not None:
             best.add(bow.tag)  # Bow training's (builds.training_kit).
         # Anything a formal quest asks for stays; unreadable quest data
         # keeps every magical or quality piece (as _plain_sale_candidates).
@@ -21877,7 +21885,7 @@ class FarmCircuitTask(BotTask):
         short of the cure. On the cure-funding farm, gems sold only for
         money (_valuable_sale_tags), and throwing weapons and empty bags
         (tasks.unused_stock), do not send her alone until
-        STORE_BATCH stacks wait: each looted one would otherwise walk her
+        STORE_BATCH stacks wait or they weigh her down (_sheds_load): each looted one would otherwise walk her
         to the shop, past the farm's own spacing of trips home
         (CURE_FUNDING_FARM_HOME_SECONDS). They ride along with any other
         junk, and sell at her next break home (cure_funding_farm_home)."""
@@ -21888,7 +21896,8 @@ class FarmCircuitTask(BotTask):
             funding = self._valuable_sale_tags(client) | {
                 item.tag for item in unused_stock(client)}
             if (all(item.tag in funding for item in junk) and
-                    len(junk) < self.STORE_BATCH):
+                    len(junk) < self.STORE_BATCH and
+                    not self._sheds_load(client, junk)):
                 return False
         if self._errand_waits(client):
             return False
