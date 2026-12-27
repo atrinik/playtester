@@ -16132,7 +16132,8 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         task.navigation.graph.monster_levels.setdefault("ghoul", 1)
         if change is not None:
             change(client, task)
-        start = time.monotonic()
+        # A whole number: two seconds apart stay exactly that, not a rounding more.
+        start = float(int(time.monotonic()))
         for tick in range(seconds // 2):
             with patch("time.monotonic", lambda: start + tick * 2.0):
                 task.navigation.route = [MapEdge("/test", "/farm", 0, 13)]
