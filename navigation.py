@@ -22995,10 +22995,10 @@ class FarmCircuitTask(BotTask):
     def _note_held_patrol(self, client: AtrinikClient, farm: BotTask | None) -> None:
         """Say once a minute what keeps her on a farm whose patrol was given
         up (``patrol-stall-held``): she may stand there for long."""
-        if not isinstance(farm, FarmTask) or not farm.patrol_given_up(client):
-            return
         record = getattr(client, "record_action", None)
-        if record is None or self.clock() < self._held_patrol_note_at:
+        if (record is None or self.clock() < self._held_patrol_note_at or
+                not isinstance(farm, FarmTask) or
+                not farm.patrol_given_up(client)):
             return
         self._held_patrol_note_at = self.clock() + 60.0
         reasons = self._busy_reasons(client, farm)

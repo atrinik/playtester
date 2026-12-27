@@ -4208,7 +4208,12 @@ What she does now:
   fight took her over a map border into such a pocket. As the dwell exit, it never moves on mid-fight,
   mid-loot or mid-rest; an attacker she cannot see and may farm on under
   (`unseen_farm_on`) is no such fight (`_only_the_unseen_fights`). Live on
-  2026-12-27 one held her on a map border for 64 minutes. A quest's farm or kill step fails with the same
+  2026-12-27 one held her on a map border for 64 minutes. Nor is what she
+  leaves in a corpse, such as obsolete food, loot to finish
+  (`CorpseLooter.unfinished`): up to ten minutes on such a corpse, 20 times
+  in three days. What does hold a circuit on a given-up patrol is recorded
+  once a minute (`patrol-stall-held`; not on a visit to a neighbouring map or
+  a quest step). A quest's farm or kill step fails with the same
   reason; any other farm task outside a circuit only records the stall and
   holds. A patrol step that lands takes the stall back.
 - **Posted legs with an analyzer spot.** `/api/task` `farm_circuit` with

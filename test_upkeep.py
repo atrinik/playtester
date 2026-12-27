@@ -684,6 +684,7 @@ class RepeatedItemTests(unittest.TestCase):
                 client = self.corpse_client(
                     Item(81, item_type=c.TYPE_FOOD, quality=100, name="white grapes"))
                 client.records = []
+                now = [1000.0]
 
                 async def nothing(*args, **kwargs):
                     pass
@@ -695,7 +696,7 @@ class RepeatedItemTests(unittest.TestCase):
                 for path in ("/a", "/b"):
                     graph.nodes[path] = MapNode(path, width=20, height=20)
                 circuit = FarmCircuitTask(graph, [("/a", "rat"), ("/b", "rat")],
-                                          clock=lambda: 1000.0)
+                                          clock=lambda: now[0])
                 asyncio.run(circuit.start(client))
                 circuit.child.navigation.complete()
                 circuit.child.status = TaskStatus.RUNNING
@@ -716,9 +717,15 @@ class RepeatedItemTests(unittest.TestCase):
                 farm.patrol_stalled = True
                 asyncio.run(circuit.tick(client))
                 self.assertEqual(circuit.leg_index, int(leaves))
+                if gem:
+                    # What holds her is said once a minute.
+                    self.assertIn("patrol-stall-held", dict(client.records))
+                    circuit._note_held_patrol(client, farm)
+                    now[0] += 60.0
+                    circuit._note_held_patrol(client, farm)
                 self.assertEqual([detail for action, detail in client.records
                                   if action == "patrol-stall-held"],
-                                 [] if leaves else ["corpse with contents on the ground"])
+                                 [] if leaves else ["corpse with contents on the ground"] * 2)
                 self.assertEqual("patrol-stall-leave" in dict(client.records), leaves)
 
     def test_without_food_or_where_food_matters_she_takes_all(self):
