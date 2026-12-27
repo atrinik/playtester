@@ -193,7 +193,9 @@ each spell.
   on foot does not count against it: a hunt has records of its own.
 - **A visit ends** when the dragon is within five squares, another strong one
   wakes or is within `CLOSE` (3), she is at 80% health, or her mana would go
-  below three heals. She steps out first and heals after.
+  below three heals. On the way out she only steps, as a heal would cancel the
+  step (the emergency recall still watches); blocked for `STUCK_SECONDS` (6),
+  she gives the hunt up, and her usual walks fight or recall her out.
 - **Outside** she stands still (the cave there is full of other exits) for at
   least 12 seconds, until she has 95% health and mana for two bolts.
 - **The hunt ends** when it is dead or not there: that dragon waits a day. It

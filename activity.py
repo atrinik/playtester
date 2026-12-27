@@ -749,7 +749,7 @@ class ActivityRecorder:
         if not entered and now - self._checked < CHECK_SECONDS:
             return
         self._checked = now
-        rule, since = self._rule(now)
+        rule, since = self._rule(now, what)
         if rule and (self._scene is None or RANK[rule] > RANK[self._scene.rule]):
             if rule == "idle" and _reported_wait(self.client, self.engine):
                 self._explained = now
@@ -757,7 +757,7 @@ class ActivityRecorder:
             self._end_scene(rule)
             self._begin_scene(rule, now - since, what, place, now, wall)
 
-    def _rule(self, now: float) -> tuple[str, float]:
+    def _rule(self, now: float, what: Doing) -> tuple[str, float]:
         """The stall rule that holds now, the most telling first, and since
         when."""
         since = max(self._anchored, self._gained)
@@ -765,9 +765,12 @@ class ActivityRecorder:
         if still >= HELD_SECONDS and sum(
                 at >= now - HELD_SECONDS for at in self._hits) >= HELD_HITS:
             return "held", since
-        if now - self._gained >= PACING_SECONDS and self._pacing(now):
+        # A hunt at its door goes in and out on purpose (hunts.HuntTask, which
+        # has limits of its own); its walk there is judged as any.
+        door = what.activity == "hunt" and _goal(self.engine).startswith("farm:")
+        if not door and now - self._gained >= PACING_SECONDS and self._pacing(now):
             return "pacing", now - PACING_SECONDS
-        if self._entries:
+        if self._entries and not door:
             _, path, goal = self._entries[-1]
             same = [at for at, *entry in self._entries
                     if entry == [path, goal] and at > self._gained and

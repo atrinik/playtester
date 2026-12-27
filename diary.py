@@ -243,6 +243,7 @@ def _told(r: Records) -> list[str]:
         else:
             why = why.removeprefix(label).strip(" ;")
             others.append((len(found), f"- {label or 'a trip'}: " + (
+                why.split(";")[0] if done and kind == "hunt" and why else
                 "you did it" if done else f"it came to nothing {_times(len(found))}"
                 + (f" ({why})" if why else ""))))
     lines += [line for _, line in sorted(others, key=lambda o: -o[0])[:LISTED]]

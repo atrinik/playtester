@@ -208,6 +208,8 @@ class HuntTask(BotTask):
     FRUITLESS = 3
     NO_SHOT_SECONDS = 60.0
     EMPTY_SECONDS = 3.0
+    # On the way out she moves this often, or gives the hunt up.
+    STUCK_SECONDS = 6.0
     # A stranger this near ends the visit, awake or not.
     CLOSE = 3
 
@@ -228,7 +230,7 @@ class HuntTask(BotTask):
         self.leaving = ""
         self.result = ""            # what she tells the agenda when done
         self.trouble = ""           # why it failed, told once outside
-        self.counts = {"bolts": 0, "visits": 0, "hurt": 0, "lost": 0, "most": 0}
+        self.tally = {"bolts": 0, "visits": 0, "hurt": 0, "lost": 0, "most": 0}
         self.lowest = 1.0
         self._began = self._at_door = None
         self._out_since = float("-inf")
@@ -240,7 +242,10 @@ class HuntTask(BotTask):
         self._empty_since: float | None = None
         self._first: dict[int, tuple] = {}
         self._sent: tuple[tuple, float] | None = None
+        self._stood: tuple[tuple, float] | None = None
         self._terrain: Any = None
+        self._kin = {row.named.casefold() for rows in graph.named_spawns.values()
+                     for row in rows if row.race == RACE and row.named}
 
     # What she sees.
 
@@ -251,8 +256,12 @@ class HuntTask(BotTask):
                 for x, y, obj in m.targets(friendly=False) if (x, y) != (cx, cy)]
 
     def _far_below(self, client: Any, seen: list) -> set[int]:
+        """Those too weak to mind; never another of its kind, whatever she
+        has grown to."""
+        kin = {obj.target_id for _, _, obj, _ in seen
+               if any(name in (obj.name or "").casefold() for name in self._kin)}
         return NavigateThenTask.outclassed_in(
-            client, [(gap, x, y, obj) for x, y, obj, gap in seen], graph=self.graph)
+            client, [(gap, x, y, obj) for x, y, obj, gap in seen], graph=self.graph) - kin
 
     def _anchor(self, client: Any, x: int, y: int, obj: MapObject) -> tuple[int, int]:
         m = client.state.map
@@ -343,11 +352,11 @@ class HuntTask(BotTask):
 
     def _end(self, client: Any, trouble: str = "") -> None:
         self.task.walk_terrain_lent = None
-        door, counts = self.door, self.counts
+        door, tally = self.door, self.tally
         client.record_action("hunt-end", (
             f"{door.named} level {door.level}: {trouble or self.result}; "
-            f"{counts['bolts']} bolts in {counts['visits']} visits, {counts['lost']} HP lost, "
-            f"at most {counts['most']} in one, lowest {self.lowest:.0%}, "
+            f"{tally['bolts']} bolts in {tally['visits']} visits, {tally['lost']} HP lost, "
+            f"at most {tally['most']} in one, lowest {self.lowest:.0%}, "
             f"rated {safety(client, door):.2f}"))
         if trouble:
             self.fail(trouble)
@@ -379,10 +388,10 @@ class HuntTask(BotTask):
         self._inside_since, self._out_since = None, now
         self.leaving, self._sent = "", None
         lost = max(0, self._entered[1] - self._least)
-        self.counts["lost"] += lost
-        self.counts["most"] = max(self.counts["most"], lost)
+        self.tally["lost"] += lost
+        self.tally["most"] = max(self.tally["most"], lost)
         hurt = self._hurt_it(client)
-        self.counts["hurt"] += hurt
+        self.tally["hurt"] += hurt
         self._fruitless = 0 if hurt else self._fruitless + 1
         if self._killed(client):
             self.result, self.trouble = "killed it", ""
@@ -478,8 +487,9 @@ class HuntTask(BotTask):
             self._inside_since = self._shot_at = now
             self._entered = time.time(), int(client.state.stats.get("hp", 0) or 0)
             self._least = self._entered[1]
-            self._first, self._sent, self._empty_since = {}, None, None
-            self.counts["visits"] += 1
+            self._first, self._sent, self._stood = {}, None, None
+            self._empty_since = None
+            self.tally["visits"] += 1
         self._weak = self._far_below(client, seen)
         target = self._target(client, seen)
         stats = client.state.stats
@@ -492,9 +502,15 @@ class HuntTask(BotTask):
                 self._sent = None
                 client.record_action("hunt-leave", self.leaving)
         if self.leaving:
-            # The step first: a heal waits for her timer, a step does not.
+            # Steps only: a heal clears the server's queue, her step in it.
+            place = self._here(client)
+            if self._stood is None or self._stood[0] != place:
+                self._stood = place, now
+            elif now - self._stood[1] > self.STUCK_SECONDS:
+                # Autoplay's own walks fight their way out, or recall.
+                self._end(client, f"the way out was blocked ({self.leaving})")
+                return
             await self._step(client, self.door.exit, now)
-            await self.task.safety.enforce(client, top_up=False)
             return
         if self._here(client)[1:] != self.door.square:
             if not await self._step(client, self.door.square, now):
@@ -523,5 +539,5 @@ class HuntTask(BotTask):
             # Judged by the visit (_hurt_it), not as a cone.
             fighter._cone_effect = None
             self._shot_at = now
-            self.counts["bolts"] += 1
+            self.tally["bolts"] += 1
             client.record_action("lone-bolt", f"{self.door.named} at {gap}")

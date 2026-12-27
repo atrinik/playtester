@@ -66,6 +66,12 @@ class DiaryNotesTests(unittest.TestCase):
         for word in ("circuit", "/moss", "component", "(1, 2)", "resting"):
             self.assertNotIn(word, found)
 
+    def test_a_hunt_that_found_nobody_was_no_kill(self):
+        found = diary.day_notes(records(events=[
+            trip("hunt", "Hunting a red wyrm (level 60)", "done",
+                 "Hunting a red wyrm (level 60); it was not there; again after 14:00")]))
+        self.assertIn("- Hunting a red wyrm (level 60): it was not there\n", found + "\n")
+
     def test_an_errand_done_soon_after_did_not_go_wrong(self):
         # Live, on 2026-12-26: she called three errands broken that she did
         # from home a few minutes later.

@@ -139,6 +139,9 @@ class HuntTests(unittest.TestCase):
                         mock.patch("time.monotonic", lambda: self.now)):
             patcher.start()
             self.addCleanup(patcher.stop)
+        self.arrive()
+
+    def arrive(self):
         self.task = HuntTask(self.graph, self.door, clock=lambda: self.now)
         self.task.walk.tick = mock.AsyncMock()
         self.task.walk.status = TaskStatus.COMPLETE
@@ -220,7 +223,7 @@ class HuntTests(unittest.TestCase):
             inside.append((self.now, self.at[0] == ISLE))
         self.run_for(300, watch)
         self.assertEqual(self.task.result, "killed it")
-        self.assertEqual(self.task.counts["visits"], 6)
+        self.assertEqual(self.task.tally["visits"], 6)
         self.assertEqual(self.did("hunt-leave")[0], "it came close")
         # Each time she stood outside for at least twelve seconds.
         out = [now for (now, on), (_, before) in zip(inside[1:], inside) if before and not on]
@@ -241,6 +244,44 @@ class HuntTests(unittest.TestCase):
                 self.assertEqual(self.did("hunt-leave"), [why])
                 self.run_for(3)
                 self.assertEqual(self.at[0], CAVE)
+
+    def test_on_the_way_out_nothing_cancels_her_step(self):
+        # A heal clears the server's command queue, and her step with it.
+        self.after_bolt = lambda: self.client.state.stats.update(hp=590)
+        asked, enforce = [], self.task.task.safety.enforce
+
+        async def watched(client, **more):
+            asked.append((self.task.leaving, self.at[0]))
+            return await enforce(client, **more)
+        with mock.patch.object(type(self.task.task.safety), "enforce",
+                               lambda policy, client, **more: watched(client, **more)):
+            self.run_for(6)
+        self.assertEqual(self.did("hunt-leave"), ["she was hurt"])
+        self.assertTrue(asked)
+        self.assertEqual([one for one in asked if one[0]], [])
+
+    def test_a_blocked_way_out_ends_the_hunt_for_her_walks_to_fight(self):
+        def block():
+            self.client.state.stats.update(hp=590)
+            self.others.append({"at": [4, 10], "flags": 0, "id": 70, "name": "slime"})
+        self.after_bolt = block
+        self.run_for(30)
+        self.assertEqual(self.task.status, TaskStatus.FAILED)
+        self.assertIn("the way out was blocked (she was hurt)", self.task.error)
+        self.assertEqual(self.at[0], ISLE)
+        # Six seconds on one square, no more.
+        self.assertLess(self.now, 1000 + 12)
+
+    def test_another_of_its_kind_is_never_too_weak_to_mind(self):
+        self.graph.named_spawns["/far"] = [dataclasses.replace(
+            wyrm(1, 1, name="green wyrm"), map_path="/far")]
+        self.arrive()
+        self.others.append({"at": [12, 16], "flags": c.ANIM_MOVING, "id": 61,
+                            "name": "green wyrm"})
+        with mock.patch.object(hunts.NavigateThenTask, "outclassed_in",
+                               lambda client, threats, **_: {one[3].target_id for one in threats}):
+            self.run_for(5)
+        self.assertEqual(self.did("hunt-leave")[0], "green wyrm woke")
 
     def test_out_of_mana_she_leaves_and_never_swings(self):
         self.client.state.stats["sp"] = 80
@@ -274,7 +315,7 @@ class HuntTests(unittest.TestCase):
                 self.dragon["hp"] = 0
                 self.say("You killed red wyrm with magic bullet.")
         self.run_for(20, last_hit)
-        self.assertEqual((self.task.result, self.task.counts["visits"]), ("killed it", 1))
+        self.assertEqual((self.task.result, self.task.tally["visits"]), ("killed it", 1))
 
     def test_nobody_there_is_no_failure(self):
         self.dragon["hp"] = 0
