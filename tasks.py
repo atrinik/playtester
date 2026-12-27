@@ -5147,8 +5147,9 @@ class FarmTask(BotTask):
         self.bow_spot_safe: Callable[[AtrinikClient], bool] | None = None
         self._bow_fight: BowFight | None = None
         # The target she last shot at, whose kill is no measure of the spot
-        # whatever ends it (bow_training_now), and until when at least.
-        self._bow_worn: tuple[int, float] = (0, 0.0)
+        # whatever ends it (bow_training_now), until when at least, and when
+        # she last fought it.
+        self._bow_worn: tuple[int, float, float] = (0, 0.0, 0.0)
         self._bow_step_at = float("-inf")
         self._bow_apply: tuple[int, float] = (0, 0.0)
         self._bow_put_away_at = float("-inf")
@@ -10598,6 +10599,9 @@ class FarmTask(BotTask):
     # BOW_FIGHT_GAP_SECONDS is over.
     BOW_IDLE_SECONDS = 3.0
     BOW_FIGHT_GAP_SECONDS = 10.0
+    # A target shot at and let go of is no reason to measure nothing for
+    # longer than this while it stands in view (bow_training_now).
+    BOW_WORN_SECONDS = 60.0
     # A target whose health reached no new low for this long is fought with
     # her weapon for BOW_GIVE_UP_SECONDS. The kill itself has no limit: at
     # archery 1 one takes about three minutes.
@@ -10618,21 +10622,24 @@ class FarmTask(BotTask):
         about the spot (FarmCircuitTask._observe_underperforming_spot). Nor
         does a kill her arrows began and her weapon ends: it lasts until the
         target is neither fought nor in view, and BOW_IDLE_SECONDS more for
-        its XP to arrive."""
+        its XP to arrive. One she let go of counts for BOW_WORN_SECONDS in
+        view."""
         now = time.monotonic()
-        target_id, until = self._bow_worn
+        target_id, until, fought_at = self._bow_worn
         if self._bow_fight is not None:
             return True
         if not target_id:
             return False
-        if (self._engaged_target is not None and self._engaged_target[0] == target_id or
+        if self._engaged_target is not None and self._engaged_target[0] == target_id:
+            fought_at = now
+        if (fought_at == now or now - fought_at <= self.BOW_WORN_SECONDS and
                 any(obj.target_id == target_id
                     for _, _, obj in client.state.map.targets(friendly=False))):
-            self._bow_worn = (target_id, now + self.BOW_IDLE_SECONDS)
+            self._bow_worn = (target_id, now + self.BOW_IDLE_SECONDS, fought_at)
             return True
         if now < until:
             return True
-        self._bow_worn = (0, 0.0)
+        self._bow_worn = (0, 0.0, 0.0)
         return False
 
     def bow_training_shot(self, client: AtrinikClient, ratio: float) -> BowShot | None:
@@ -10806,7 +10813,7 @@ class FarmTask(BotTask):
         await client.fire(shot.direction, shot.bow.tag)
         fight.shots += 1
         fight.shot_at = now
-        self._bow_worn = (target_id, now + self.BOW_IDLE_SECONDS)
+        self._bow_worn = (target_id, now + self.BOW_IDLE_SECONDS, now)
         return True
 
     def end_bow_fight(self, client: AtrinikClient, result: str) -> None:

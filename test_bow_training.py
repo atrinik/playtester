@@ -542,6 +542,12 @@ class BowFarmTests(Clocked):
         self.assertTrue(farm.bow_training_now(client))
         self.now += farm.BOW_IDLE_SECONDS + 0.1
         self.assertFalse(farm.bow_training_now(client))
+        # One she let go of, still in view, does not stop the measure for good.
+        client.see(5, 2)
+        farm._bow_worn = (100, 0.0, self.now)
+        for seconds, worn in ((30, True), (29, True), (10, False)):
+            self.now += seconds
+            self.assertIs(farm.bow_training_now(client), worn)
 
     def test_a_kill_s_time_is_no_measure_of_the_spot(self):
         circuit = FarmCircuitTask(WorldGraph(), [("/farm", "wolf")])
@@ -551,10 +557,10 @@ class BowFarmTests(Clocked):
             navigation=types.SimpleNamespace(destination="/farm"))
         circuit.spot = {"path": "/farm", "name": "Farm"}
         client, farm = self.farm()
-        for training, seconds in ((False, 5.0), (True, 0.0)):
+        for fight, worn, seconds in ((None, 0, 5.0), (object(), 0, 0.0), (None, 100, 0.0)):
             client.state.farm_xp_yield = {}
             circuit._yield_at = None
-            farm._bow_fight = object() if training else None
+            farm._bow_fight, farm._bow_worn = fight, (worn, 0.0, self.now)
             for _ in range(2):
                 circuit._observe_underperforming_spot(client, farm)
                 self.now += 5.0
