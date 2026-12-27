@@ -19855,7 +19855,7 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         # No caster build (none, melee, bow), a caster build whose spell she
         # cannot cast, or no client to read her spells from: as before.
         bare = {"combat_spell": "", "fielded_caster": False,
-                "gear_style_override": "", "allow_launchers": True,
+                "gear_style_override": "", "allow_launchers": False,
                 "patrol": [(12, 20)], "storm_groups": {},
                 "pull_squares": {}, "resident_spawns": [],
                 "resident_hp": {}, "aggressive_detection_ranges": {}}
@@ -19865,7 +19865,13 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
             with self.subTest(name):
                 farm = quest_kill(build)
                 self.assertEqual({key: getattr(farm, key) for key in bare},
-                                 bare)
+                                 {**bare, "allow_launchers": build == "bow"})
+                # A farm for an item, too, pulls with a bow only for that build.
+                walk = QuestStepTask(graph, policy, combat_build=build)._action_task(
+                    dataclasses.replace(kill, kind="farm", item="stone fang"), part,
+                    client=client)
+                self.assertNotIsInstance(walk.task, QuestKillTask)
+                self.assertEqual(walk.task.allow_launchers, build == "bow")
         with self.subTest("no client"):
             farm = quest_kill("aoe", with_client=False)
             self.assertEqual({key: getattr(farm, key) for key in bare}, bare)

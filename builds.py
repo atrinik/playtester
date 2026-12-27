@@ -179,23 +179,34 @@ def training_level(state: Any) -> int:
     return level if level < BOW_TRAINING_UNTIL else 0
 
 
-def training_kit(state: Any) -> tuple[Any, list[Any]] | None:
+def training_kit(state: Any, least: int = MIN_AMMO) -> tuple[Any, list[Any]] | None:
     """The short bow and arrow stacks she carries to train with, or None:
-    training is over, no usable bow, or fewer than MIN_AMMO arrows."""
+    training is over, no usable bow, or fewer than ``least`` arrows (one
+    does for a kill under way: what hit is in the target until it dies)."""
     level = training_level(state)
     if not level:
         return None
     bow = training_bow(state.inventory, level)
     arrows = training_arrows(state.inventory, level)
-    if bow is None or sum(max(1, item.quantity) for item in arrows) < MIN_AMMO:
+    if bow is None or sum(max(1, item.quantity) for item in arrows) < least:
         return None
     return bow, arrows
 
 
 def training_tags(state: Any) -> set[int]:
-    """The tags of the kit she carries (training_kit), or none."""
+    """The tags of the kit she carries (training_kit), or none: the bow,
+    and stacks up to BOW_TRAINING_ARROWS arrows. Looted ones beyond them go
+    home as before."""
     kit = training_kit(state)
-    return {kit[0].tag, *(item.tag for item in kit[1])} if kit else set()
+    if kit is None:
+        return set()
+    tags, arrows = {kit[0].tag}, 0
+    for item in kit[1]:
+        if arrows >= BOW_TRAINING_ARROWS:
+            break
+        tags.add(item.tag)
+        arrows += max(1, item.quantity)
+    return tags
 
 
 def gaps(name: str, state: Any, spell_levels: Mapping[str, int]) -> list[str]:

@@ -531,6 +531,14 @@ def recent_player_kill(client: AtrinikClient, seconds: float = 2.5) -> bool:
     return False
 
 
+def last_kill_by_arrow(client: AtrinikClient) -> bool:
+    """Whether her newest kill was an arrow's: the server names what killed
+    ("You killed X with arrow.") unless it was her own blow (attack_kill)."""
+    text = next((raw for _, _, _, raw in reversed(getattr(client.state, "messages", ()))
+                 if raw.casefold().startswith("you killed ")), "")
+    return "arrow" in text.casefold().rpartition(" with ")[2] if " with " in text else False
+
+
 # Directional spells the server aims at the selected target when they are
 # launched: fire_bolt and fire_arch_from_position (server/spell_util.c) pass
 # it to projectile3d_launch, which turns the heading straight at it. They
@@ -5731,7 +5739,8 @@ class FarmTask(BotTask):
         if kill_confirmed:
             self.note_kill_cost(client)
             if self._bow_fight is not None and self._bow_fight.target_id == target_id:
-                self.end_bow_fight(client, "killed")
+                self.end_bow_fight(client, "killed" if last_kill_by_arrow(client)
+                                   else "finished without the bow")
         else:
             # Vanished without a kill: the fight is not measured.
             self._fight_start_hp = None
@@ -10621,7 +10630,10 @@ class FarmTask(BotTask):
         # sent direction, whatever way the arrow then flies (bow.c).
         if self._ray_blocked_by_terrain(client, (cx, cy), c.DIRECTION_DELTAS[direction]):
             return None
-        kit = builds.training_kit(client.state)
+        fight = self._bow_fight
+        kit = (builds.training_kit(client.state, least=1)
+               if fight is not None and fight.target_id == obj.target_id
+               else builds.training_kit(client.state))
         if (kit is None or not agenda.ready_rod(client) or spell_blocked_here(client) or
                 not self.bow_spot_safe(client)):
             return None
@@ -10682,6 +10694,10 @@ class FarmTask(BotTask):
             tag, sent_at = self._bow_apply
             if tag != item.tag:
                 self._bow_apply = (item.tag, now)
+                if item is shot.bow:
+                    # Not in hand, so its last put-away is confirmed: the
+                    # next one goes at once (keep_bow_training).
+                    self._bow_put_away_at = float("-inf")
                 await client.apply(item.tag)
             elif now - sent_at > self.BOW_APPLY_SECONDS:
                 # Refused (cursed, above her level), or never answered. Not

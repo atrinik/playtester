@@ -234,15 +234,18 @@ no control of its own. A bow kill is slow: at archery 1 about three minutes.
 - **When any of it stops**, the bow goes away that tick, before she heals or
   steps back, and she fights as usual.
 - **Giving up.** A kill has no time limit while the target's health keeps
-  falling. After 45 seconds without a new low she fights it with her weapon.
+  falling, and may use her last arrow: the 20 are needed only to start one.
+  At archery 1 a hundred arrows leave about a sixth of a usual target's health
+  to her weapon. After 45 seconds without a new low she fights it with her weapon.
   An apply of the bow or arrows not answered within 3 seconds counts as
   refused, is not sent again, and she leaves the bow alone for 10 minutes.
 - **The kit.** An ordinary chest visit takes her best short bow and tops her
   arrows up to 100, only as a whole kit and under 65% of her weight limit; no
   trip is made for it, and the bow and arrows must lie in the container she
-  visits. Arrows that hit come back with the corpse's loot. Below 20 arrows,
-  or at archery 40, the next visit puts bow and arrows away, and she does not
-  fetch them again until the bot restarts.
+  visits. Arrows that hit come back with the corpse's loot. Of looted
+  arrows she keeps only what makes up the 100. Below 20 arrows, or at archery
+  40, the next visit puts bow and arrows away, and she does not fetch them or
+  another bow again until the bot restarts.
 - **Recall first.** Every recall by rod or wand is fired by the device's own
   tag, so a readied bow can never answer it with an arrow, and an apply of the
   device is never repeated while the first is unanswered (a second would put
@@ -252,7 +255,8 @@ Carrying the kit never makes automatic play choose the bow build, whose
 routine only pulls with the bow. A training kill's time does not count towards
 the spot's measured XP.
 
-Decisions: one `bow-training` record per kill or give-up, with the result, her
+Decisions: one `bow-training` record per kill or give-up, with the result
+(`killed` only by an arrow, else `finished without the bow`), her
 archery level, shots, seconds, health lost, distance and the target's lowest
 health.
 

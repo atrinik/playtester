@@ -98,12 +98,16 @@ class Server:
             for change in changes:
                 self._show(*change)
 
+    use_up = False
+
     async def fire(self, direction, tag=0):
         self.sent.append(("fire", tag))
         if tag and tag != self.ranged:
             self.state.add_message(0, "ffffff", NOT_HERS)
             return
         self.fired.append((direction, self.ranged))
+        if self.use_up and self.ranged == BOW:
+            self.state.items[ARROWS].quantity -= 1
         if self.ranged == ROD:
             self.state.add_message(0, "ffffff", BUILDING)
 
@@ -275,7 +279,7 @@ class BowFarmTests(Clocked):
         client.state.stats["hp"] -= 20
         self.ticks(client, farm, 1)
         client.unsee(5, 2)
-        client.state.add_message(0, "ffffff", "You killed old wolf with bow archery.")
+        client.state.add_message(0, "ffffff", "You killed old wolf with arrow.")
         self.ticks(client, farm, 1)
         self.assertEqual(client.ranged, 0)
         record, = client.said("bow-training")
@@ -393,12 +397,46 @@ class BowFarmTests(Clocked):
 
     def test_a_very_slow_kill_goes_on_while_its_health_falls(self):
         client, farm = self.farm()
-        for left in range(100, 0, -1):
-            client.see(5, 2, hp=left)
-            self.ticks(client, farm, 6)
-        # Five minutes, one kill, still shooting and nothing recorded yet.
+        client.use_up = True
+        for _ in range(1000):
+            if client.state.items[ARROWS].quantity <= 3:
+                break
+            client.see(5, 2, hp=client.state.items[ARROWS].quantity)
+            self.ticks(client, farm, 1)
+        # Minutes, one kill, still shooting below the twenty arrows a new
+        # one needs, and nothing recorded yet.
         self.assertEqual((client.ranged, client.said("bow-training")), (BOW, []))
-        self.assertGreater(len(self.shots(client)), 150)
+        self.assertEqual(len(self.shots(client)), 97)
+        client.unsee(5, 2)
+        client.see(5, 2, 200)
+        self.assertIsNone(farm.bow_training_shot(client, 1.0))
+
+    def test_a_monster_that_comes_and_goes_puts_the_bow_away_each_time(self):
+        client, farm = self.farm()
+        self.ticks(client, farm, 6)
+        client.see(-7, 0, 200)
+        self.ticks(client, farm, 1, step=0.35)
+        self.assertEqual(client.ranged, 0)
+        client.unsee(-7, 0)
+        for _ in range(6):
+            self.ticks(client, farm, 1, step=0.35)
+            if client.ranged == BOW:
+                break
+        self.assertEqual(client.ranged, BOW)
+        client.see(-1, 0, 200)
+        self.ticks(client, farm, 1, step=0.35)
+        self.assertEqual(client.ranged, 0)
+
+    def test_a_kill_with_her_sword_is_not_recorded_as_the_bow_s(self):
+        client, farm = self.farm()
+        self.ticks(client, farm, 6)
+        client.see(-7, 0, 200)
+        self.ticks(client, farm, 2)
+        client.unsee(5, 2)
+        client.state.add_message(0, "ffffff", "You killed old wolf.")
+        self.ticks(client, farm, 1)
+        record, = client.said("bow-training")
+        self.assertTrue(record.startswith("finished without the bow: "), record)
 
     def test_a_target_her_arrows_do_not_hurt_is_left_to_her_weapon(self):
         client, farm = self.farm()
@@ -425,6 +463,20 @@ class BowFarmTests(Clocked):
                 self.now += 5.0
             entry = client.state.farm_xp_yield.get("/farm", {})
             self.assertAlmostEqual(entry.get("seconds", 0.0), seconds)
+
+
+class BowQuestTests(Clocked):
+    def test_a_quest_farm_never_pulls_with_the_training_bow(self):
+        client = Server(short_bow(), arrows(), recall_rod(), skill(5))
+        for allowed in (False, True):
+            farm = FarmTask(zone="/farm", target="wolf", item="fang", quantity=3,
+                            patrol=[], allow_launchers=allowed)
+            client.applied.clear()
+            client.see(5, 0)
+            for _ in range(8):
+                self.now += 0.5
+                self.run_(farm.tick(client))
+            self.assertEqual(BOW in client.applied, allowed)
 
 
 class BowBuildTests(unittest.TestCase):
@@ -532,6 +584,35 @@ class BowStorageTests(Clocked):
         self.assertEqual(self.wants(Server(skill(1), short_bow(), arrows(70)), *chest),
                          {52: 30})
         self.assertEqual(self.wants(Server(skill(1), short_bow(), arrows(90)), *chest), {})
+
+    def test_a_second_bow_does_not_take_the_place_of_the_one_put_away(self):
+        circuit = self.circuit()
+        circuit._bow_spot_safe(types.SimpleNamespace())
+        chest = (short_bow(50), arrows(254, 52))
+        self.assertEqual(self.wants(Server(skill(5)), *chest, circuit=circuit), {})
+        # Arrows for the bow she still has, yes.
+        self.assertEqual(self.wants(Server(skill(5), short_bow(), arrows(60)), *chest,
+                                    circuit=circuit), {52: 40})
+
+    def test_looted_arrows_beyond_the_hundred_go_home(self):
+        client = Server(skill(5), short_bow(), arrows(100), arrows(200, 30), arrows(150, 31))
+        self.assertEqual({item.tag for item in self.circuit()._find_storable(client, False)},
+                         {ARROWS, 31})
+        client.state.items[ARROWS].flags |= c.ITEM_APPLIED
+        self.assertEqual(builds.training_tags(client.state), {BOW, ARROWS})
+
+    def test_a_stored_bow_alone_makes_no_build_change_trip(self):
+        for before, now in (("melee", "aoe"), ("aoe", "melee")):
+            client, circuit = Server(skill(5)), self.circuit()
+            client.state.apartment_storage = [{
+                "name": "short bow +4", "type": c.TYPE_BOW, "quantity": 1, "quality": 90,
+                "condition": 90, "weight": 1.3, "identified": True, "cursed": False,
+                "magical": True, "required_level": 0,
+                "sets": ["melee:launcher", "caster:launcher"]}]
+            circuit._build_name = now
+            circuit._plan_swap(client, before,
+                               before="caster" if before == "aoe" else "melee")
+            self.assertEqual(circuit._swap_build, "", (before, now))
 
     def test_nothing_is_taken_without_the_whole_kit_the_room_or_the_need(self):
         self.assertEqual(self.wants(Server(skill(1)), short_bow(50)), {})

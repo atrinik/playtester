@@ -313,6 +313,7 @@ class EscapingDesertedIslandTask(BotTask):
             else:
                 await self._set_child(client, FarmTask(
                     zone=self.CAVE_MAP, item="wild white mushroom", quantity=70,
+                    allow_launchers=False,
                     patrol=list(self.MUSHROOM_PATROL),
                     loot=LootPolicy(take_all=False, include=("wild white mushroom",)),
                 ))

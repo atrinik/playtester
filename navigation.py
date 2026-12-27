@@ -16796,6 +16796,8 @@ class FarmCircuitTask(BotTask):
         # Apartment containers that said they are full (by square), until
         # when storage tries another one first (_storage_spot).
         self._full_spots: dict[tuple[int, int], float] = {}
+        # She had her bow training kit this session (_bow_spot_safe).
+        self._bow_trained = False
         # A failed apartment upgrade (_upgrade_due) waits until then.
         self._upgrade_retry_at = 0.0
         # A failed sack purchase or placement (_sack_due) waits until then.
@@ -19073,6 +19075,8 @@ class FarmCircuitTask(BotTask):
         rated, no."""
         rate = getattr(getattr(client, "farm_analyzer", None), "spot_ratings", None)
         rating = (rate(self.spot) if callable(rate) else {}).get("bow")
+        # Asked only with the whole kit in her pack (bow_training_shot).
+        self._bow_trained = True
         return bool(rating) and farm_analyzer_plan.encounter_cleared(rating)
 
     def _farm_trip(self, zone: str, target: str, *,
@@ -20229,7 +20233,7 @@ class FarmCircuitTask(BotTask):
                      for tag, row in stand_ins.items()]
             beats = self._set_upgrades(
                 client, style, self._owned_sets(client, items, builds=(style,)),
-                set(stand_ins))
+                set(stand_ins), launchers=style == "bow")
             wanted = [stand_ins[tag] for tag in sorted(beats)]
             wanted += [row for row in rows if self._consumable(
                 client, Item(0, item_type=row["type"], name=row["name"]))]
@@ -20697,6 +20701,8 @@ class FarmCircuitTask(BotTask):
             return {}
         wants: dict[int, int] = {}
         if builds.training_bow(state.inventory, level) is None:
+            if self._bow_trained:
+                return {}       # put away: no other bow takes its place
             bow = builds.training_bow(chest, level)
             if bow is None or bow.weight > room:
                 return {}

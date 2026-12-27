@@ -1254,12 +1254,13 @@ class CatalogQuestTask(BotTask):
         her where she is until it clears, at most QUEST_KILL_IDLE_SECONDS
         without progress (QuestKillTask.idle) and within the errand's
         time cap.
-        Without a caster build the step stays as it was: the patrol and
-        target alone.
+        Without a caster build the step is the patrol and target alone; only
+        the bow build pulls with a bow she carries.
         """
         assert action.place is not None
         patrol = list(action.patrol)
-        fighting: dict = {"patrol": patrol}
+        fighting: dict = {"patrol": patrol,
+                          "allow_launchers": self.combat_build == "bow"}
         build = self.combat_build
         if client is None or build not in builds.BUILDS:
             return fighting
@@ -1333,6 +1334,9 @@ class CatalogQuestTask(BotTask):
             task = FarmTask(
                 zone=action.place.map_path, target=action.target, item=action.item,
                 quantity=action.quantity, patrol=list(action.patrol),
+                # The bow she carries to train with (builds.training_kit) is
+                # no pull weapon here.
+                allow_launchers=self.combat_build == "bow",
                 loot=LootPolicy(take_all=False, include=(action.item,)),
                 priority_spawns=[(
                     action.place.x, action.place.y, action.target)],
