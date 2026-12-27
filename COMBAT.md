@@ -2853,13 +2853,13 @@ The rules (`danger.py`, `tasks.FarmTask`):
 - **Lessons between fights** (`danger.LessonReader`; owner decision
   "Tactics auto, lines suggest"). With the interpreter configured, a
   daemon thread (`sera-lessons`) sends her last 40 fight notes (place,
-  outcome, seconds, peak attackers, damage, and per authored kind its
+  outcome, seconds, peak attackers, damage, and per creature kind its
   hits, damage and worst burst, also as a share of her full health; her
   mana) to the interpreter's endpoint
   and model at most every 5 minutes, only after a new fight. The strict
   JSON answer may name per-kind tactics, `split`, `engage` or
-  `heal_first`, for kinds in the notes (a creature or a spell name; a
-  spell's tactic applies while that spell hits her); each applies at once and expires
+  `heal_first`, for the creatures in the notes, never for a spell, a
+  trap, a hazard or an illness ("What hit her" below); each applies at once and expires
   after 6 hours (`combat-lesson`). `split` and `heal_first` are refused for
   a kind whose bursts all took under 10% of her health, and under 25% times
   all who attacked at once, with no recall or death (`harmless`). A flee or heal line change within
@@ -2869,6 +2869,18 @@ The rules (`danger.py`, `tasks.FarmTask`):
   endpoint changes nothing; errors back off from 1 to 30 minutes. The
   game only queues notes and reads a dictionary; records of a lesson are
   made on the loop at the next fight's end.
+- **What hit her** (`damage_sources.py`). A hit line names what struck:
+  the flame of a spell, an arrow, a trap or a disease, not who sent it. The
+  content says which each name is, and each map's creatures say what they
+  cast and shoot (`MapNode.damage_sources`: their abilities' spells and
+  their missiles). A fight's note, a failure review and a post-mortem tell
+  a spell or missile under the creature that can have sent it: one she saw
+  in that fight, else one of that map or the maps tiled to it. With several
+  candidates the note names them (`other_damage`, `from`), and any may get
+  a tactic. A trap or rune, on a square, a door or a container such as a
+  corpse, is told as a trap. This changes only what she tells and learns
+  tactics from: her health lines, outlook, learned bursts, hostile contact
+  and the cause a failure is filed under still count every hit as before.
 
 Accepted limits: the heal credit assumes she heals rather than casts
 during the horizon (the outlook decides whether she recalls, not what

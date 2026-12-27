@@ -25,7 +25,7 @@ except ModuleNotFoundError:
 
 from . import ailments
 from . import constants as c
-from . import danger, self_improvement
+from . import damage_sources, danger, self_improvement
 from .targeting import select_target, target_set_aside
 from .client import (COIN_VALUES, FIRE_NOT_HERS_MESSAGE,
                      FIRE_RECOVERING_MESSAGE, MAGIC_CAST_TYPES, AtrinikClient,
@@ -16691,7 +16691,9 @@ def fight_view(client: AtrinikClient, recorder: terrain.FightRecorder
             semantic = map_object_semantic(client, obj).casefold()
             ranged = (any(marker in semantic for marker in RANGED_RESIDENT_MARKERS) or
                       any(_same_semantic_identity(identity, semantic) for identity in casters))
-            hostiles.append(terrain.Hostile(m.world_x + x - cx, m.world_y + y - cy, ranged))
+            hostiles.append(terrain.Hostile(
+                m.world_x + x - cx, m.world_y + y - cy, ranged,
+                plain(obj.name or map_object_visual_name(client, obj))))
         return hostiles, players
 
     # Damage over time names its force as the hitter: an authored disease
@@ -16756,9 +16758,14 @@ def learn_from_fight(client: AtrinikClient, row: dict) -> None:
         row, messages,
         area=str(row.get("map", "")).rsplit("/", 1)[-1],
         sp_ratio=(int(state.stats.get("sp", 0) or 0) / sp_max) if sp_max else None,
-        maxhp=maxhp)
-    note["kinds"] = {name: value for name, value in note["kinds"].items()
-                     if authored(name)}
+        maxhp=maxhp,
+        trace=damage_sources.tracer(
+            getattr(client, "world_graph", None), str(row.get("map", "")),
+            [*(row.get("creatures") or ()),
+             *(event[2] for event in danger.damage_events(messages, ended, seconds))]))
+    for part in ("kinds", "other_damage"):
+        note[part] = {name: value for name, value in note[part].items()
+                      if authored(name)}
     lessons.offer(note)
     recorder = getattr(client, "record_action", None)
     for action, detail in lessons.drain():

@@ -58129,9 +58129,9 @@ class PlanningOffLoopTests(unittest.TestCase):
     def test_every_authored_table_is_read_at_startup(self):
         """Issue 220: a table first wanted while she played was read and
         parsed on the event loop. Every one kept for good is listed."""
-        from . import ailments, equipment, quests, tasks
+        from . import ailments, damage_sources, equipment, quests, tasks
         from .cli import authored_tables
-        kept = {value for module in (ailments, equipment, quests, tasks)
+        kept = {value for module in (ailments, damage_sources, equipment, quests, tasks)
                 for value in vars(module).values()
                 if callable(getattr(value, "cache_parameters", None)) and
                 value.cache_parameters()["maxsize"] == 1}
@@ -68983,6 +68983,11 @@ from .test_danger import (FightNoteTests, LearnedKindsTests,  # noqa: E402,F401
                           LessonReaderTests, LessonValidationTests, OutlookTests,
                           RepulseTests)
 
+
+# What hit her: creatures, their spells, traps, illnesses (damage_sources.py).
+from .test_damage_sources import (AuthoredContentTests, FightNoteSourceTests,  # noqa: E402,F401
+                                  LearnFromFightTests, ReviewSourceTests,
+                                  TracerTests, TrapSafetyTests)
 
 # The Mind page's knowledge graph (test_mind_graph.py).
 from .test_mind_graph import (MindGraphTests, MindLibraryTests,  # noqa: E402,F401

@@ -210,7 +210,7 @@ class LearnedKindsTests(unittest.TestCase):
 NOTES = [{"ended": NOW, "place": "uc", "outcome": "recalled", "seconds": 30.0,
           "peak_attackers": 3, "damage": 225,
           "kinds": {"drow captain": {"hits": 2, "damage": 30, "burst": 20},
-                    "fire": {"hits": 5, "damage": 190, "burst": 190}}}]
+                    "drake": {"hits": 5, "damage": 190, "burst": 190}}}]
 
 
 class LessonValidationTests(unittest.TestCase):
@@ -219,8 +219,8 @@ class LessonValidationTests(unittest.TestCase):
 
     def test_only_known_kinds_listed_tactics_and_small_deltas_pass(self):
         answer = self.answer(
-            tactics=[{"kind": "Fire", "tactic": "heal_first", "reason": "burst"},
-                     {"kind": "fire", "tactic": "split", "reason": "dup"},
+            tactics=[{"kind": "Drake", "tactic": "heal_first", "reason": "burst"},
+                     {"kind": "drake", "tactic": "split", "reason": "dup"},
                      {"kind": "dragon", "tactic": "split", "reason": "not seen"},
                      {"kind": "drow captain", "tactic": "recall", "reason": "no"},
                      {"kind": "drow captain", "tactic": "engage", "reason": "cone"}],
@@ -228,7 +228,7 @@ class LessonValidationTests(unittest.TestCase):
                    {"line": "heal", "delta": 0.2, "reason": "too much"}])
         tactics, lines, rejected = danger.validate(answer, NOTES, NOW)
         self.assertEqual([(entry["kind"], entry["tactic"]) for entry in tactics],
-                         [("fire", "heal_first"), ("drow captain", "engage")])
+                         [("drake", "heal_first"), ("drow captain", "engage")])
         self.assertEqual(tactics[0]["until"], NOW + danger.TACTIC_SECONDS)
         self.assertEqual([(entry["line"], entry["delta"]) for entry in lines], [("flee", -0.03)])
         self.assertEqual(rejected, 4)
@@ -256,14 +256,14 @@ class LessonValidationTests(unittest.TestCase):
 
     def test_stored_lessons_expire_and_keep_the_newest_per_kind(self):
         stored = {"tactics": [
-            {"kind": "fire", "tactic": "split", "at": NOW - 10, "until": NOW + 10},
-            {"kind": "fire", "tactic": "engage", "at": NOW - 5, "until": NOW + 20},
+            {"kind": "drake", "tactic": "split", "at": NOW - 10, "until": NOW + 10},
+            {"kind": "drake", "tactic": "engage", "at": NOW - 5, "until": NOW + 20},
             {"kind": "ice", "tactic": "engage", "at": NOW - 100, "until": NOW - 1},
             {"kind": "orc", "tactic": "engage", "at": NOW, "until": NOW + 10 ** 7}],
             "lines": [{"line": "flee", "delta": 0.5}, {"line": "heal", "delta": 0.01}]}
         lessons = danger.load_lessons(stored, NOW)
         self.assertEqual([(e["kind"], e["tactic"]) for e in lessons["tactics"]],
-                         [("fire", "engage")])
+                         [("drake", "engage")])
         self.assertEqual([e["line"] for e in lessons["lines"]], ["heal"])
 
     def test_the_request_is_bounded_and_strict(self):
@@ -359,13 +359,13 @@ class LessonReaderTests(unittest.TestCase):
 
     def test_a_lesson_applies_tactics_and_only_suggests_lines(self):
         answer = json.dumps({
-            "tactics": [{"kind": "fire", "tactic": "heal_first", "reason": "burst"}],
+            "tactics": [{"kind": "drake", "tactic": "heal_first", "reason": "burst"}],
             "lines": [{"line": "flee", "delta": 0.04, "reason": "close call"}]})
         reader = self.reader(answer=answer)
         reader.offer(NOTES[0])
         self.assertEqual(reader.step(), danger.LESSON_SECONDS)
         self.assertEqual(len(self.sent), 1)
-        self.assertEqual(reader.tactic("FIRE"), "heal_first")
+        self.assertEqual(reader.tactic("DRAKE"), "heal_first")
         self.assertEqual(reader.tactic("drow captain"), "")
         stored = self.memory.saved[("sera", danger.MEMORY_KIND)]
         self.assertEqual(stored["lines"][0]["delta"], 0.04)
@@ -380,7 +380,7 @@ class LessonReaderTests(unittest.TestCase):
         self.assertGreater(reader.step(), 0)
         self.assertEqual(len(self.sent), 1)
         self.clock[0] = NOW + danger.TACTIC_SECONDS + 1
-        self.assertEqual(reader.tactic("fire"), "")
+        self.assertEqual(reader.tactic("drake"), "")
 
     def test_an_endpoint_error_backs_off_and_keeps_the_notes(self):
         reader = self.reader(error=RetryableError("down"))
@@ -394,21 +394,21 @@ class LessonReaderTests(unittest.TestCase):
     def test_stored_lessons_load_for_her(self):
         reader = self.reader(answer="{}")
         self.memory.saved[("sera", danger.MEMORY_KIND)] = {"tactics": [
-            {"kind": "fire", "tactic": "split", "at": NOW, "until": NOW + 60}]}
+            {"kind": "drake", "tactic": "split", "at": NOW, "until": NOW + 60}]}
         reader.step()
-        self.assertEqual(reader.tactic("fire"), "split")
+        self.assertEqual(reader.tactic("drake"), "split")
 
     def test_another_character_never_gets_her_lessons(self):
-        answer = json.dumps({"tactics": [{"kind": "fire", "tactic": "split",
+        answer = json.dumps({"tactics": [{"kind": "drake", "tactic": "split",
                                           "reason": "burst"}], "lines": []})
         reader = self.reader(answer=answer)
         reader.offer(NOTES[0])
         reader.step()
-        self.assertEqual(reader.tactic("fire"), "split")
+        self.assertEqual(reader.tactic("drake"), "split")
         # The game switches: at once, before the thread reloads, no tactic.
         reader.offer(dict(NOTES[0], place="sera's"))
         self.who[0] = "other"
-        self.assertEqual(reader.tactic("fire"), "")
+        self.assertEqual(reader.tactic("drake"), "")
         reader.offer(dict(NOTES[0], place="other's"))
         reader.step()  # reloads for "other", then sends only its own note
         self.assertEqual(len(self.sent), 2)
@@ -416,12 +416,12 @@ class LessonReaderTests(unittest.TestCase):
         self.assertIn("other's", prompt)
         self.assertNotIn("sera's", prompt)
         self.assertNotIn('"character"', prompt)
-        self.assertEqual(reader.tactic("fire"), "split")  # its own lesson
+        self.assertEqual(reader.tactic("drake"), "split")  # its own lesson
         self.assertEqual(
-            self.memory.saved[("sera", danger.MEMORY_KIND)]["tactics"][0]["kind"], "fire")
+            self.memory.saved[("sera", danger.MEMORY_KIND)]["tactics"][0]["kind"], "drake")
 
     def test_an_answer_that_lands_after_a_switch_is_dropped(self):
-        answer = json.dumps({"tactics": [{"kind": "fire", "tactic": "split",
+        answer = json.dumps({"tactics": [{"kind": "drake", "tactic": "split",
                                           "reason": "burst"}], "lines": []})
         reader = self.reader(answer=answer)
         reader.step()
@@ -438,13 +438,13 @@ class LessonReaderTests(unittest.TestCase):
         self.assertNotIn(("sera", danger.MEMORY_KIND), self.memory.saved)
         self.assertEqual(reader.drain(), [])
         self.who[0] = "sera"
-        self.assertEqual(reader.tactic("fire"), "")
+        self.assertEqual(reader.tactic("drake"), "")
 
     def test_off_without_an_endpoint(self):
         off = danger.build("", model="medium", key_file=None, store=lambda: None,
                            character=lambda: "")
         self.assertFalse(off.active)
-        self.assertEqual((off.tactic("fire"), off.drain()), ("", []))
+        self.assertEqual((off.tactic("drake"), off.drain()), ("", []))
 
 
 class FightNoteTests(unittest.TestCase):
