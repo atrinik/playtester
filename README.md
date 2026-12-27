@@ -684,7 +684,12 @@ consumables. The rest goes to her apartment chests, and some is sold:
   she gives it up and the dashboard warns `bag-readied` ("Bag left
   readied: pickups go into it"). The bag is fetched from home once she
   needs it (above 50%), before the 65% storage trigger, since the bag is
-  what keeps her below it. Other containers go home; a duplicate plain
+  what keeps her below it. Of other containers, empty ordinary bags
+  (by their weight; never a magical one, a key ring or a linen sack she
+  may place) are sold with her junk, and so are throwing weapons, which
+  no build of hers uses (owner request, 2026-12-27: they filled her
+  chest). A chest visit takes the stored ones out for the next sale, as
+  far as they fit under the 65%. The rest go home; a duplicate plain
   container (same name, empty weight) is sold.
 - **Locks.** Her protector locks only what she must never lose (owner
   decision, 2026-12-07): quest items, keys, talismans, artifacts, unread

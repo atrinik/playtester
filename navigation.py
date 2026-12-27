@@ -102,6 +102,7 @@ from .terrain import (DAMAGE_OVER_TIME, features as terrain_features,
                       tile_directions)
 from .tasks import (RECALL_REQUIRED_LEVEL, CasterProfile, gear_scorer, heal_consumables,
                     reads_scrolls, sellable_valuables, dead_weight_consumables,
+                    unused_stock,
                     identify_kind, identify_payoff, weaker_than_her_cast,
                     _quest_wanted_names,
                     own_force_names, HOME_WALK, RECALL_ERRAND,
@@ -20417,7 +20418,8 @@ class FarmCircuitTask(BotTask):
         recharged: recharge_recall_wand), every other empty wand
         (tasks.empty_wands), duplicate plain containers
         (one of each name is kept; only an empty-weight duplicate goes),
-        consumables she never uses (tasks.dead_weight_consumables), spare
+        consumables she never uses (tasks.dead_weight_consumables),
+        throwing weapons and empty ordinary bags (tasks.unused_stock), spare
         empty key rings (storage.spare_key_rings), and,
         while her wallet is below her cash buffer, her ordinary gems,
         jewels, pearls and nuggets (_valuable_sale_tags)."""
@@ -20426,6 +20428,7 @@ class FarmCircuitTask(BotTask):
                 if item.item_type == c.TYPE_POTION and policy.identified(item) and
                 item.flags & (c.ITEM_CURSED | c.ITEM_DAMNED)}
         tags.update(item.tag for item in dead_weight_consumables(client))
+        tags.update(item.tag for item in unused_stock(client))
         tags.update(item.tag for item in self._recall_wands(client)[1:]
                     if wand_known_empty(client, item))
         # Only a recall wand is ever recharged, so any other empty one is
@@ -20582,8 +20585,9 @@ class FarmCircuitTask(BotTask):
         up to STORE_BATCH consumables she never uses
         (tasks.dead_weight_consumables) and as many gems and nuggets
         (tasks.sellable_valuables), for the next junk sale: an earlier
-        swap trip stored her weak area wands; and spare gear no build of
-        hers uses, for the same sale. On a build change's swap
+        swap trip stored her weak area wands; and, whatever her cash, spare
+        gear no build of hers uses, throwing weapons and empty bags
+        (tasks.unused_stock), for the same sale. On a build change's swap
         trip, items deposited earlier this session may come back too: the
         build that put them away no longer applies."""
         state = client.state
@@ -20630,7 +20634,8 @@ class FarmCircuitTask(BotTask):
             for_sale.append(self._surplus_equipment(client, here, extra=contents))
         policy = InventoryPolicy(plus_n_effect=live_plus_n_effect(client))
         junk = [] if self._swap_build else [
-            item for item in here if policy.sellable_junk(item)]
+            *(item for item in here if policy.sellable_junk(item)),
+            *unused_stock(client, here)]
         room = float(state.stats.get("weight_limit", 0) or 0) * self.STORE_WEIGHT - sum(
             item.weight * item.quantity
             for item in (*state.inventory,
@@ -20701,6 +20706,7 @@ class FarmCircuitTask(BotTask):
         return next((item for item in state.inventory
                      if item.tag != bag.tag and item.tag not in self._bag_fill_tried and
                      item.tag not in for_sale and
+                     not storage.throwing_weapon(item) and    # sold, never kept
                      storage.bag_fill(item) and policy.identified(item) and
                      not item.flags & c.ITEM_MAGICAL and
                      not (item.quality != 255 and item.quality >= 90) and
@@ -21565,6 +21571,7 @@ class FarmCircuitTask(BotTask):
                     identify_smith(client)[3] + IDENTIFY_RESERVE)
         return lambda item: (
             policy.sellable_junk(item) or
+            bool(unused_stock(client, [item])) or
             bool(sellable_valuables(client, [item])) or
             bool(dead_weight_consumables(client, [item])) or
             (identify and policy.apartment_unidentified(item) and

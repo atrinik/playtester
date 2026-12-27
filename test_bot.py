@@ -22465,6 +22465,53 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         circuit._swap_build = "aoe"
         self.assertEqual(circuit._chest_wants(client, spare), set())
 
+    def test_throwing_weapons_and_empty_bags_are_sold_whatever_her_cash(self):
+        # Owner request, 2026-12-27: 591 items, many of them these, had
+        # filled her chest.
+        client = self._encumbered_client()
+        for tag in (2, 3, 4):
+            client.state.remove_item(tag)
+        client.state.bank_balance_known, client.state.bank_balance = True, 10_000_000
+        ammo, bag = c.TYPE_ARROW, c.TYPE_CONTAINER
+        go = [Item(300, item_type=ammo, quality=80, weight=0.2, quantity=3,
+                   flags=c.ITEM_MAGICAL, name="iron throwing daggers of cold"),
+              Item(301, item_type=ammo, quality=80, weight=0.2, name="throwing star"),
+              Item(302, item_type=bag, quality=80, weight=0.05, name="soft pouch"),
+              Item(303, item_type=bag, quality=92, weight=0.3, name="griffon rucksack"),
+              Item(304, item_type=bag, quality=80, weight=0.25, name="basilisk bolt quiver")]
+        holding = Item(314, item_type=bag, quality=80, weight=0.2, name="bag")
+        holding.extra["bag_factor"] = 0.5
+        stay = [Item(310, item_type=ammo, quality=80, weight=0.075, quantity=80,
+                     name="pine arrows"),
+                Item(311, item_type=ammo, quality=80, weight=0.075, name="ash bolt"),
+                Item(312, item_type=bag, quality=80, weight=0.6, name="wool sack"),
+                Item(313, item_type=bag, quality=80, weight=0.25, name="linen sack"),
+                holding,
+                Item(315, item_type=bag, quality=80, weight=0.2, flags=c.ITEM_MAGICAL,
+                     name="bag"),
+                Item(316, item_type=bag, weight=0.2, name="bag"),
+                Item(317, item_type=ammo, quality=80, weight=0.2, flags=c.ITEM_UNPAID,
+                     name="throwing axe")]
+        circuit = FarmCircuitTask(WorldGraph(), [("/farm", "rat")])
+        self.assertFalse(circuit._cash_short(client))
+        # Out of the chest, all at once, for the next sale.
+        wants = circuit._chest_wants(client, [*go, *stay])
+        self.assertEqual(wants & {item.tag for item in (*go, *stay)} - {314},
+                         {item.tag for item in go})
+        for item in (*go, *stay):
+            client.state.place_item(item, 7)
+        circuit = FarmCircuitTask(WorldGraph(), [("/farm", "rat")])
+        tags = {item.tag for item in go}
+        self.assertEqual({item.tag for item in circuit._identified_junk(client)}, tags)
+        self.assertEqual(tags & {item.tag for item in circuit._storable_items(client)}, set())
+        # Nor do they go into a needed bag of holding.
+        client.state.items[310].weight = 1.2
+        with patch("atrinik_bot.storage.bag_wanted", return_value=True):
+            for item in stay[:2]:
+                client.state.remove_item(item.tag)
+            self.assertIsNone(circuit._bag_fill_item(client, holding))
+        self.assertTrue(circuit._cure_funding_wants(client)(go[2]))
+
     def test_named_and_quest_gear_is_never_sold_as_a_spare(self):
         client = self._encumbered_client()
         client.state.place_item(Item(
@@ -60337,18 +60384,22 @@ class InventoryStorageTests(unittest.TestCase):
                       quality=80, condition=80, name="potion of evil liquid (lvl 11)")
         heal = Item(41, item_type=c.TYPE_POTION, quality=80, condition=80,
                     name="potion of minor healing")
+        # A sort she may use keeps one of each name; every empty ordinary
+        # one goes (test_throwing_weapons_and_empty_bags_are_sold_...).
         pouches = [Item(42 + index, item_type=c.TYPE_CONTAINER, quality=80, condition=80,
                         weight=0.05, name="soft leather pouch") for index in range(3)]
+        cases = [Item(50 + index, item_type=c.TYPE_CONTAINER, quality=80, condition=80,
+                      weight=1.0, name="scroll case") for index in range(2)]
         key_ring = Item(46, item_type=c.TYPE_CONTAINER, quality=80, condition=80,
                         weight=0.05, name="forged meteoric steel key ring")
-        for item in (cursed, heal, *pouches, key_ring):
+        for item in (cursed, heal, *pouches, *cases, key_ring):
             client.state.place_item(item, 7)
         circuit = self._circuit()
         self.assertEqual({item.tag for item in circuit._identified_junk(client)},
-                         {cursed.tag, pouches[1].tag, pouches[2].tag})
-        # One pouch goes home; the key ring and the heal stay carried.
+                         {cursed.tag, *(item.tag for item in pouches), cases[1].tag})
+        # One case goes home; the key ring and the heal stay carried.
         self.assertEqual([item.tag for item in circuit._storable_items(client)],
-                         [pouches[0].tag])
+                         [cases[0].tag])
 
 
 class BuildPerSpotTests(unittest.TestCase):
