@@ -35,7 +35,8 @@ from .hunger import food_obsolete
 from .quest_tasks import EscapingDesertedIslandTask
 from .route_blocks import active_subjects, map_subject
 from .tasks import (BotTask, FarmTask, InventoryCapabilityTask, SafetyPolicy,
-                    TaskStatus, recent_hostile_contact, unprepared_for_trips)
+                    TaskStatus, recent_hostile_contact, recent_player_kill,
+                    unprepared_for_trips)
 
 log = logging.getLogger(__name__)
 
@@ -182,7 +183,7 @@ class AutoplayTask(BotTask):
     # After a failed walk home before farming (farm_home_first), she farms
     # from where she stands for this long.
     FARM_HOME_FIRST_RETRY = 15 * 60
-    # A farm circuit with no XP, map, HP or SP change, and no step further
+    # A farm circuit with no XP, kill or map change, and no step further
     # than FARM_STALL_RADIUS squares from where that began, for this long
     # is stuck (_end_stalled_farm): twice the circuit's own no-XP check
     # (FarmCircuitTask.FARM_NO_PROGRESS_SECONDS). Looks further apart than
@@ -998,9 +999,12 @@ class AutoplayTask(BotTask):
 
     async def _end_stalled_farm(self, client: AtrinikClient) -> bool:
         """End a farm circuit that has changed nothing for
-        FARM_STALL_SECONDS: no XP, HP, SP or map change, and no step
+        FARM_STALL_SECONDS: no XP or map change, no kill (weak creatures
+        farmed for their loot pay no XP), and no step
         further than FARM_STALL_RADIUS squares from where that began. No
-        farm, rest, trip or wait is known to do that for 20 minutes.
+        farm, fight, rest, trip or wait is known to do that for 20 minutes. Her
+        health and mana count for nothing: live, on 2026-12-27, an attacker
+        she could not see kept changing them while she stood for 64 minutes.
 
         Live, on 2026-12-10, she banked mana on world_19_73 of the Burnt
         Forest circuit at 23:38 and then held, full HP and SP, logging
@@ -1026,9 +1030,8 @@ class AutoplayTask(BotTask):
             self._stall_child = self._stall_mark = None
             return False
         now = time.monotonic()
-        stats, m = client.state.stats, client.state.map
-        mark = (int(stats.get("exp", 0) or 0), m.path,
-                int(stats.get("hp", 0) or 0), int(stats.get("sp", 0) or 0))
+        m = client.state.map
+        mark = (int(client.state.stats.get("exp", 0) or 0), m.path)
         here = (m.world_x, m.world_y)
         moved = (max(abs(here[0] - self._stall_anchor[0]),
                      abs(here[1] - self._stall_anchor[1])) >
@@ -1036,7 +1039,8 @@ class AutoplayTask(BotTask):
         gap = now - self._stall_seen_at > self.FARM_STALL_GAP_SECONDS
         self._stall_seen_at = now
         if (self._stall_child is not self.child or mark != self._stall_mark or
-                moved or gap):
+                moved or gap or
+                recent_player_kill(client, self.FARM_STALL_GAP_SECONDS)):
             self._stall_child = self.child
             self._stall_mark, self._stall_since = mark, now
             self._stall_anchor = here
@@ -1063,7 +1067,7 @@ class AutoplayTask(BotTask):
             self.child = None
             self._stall_child = self._stall_mark = None
             raise
-        still = (f"no XP, HP or SP change and no step beyond "
+        still = (f"no XP and no step beyond "
                  f"{self.FARM_STALL_RADIUS} squares of {self._stall_anchor} "
                  f"for {minutes} min")
         detail = f"{still} on {where}; {traced}; {report}"

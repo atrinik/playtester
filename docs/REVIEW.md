@@ -27,8 +27,8 @@ Watching her by hand for a day found long stalls that no alarm reported: held on
 one square by an attacker she could not see, stepping between two squares,
 walking in circles before a map, and a third of the time spent off the farm on
 errands. The alarms wait 20 minutes, and small changes reset them: any step or XP
-for the "stuck" alert, any change of XP, health, mana or map for the farm stall
-watch.
+for the "stuck" alert, any XP, kill or map change for the farm stall watch (until
+2026-12-27 of health or mana too).
 
 What she kept could not show it either. Her decisions are kept for 30 days
 (`decision_log`), but steps, shots, time and what was in view are not, and model

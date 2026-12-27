@@ -556,6 +556,21 @@ class VisitCase(unittest.TestCase):
 
 
 class FarmVisitTests(VisitCase):
+    def test_only_an_unseen_attacker_holds_no_visit_whose_patrol_was_given_up(self):
+        for unseen in (False, True):
+            client = Client(rated())
+            circuit = self.circuit(client)
+            self.wait_out(client, circuit)
+            self.assertIsNotNone(circuit._visit, client.recorded)
+            client.state.map.path, client.state.map.world_x = EAST, 3
+            circuit.child.task.patrol_stalled = True
+            with patch.object(FarmCircuitTask, "_busy_finishing_fight_or_loot",
+                                   return_value=True), \
+                    patch.object(FarmCircuitTask, "_only_the_unseen_fights",
+                                      return_value=unseen):
+                circuit._watch_visit(client)
+            self.assertEqual(circuit._visit is None, unseen)
+
     def test_an_empty_map_sends_her_next_door_and_back(self):
         client = Client(rated())
         circuit = self.circuit(client)

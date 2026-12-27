@@ -1387,12 +1387,10 @@ class CatalogQuestTask(BotTask):
                 return
             if not over and self.child.status != TaskStatus.COMPLETE:
                 farm = getattr(self.child, "task", None)
-                if (isinstance(farm, FarmTask) and farm.patrol_given_up(client) and
+                if (isinstance(farm, FarmTask) and
                         (client.state.map.world_x, client.state.map.world_y)
                         not in farm.patrol and
-                        not FarmCircuitTask._busy_finishing_fight_or_loot(
-                            client, farm) and
-                        not FarmCircuitTask._farm_resting(client, farm)):
+                        FarmCircuitTask._may_leave_given_up(client, farm)):
                     # As the farm circuit leaves such a farm, never mid-fight.
                     await client.clear_actions()
                     await client.set_combat(False)
