@@ -36,8 +36,9 @@ RACE = "dragon"
 SPELL = "magic bullet"
 # Five bullets for one cast, once she knows it. Its timer holds her other
 # spells and her rod for eleven seconds, so she leaves at once. The five start
-# within 0.6 s, each aimed while she still sees the dragon; those in the air
-# fly on without her.
+# within 0.6 s, each aimed only if she still sees the dragon then: the last
+# may miss when a rock hides it on her way out. Waiting in its sight would cost
+# more. Those in the air fly on without her.
 SWARM, SWARM_WIZARDRY = "bullet swarm", 65
 # All but the last start beside her: a step this many eighths of a turn off
 # the FIRE direction, and one step back (types/swarm_spell.c).

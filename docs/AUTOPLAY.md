@@ -205,7 +205,8 @@ each spell.
 - **Bullet swarm** (Wizardry 65, her spell goal after firebolt) takes the
   bullet's place once she knows it: five bullets for one cast, and nothing
   resists them. Its timer holds her other spells and her rod for eleven
-  seconds, so she leaves at once. The bullets start beside her within 0.6 s;
+  seconds, so she leaves at once. The bullets start beside her within 0.6 s
+  (the last may miss when a rock hides the dragon on her way out);
   she fires in the direction that starts the fewest in a rock. Outside she waits
   `LANDED_SECONDS` (3) before she judges the visit. Meteor swarm and frost nova
   burst five squares wide and would wake the next dragon.
