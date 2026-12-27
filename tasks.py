@@ -41,7 +41,7 @@ from . import guidance
 from . import storage
 from .builds import AREA_SPELLS
 from .observations import WHITE as PLAYER_NAME, is_player, plain
-from .model import STARTER_APARTMENT, Item, MapObject, body_squares
+from .model import STARTER_APARTMENT, Item, MapObject, body_gap, body_squares
 from .hunger import food_obsolete
 from .pathfinding import grid_search
 
@@ -1228,12 +1228,24 @@ def heals_losing(client: AtrinikClient, ceiling: float,
     return len(ratios) > 1 and max(ratios) <= ceiling
 
 
+def _replaced_protections(client: AtrinikClient, item: Item) -> list[tuple[str, float]]:
+    """The protections shown on what she wears in this item's slot (itself,
+    when worn). For a ring she does not wear, none: which of two it would
+    replace is not known here, and that only favours the ones she wears."""
+    worn = ([item] if item.flags & c.ITEM_APPLIED else
+            [] if item.item_type == c.TYPE_RING else
+            [other for other in client.state.inventory
+             if other.item_type == item.item_type and other.flags & c.ITEM_APPLIED])
+    return [pair for shown in (parse_description(other.name) for other in worn)
+            if shown is not None for pair in shown.protections]
+
+
 def shown_defence(client: AtrinikClient, item: Item) -> int:
     """What the protections and specials in an item's name are worth to her."""
     shown = parse_description(item.name)
     return 0 if shown is None else round(defence_worth(
         protection_need.points(client), shown.protections, shown.specials,
-        worn=bool(item.flags & c.ITEM_APPLIED)))
+        off=_replaced_protections(client, item)))
 
 
 def carried_gear_score(client: AtrinikClient, policy: "InventoryPolicy"
@@ -5010,6 +5022,7 @@ class FarmTask(BotTask):
         self._pull_set_aside: dict[int, float] = {}
         self._retreat_attempt: tuple[str, int, int, int, int, float] | None = None
         self._retreat_blocked: set[tuple[str, int, int]] = set()
+        self._retreat_blocked_at: dict[tuple[str, int, int], float] = {}
         self._last_retreat_step_at = 0.0
         self._cornered_breakout_target = 0
         # Consecutive retreat steps taken with an attacker still adjacent, the
@@ -10643,19 +10656,33 @@ class FarmTask(BotTask):
             return True
         return False
 
+    # A retreat square learned as blocked is tried again after this long.
+    RETREAT_BLOCKED_SECONDS = 30.0
+
     def retreat_ack_pending(self, client: AtrinikClient,
                             now: float | None = None) -> bool:
         """Resolve or wait for the one outstanding direct retreat step."""
         m = client.state.map
         now = time.monotonic() if now is None else now
         position = (m.path, m.world_x, m.world_y)
+        # What held a step back passes: a creature moves on, a paralysis ends.
+        for square, since in list(self._retreat_blocked_at.items()):
+            if now - since >= self.RETREAT_BLOCKED_SECONDS:
+                del self._retreat_blocked_at[square]
+                self._retreat_blocked.discard(square)
         if self._retreat_attempt is not None:
             path, from_x, from_y, to_x, to_y, sent_at = self._retreat_attempt
             if position == (path, to_x, to_y):
                 self._retreat_attempt = None
+            elif (position == (path, from_x, from_y) and
+                  ailments.active(client.state, "paralysis")):
+                # The server takes no step yet: that square is no obstacle.
+                self._retreat_attempt = (path, from_x, from_y, to_x, to_y, now)
+                return True
             elif (position != (path, from_x, from_y) or
                   now - sent_at >= movement_ack_timeout(client)):
                 self._retreat_blocked.add((path, to_x, to_y))
+                self._retreat_blocked_at[path, to_x, to_y] = now
                 self._retreat_attempt = None
             else:
                 return True
@@ -11093,7 +11120,7 @@ class FarmTask(BotTask):
         breakout = None if gain_only else next((
             (x, y, obj) for x, y, obj in visible_threats
             if fight and obj.target_id == self._cornered_breakout_target and
-            max(abs(x - cx), abs(y - cy)) <= 1), None)
+            body_gap(x, y, obj, cx, cy) <= 1), None)
         ratio = (int(client.state.stats.get("hp", 0) or 0) /
                  max(1, int(client.state.stats.get("maxhp", 1) or 1)))
         out_healed = self.out_healed_running(client, now)
@@ -11112,7 +11139,7 @@ class FarmTask(BotTask):
             # A caster beside her is fought first, latched fight or not.
             caster = next((
                 (x, y, obj) for x, y, obj in visible_threats
-                if max(abs(x - cx), abs(y - cy)) <= 1 and
+                if body_gap(x, y, obj, cx, cy) <= 1 and
                 not target_set_aside(client.state, obj.target_id) and
                 not self.ignore_unrequested_peaceful(client, obj) and
                 not self.caster_rank(client, obj)), None)
@@ -11346,9 +11373,9 @@ class FarmTask(BotTask):
             # never succeed. Fight the adjacent blocker to open one escape
             # square, while keeping the rest of the pack out of combat.
             blockers = [
-                (max(abs(x - cx), abs(y - cy)), x, y, obj)
+                (body_gap(x, y, obj, cx, cy), x, y, obj)
                 for x, y, obj in visible_threats
-                if fight and max(abs(x - cx), abs(y - cy)) <= 1]
+                if fight and body_gap(x, y, obj, cx, cy) <= 1]
             if blockers:
                 _, x, y, obj = min(blockers, key=lambda entry: (
                     entry[0], self.caster_rank(client, entry[3])))
@@ -11426,7 +11453,7 @@ class FarmTask(BotTask):
         # steps, and health is above the critical floor, turn and fight one of
         # them, the most wounded, through the breakout latch until it dies.
         adjacent = [(x, y, obj) for x, y, obj in visible_threats
-                    if max(abs(x - cx), abs(y - cy)) <= 1]
+                    if body_gap(x, y, obj, cx, cy) <= 1]
         # A pursuit is consecutive steps, close in time, against at least one
         # of the same attackers; anything else starts a new count.
         adjacent_ids = {obj.target_id for _, _, obj in adjacent}
@@ -11455,7 +11482,9 @@ class FarmTask(BotTask):
         # melee stand remains otherwise. Between casts she keeps running.
         spell = (self.combat_spell_item(client)
                  if self.spell_only_training(client) else None)
-        near = sum(max(abs(tx - cx), abs(ty - cy)) <= 4 for tx, ty in threats)
+        near = (sum(body_gap(x, y, obj, cx, cy) <= 4 for x, y, obj in visible_threats)
+                if visible_threats else
+                sum(max(abs(tx - cx), abs(ty - cy)) <= 4 for tx, ty in threats))
         cast_floor = self.pack_flee_line(client, [
             (max(abs(tx - cx), abs(ty - cy)), tx, ty, obj)
             for tx, ty, obj in visible_threats
@@ -11585,7 +11614,7 @@ class FarmTask(BotTask):
         # Spell-only training never swings at its target while retreating.
         defensive = next((
             (x, y, obj) for x, y, obj in m.targets(friendly=False)
-            if fight and not emergency_disengage and len(threats) == 1 and
+            if fight and not emergency_disengage and len(visible_threats) == 1 and
             obj.target_id == engaged_id and
             not self.spell_only_training(client)), None)
         if defensive is None:
@@ -14778,7 +14807,8 @@ class BuyShopUpgradeTask(BotTask):
         points = protection_need.points(client)
         protection_score = (
             0 if shown is None or named is not None and named.protections else
-            round(defence_worth(points, shown.protections)))
+            round(defence_worth(points, shown.protections,
+                                off=_replaced_protections(client, candidate))))
         attack_score = 0
         attacks = re.search(r"\(Attacks:\s*([^)]*)\)", feedback, re.I)
         if attacks is not None:

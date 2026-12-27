@@ -20822,7 +20822,7 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
             self.assertTrue(trip.navigation.strict_safety, trip.name)
         follow = circuit._new_apartment_storage(client).task.then_retrieve
         self.assertIsInstance(follow, RetrieveItemsTask)
-        self.assertEqual(follow.max_weight_ratio, circuit.STORE_WEIGHT)
+        self.assertEqual(follow.max_weight_ratio, circuit.STOCK_RETRIEVAL_WEIGHT)
         book = Item(1, item_type=c.TYPE_BOOK, quality=80, name="book of tales")
         self.assertTrue(follow.predicate(book))
         # Books are never stored, even unidentified: they are sold.
@@ -40272,9 +40272,9 @@ class GearScorerTests(unittest.TestCase):
         report = equipment_report(client, policy, carried_gear_score(client, policy))
         family = next(f for f in report["families"] if f["type"] == c.TYPE_GIRDLE)
         self.assertEqual(family["new_choice"]["name"], "forged meteoric steel belt")
-        # AC +1 (20) and 4 x 4.8% protections at condition 95 (149), over
+        # AC +1 (20) and 4 x 4.8% protections at condition 95 with the girdle off (151), over
         # the girdle's 4 x 1.6% at condition 80 (50).
-        self.assertEqual(family["new_choice"]["new_score"], 169)
+        self.assertEqual(family["new_choice"]["new_score"], 171)
         self.assertEqual(family["worn"][0]["new_score"], 50)
 
     def test_style_profiles_value_the_same_gear_differently(self):
@@ -40331,7 +40331,7 @@ class GearScorerTests(unittest.TestCase):
         scorer = gear_scorer(client, InventoryPolicy())
         self.assertEqual(task._upgrade_score(client, stock),
                          scorer.value(stock) - scorer.value(girdle))
-        self.assertEqual(task._upgrade_score(client, stock), 169 - 50)
+        self.assertEqual(task._upgrade_score(client, stock), 171 - 50)
 
     def test_capped_armours_still_rank_below_zero(self):
         # A 0.30 cap costs more than either armour gives: values are signed,
@@ -58398,12 +58398,60 @@ class InventoryStorageTests(unittest.TestCase):
             self.assertIn(61, {item.tag for item in circuit._storable_items(
                 client, keep_unknown=circuit._keep_unknown(client))})
 
-    def test_the_chest_never_loads_her_back_up_but_for_her_bag(self):
+    def test_what_is_for_sale_never_loads_her_back_up_or_takes_her_bags_room(self):
+        # Limit 100 kg in all of it.
         client, circuit = self._client(), self._circuit()
-        for due, ratio in ((False, circuit.STORE_WEIGHT), (True, circuit.STOCK_RETRIEVAL_WEIGHT)):
-            with patch.object(circuit, "_bag_fetch_due", return_value=due):
-                trip = circuit._new_apartment_storage(client)
-            self.assertEqual(trip.task.then_retrieve.max_weight_ratio, ratio)
+        client.state.stats["weight_limit"] = 100
+        client.state.place_item(Item(62, item_type=c.TYPE_BOOK, weight=48.0, name="book"), 7)
+        nuggets = [Item(70 + n, item_type=c.TYPE_NUGGET, quality=100, weight=6.0,
+                        name=f"gold nugget of size {n}") for n in range(4)]
+        bag = Item(80, item_type=c.TYPE_CONTAINER, quality=80, condition=80, weight=5.0,
+                   flags=c.ITEM_MAGICAL, name="wool bag of medium holding")
+        none = patch("atrinik_bot.tasks._quest_wanted_names", return_value=frozenset())
+        with none, patch.object(circuit, "_cash_short", return_value=True), \
+                patch("atrinik_bot.navigation.storage.bag_wanted", return_value=True):
+            wants = circuit._chest_wants(client, [*nuggets, bag])
+            self.assertIn(80, wants)
+            self.assertEqual(len(wants & {70, 71, 72, 73}), 2)       # 48 + 5 + 12 of 65
+            # Put away before she was short, they come back out all the same.
+            circuit._deposited_tags = {
+                item.tag: (82, item.name) for item in nuggets}
+            self.assertEqual(len(circuit._chest_wants(client, [*nuggets, bag])), 3)
+        # Books for sale come out only while the load does not slow her.
+        sale = circuit._new_apartment_storage(client).task.then_retrieve
+        book = Item(90, item_type=c.TYPE_BOOK, quality=80, name="book of tales")
+        self.assertTrue(sale.predicate(book))
+        client.state.place_item(Item(63, item_type=c.TYPE_BOOK, weight=20.0, name="book"), 7)
+        self.assertFalse(sale.predicate(book))
+
+    def test_a_small_drop_sends_no_overloaded_her_home(self):
+        client, circuit = self._client(), self._circuit()
+        client.state.stats["weight_limit"] = 100
+        client.state.place_item(Item(62, item_type=c.TYPE_BOOK, weight=70.0, name="book"), 7)
+        with patch("atrinik_bot.tasks._quest_wanted_names", return_value=frozenset()), \
+                patch.object(circuit, "_cash_short", return_value=False), \
+                patch.object(circuit, "_errand_waits", return_value=False), \
+                patch.object(circuit, "_keep_unknown", return_value=False):
+            client.state.place_item(Item(63, item_type=c.TYPE_NUGGET, quality=100, weight=0.01,
+                                         name="gold nugget of small size"), 7)
+            self.assertFalse(circuit._needs_apartment_storage(client))
+            client.state.place_item(Item(64, item_type=c.TYPE_NUGGET, quality=100, weight=6.0,
+                                         name="gold nugget of big size"), 7)
+            self.assertTrue(circuit._needs_apartment_storage(client))
+
+    def test_the_cures_money_trip_takes_her_gems_from_where_they_lie(self):
+        client, circuit = self._client(), self._circuit()
+        client.state.map.path = FarmCircuitTask.APARTMENT
+        nugget = Item(60, item_type=c.TYPE_NUGGET, quality=100, weight=0.1,
+                      name="gold nuggets of small size")
+        first, second = FarmCircuitTask.APARTMENT_CHESTS
+        with patch("atrinik_bot.tasks._quest_wanted_names", return_value=frozenset()):
+            self.assertTrue(circuit._cure_funding_wants(client)(nugget))
+            self.assertEqual(circuit._new_cure_funding(client).navigation.destination_xy, first)
+            client.state.apartment_storage = [
+                {"name": nugget.name, "type": c.TYPE_NUGGET, "spot": list(second),
+                 "weight": 0.1, "quantity": 1, "time": time.time()}]
+            self.assertEqual(circuit._new_cure_funding(client).navigation.destination_xy, second)
 
     def test_her_second_chest_takes_what_the_full_first_one_refuses(self):
         # Live, the cheap apartment's 225 kg chest refused every deposit as
@@ -59076,14 +59124,15 @@ class InventoryStorageTests(unittest.TestCase):
         self.assertAlmostEqual(storage.bag_factor(renamed), 0.30)
         self.assertEqual(storage.best_bag([bag, fine, renamed]), renamed)
         circuit = self._circuit()
-        # Light: both bags go home.
+        # Light: both bags go home, and so do gems she need not sell.
         self.assertEqual({item.tag for item in circuit._storable_items(client)},
-                         {bag.tag, fine.tag})
+                         {bag.tag, fine.tag, gem.tag})
         self.assertFalse(asyncio.run(circuit._fill_bag(client)))
         # Above half her limit she keeps the best one, and fills it with gems.
         client.state.place_item(Item(14, item_type=c.TYPE_FOOD, quality=80,
                                      weight=55.0, name="anvil cake"), 7)
-        self.assertEqual({item.tag for item in circuit._storable_items(client)}, {bag.tag})
+        self.assertEqual({item.tag for item in circuit._storable_items(client)},
+                         {bag.tag, gem.tag})
         server = ContainerServer(client)
 
         def tick(quiet=True):

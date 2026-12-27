@@ -9,7 +9,7 @@ from unittest import mock
 
 from . import constants as c, damage_sources, protection_need as need
 from .client import AtrinikClient, ClientConfig
-from .equipment import GearScorer
+from .equipment import GearScorer, base_to_json, parse_description
 from .model import Item
 from .tasks import InventoryPolicy, carried_gear_score, learn_from_fight
 
@@ -87,6 +87,36 @@ class WorthTests(Fixture):
         self.assertGreater(self.value(piece, bare), self.value(piece))
         self.assertGreater(self.value(piece), self.value(piece, full))
 
+    def test_a_better_piece_against_the_same_damage_replaces_the_worn_one(self):
+        def mail(tag, percent, worn=False):
+            shown = ", ".join(f"{kind} +{percent}%" for kind in
+                              ("impact", "slash", "cleave", "pierce"))
+            return amulet(tag, f"(Protections: {shown})", worn, c.TYPE_ARMOUR)
+        for on, off in ((20, 26), (30, 40), (35, 50)):
+            worn, better = mail(1, on, worn=True), mail(2, off)
+            client = self.client(worn, better)
+            policy = InventoryPolicy()
+            scorer = GearScorer(client, policy, carried_gear_score(client, policy))
+            self.assertTrue(scorer.beats(better, [worn])[0], (on, off))
+            self.assertGreater(scorer.fallback(better), scorer.fallback(worn) + 15)
+            # And once worn it stays.
+            worn, better = mail(1, on), mail(2, off, worn=True)
+            client = self.client(worn, better)
+            scorer = GearScorer(client, policy, carried_gear_score(client, policy))
+            self.assertFalse(scorer.beats(worn, [better])[0], (on, off))
+
+    def test_a_harm_is_not_softened_by_her_other_pieces(self):
+        # The server takes it off after the rest is combined (living.c):
+        # from 61% slash to 31%, whatever else she wears.
+        harm = amulet(1, "(Protections: slash -30%)")
+        worn = amulet(1, "(Protections: slash -30%)", worn=True)
+        bare = self.client(harm, protections={**HERS, "slash": 0})
+        cost = need.points(self.client())["-slash"]
+        self.assertGreater(cost, 2 * need.points(self.client())["slash"])
+        self.assertLess(self.value(harm), -30 * 0.7 * cost)
+        self.assertEqual(self.value(harm), self.value(worn))
+        self.assertLess(self.value(harm), self.value(harm, bare))
+
     def test_two_equal_pieces_never_swap_for_ever(self):
         for first, second in (("fire +16%", "cold +26%"), ("fire +16%", "fire +17%"),
                               ("fire +30%", "drain +60%")):
@@ -128,6 +158,23 @@ class FightTests(Fixture):
         worn = self.client(amulet(1, "(reflect spells)", worn=True))
         seen = self.fight(worn, "magic bullet hit you for 17 (0) weapon magic damage.")
         self.assertAlmostEqual(seen[need.REFLECT_SPELLS], 100)
+
+    def test_reflection_known_only_from_examining_counts_too(self):
+        worn = Item(tag=1, name="shield of the Quiet Pool", item_type=c.TYPE_SHIELD, quality=80,
+                    condition=80, flags=c.ITEM_APPLIED)
+        worn.extra["gear_examine"] = {"name": worn.name, "at": 0.0, "base": base_to_json(
+            parse_description("(ac+3) (reflect spells)"))}
+        seen = self.fight(self.client(worn),
+                          "magic bullet hit you for 17 (0) weapon magic damage.")
+        self.assertAlmostEqual(seen[need.REFLECT_SPELLS], 100)
+
+    def test_a_hit_counts_once(self):
+        client = self.client()
+        line = (NOW, 0, "", "ogre hit you for 18 (0) slash damage.")
+        need.note_fight(client, [line], NOW, 10)
+        need.note_fight(client, [line, (NOW + 2, 0, "", "ogre hit you for 5 (0) slash damage.")],
+                        NOW + 3, 10)
+        self.assertEqual(client.state.damage_seen, {"slash": 23})
 
     def test_chat_and_old_lines_do_not_count(self):
         client = self.client()

@@ -222,11 +222,13 @@ def parse_description(text: str) -> BaseStats | None:
 
 
 def defence_worth(points: dict[str, float], protections: Iterable[tuple[str, float]],
-                  specials: Iterable[str] = (), *, worn: bool = False) -> float:
+                  specials: Iterable[str] = (), *,
+                  off: Iterable[tuple[str, float]] = ()) -> float:
     """What protections and specials are worth: the damage they save her
-    (protection_need.points), any other special SPECIAL_WEIGHT."""
+    (protection_need.points, protection_need.worth), any other special
+    SPECIAL_WEIGHT."""
     specials = tuple(specials)
-    return (protection_need.worth(points, protections, specials, worn=worn) +
+    return (protection_need.worth(points, protections, specials, off=off) +
             sum(SPECIAL_WEIGHT for name in specials
                 if name not in protection_need.REFLECTIONS))
 
@@ -1049,8 +1051,13 @@ class GearScorer:
 
     def defence(self, item: Item, protections: Iterable[tuple[str, float]],
                 specials: Iterable[str] = ()) -> float:
-        """What an item's protections and specials are worth to her."""
-        return defence_worth(self.points, protections, specials, worn=item.tag in self.worn)
+        """What an item's protections and specials are worth to her, with
+        what it replaces off (its own, when worn)."""
+        kept = {worn.tag for worn in self._rest(item)}
+        replaced = [self.context_stats(worn) or parse_description(worn.name)
+                    for tag, worn in self.worn.items() if tag not in kept]
+        return defence_worth(self.points, protections, specials, off=[
+            pair for stats in replaced if stats is not None for pair in stats.protections])
 
     def score(self, item: Item) -> int:
         """For ordering: the effective value, else the fallback."""

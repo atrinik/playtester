@@ -81,6 +81,13 @@ def body_squares(x: int, y: int, obj: MapObject | None) -> list[tuple[int, int]]
     return [(x + n % width, y + n // width) for n in range(parts)]
 
 
+def body_gap(x: int, y: int, obj: MapObject | None, to_x: int, to_y: int) -> int:
+    """How many squares to_x, to_y is from the nearest square of a creature
+    seen at x, y: 1 is beside it, 0 inside it."""
+    return min(max(abs(to_x - body_x), abs(to_y - body_y))
+               for body_x, body_y in body_squares(x, y, obj))
+
+
 # Floor, floor mask and wall: the per-sub-layer kinds the client keeps in fog.
 REMEMBERED_LAYER_KINDS = frozenset({0, 1, 4})
 

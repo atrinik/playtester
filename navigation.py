@@ -19421,8 +19421,8 @@ class FarmCircuitTask(BotTask):
     def _needs_apartment_storage(self, client: AtrinikClient) -> bool:
         """Whether to take what is not her active set home: for a valuable,
         or once STORE_BATCH items wait, with her other errands
-        (_errand_waits), and at once when she carries more than
-        STORE_WEIGHT of her limit; or to fetch her bag of holding, which
+        (_errand_waits), and at once when that lightens a load of more than
+        STORE_WEIGHT of her limit (_sheds_load); or to fetch her bag of holding, which
         she needs from storage.BAG_NEEDED (50%) of her limit, earlier than
         STORE_WEIGHT on purpose: the bag is what keeps her below it."""
         # The upgrade and sacks keep their own retries (_upgrade_retry_at,
@@ -19445,7 +19445,7 @@ class FarmCircuitTask(BotTask):
         return bool(items) and (
             any(policy.apartment_valuable(item) for item in items) or
             len(items) >= self.STORE_BATCH or
-            policy.weight_ratio(client) >= self.STORE_WEIGHT)
+            self._sheds_load(client, items))
 
     def _needs_mass_identification(self, client: AtrinikClient) -> bool:
         """Identify-all at the cheapest smith she can reach, once her wallet
@@ -20120,9 +20120,9 @@ class FarmCircuitTask(BotTask):
         indexer = self._chest_indexer(spot)
         name = self._container_at(client, spot)
         sack = self._sack_at(client, spot)
+        policy = InventoryPolicy(plus_n_effect=live_plus_n_effect(client))
         if sack is not None:
             # A sack holds its own kind only.
-            policy = InventoryPolicy()
             tags = {tag for tag in tags
                     if (item := client.state.items.get(tag)) is not None and
                     storage.sack_kind(item, policy.identified(item)) == sack["kind"] and
@@ -20133,13 +20133,13 @@ class FarmCircuitTask(BotTask):
         deposit = DepositItemsTask(
             name, predicate=lambda item: item.tag in tags, indexer=indexer,
             then_retrieve=RetrieveItemsTask(
-                name, predicate=InventoryPolicy(
-                    plus_n_effect=live_plus_n_effect(client)).sellable_junk,
+                # For a sale only up to the load that slows her; what she
+                # will wear or use may take her past it for a while.
+                name, predicate=lambda item: (
+                    policy.weight_ratio(client) < self.STORE_WEIGHT and
+                    policy.sellable_junk(item)),
                 select=self._chest_wants, indexer=indexer,
-                # Never back to a load that slows her, but for the bag that
-                # lightens it.
-                max_weight_ratio=self.STOCK_RETRIEVAL_WEIGHT
-                if self._bag_fetch_due(client) else self.STORE_WEIGHT))
+                max_weight_ratio=self.STOCK_RETRIEVAL_WEIGHT))
         self._storage_deposit = deposit
         task = NavigateThenTask(
             self.graph, self._apartment(client), deposit,
@@ -20607,29 +20607,30 @@ class FarmCircuitTask(BotTask):
             bag = storage.best_bag(contents)
             if bag is not None:
                 wants.add(bag.tag)
+        # What is for sale comes out STORE_BATCH of a kind at a time, and
+        # only in the room under STORE_WEIGHT left after everything else
+        # wanted, so retrieval (in chest order, up to
+        # STOCK_RETRIEVAL_WEIGHT) never takes it in place of an upgrade or
+        # her bag. Spare gear no build of hers uses (_surplus_equipment,
+        # judged with the open chest) is part of it, so the chest keeps only
+        # what has a later use and has room; never on a swap trip (its set
+        # comes first).
+        here = [item for item in contents if item.tag in chest]
+        for_sale: list[list[Item]] = []
         if self._cash_short(client):
-            dead = dead_weight_consumables(
-                client, [item for item in contents if item.tag in chest])
-            wants.update(item.tag for item in dead[:self.STORE_BATCH])
-            wants.update(item.tag for item in sellable_valuables(
-                client, [item for item in contents if item.tag in chest])[:self.STORE_BATCH])
-        # Spare gear no build of hers uses (_surplus_equipment, judged with
-        # the open chest) comes out for the next junk sale, so the chest
-        # keeps only what has a later use and has room: never on a swap
-        # trip (its set comes first), STORE_BATCH at a time, and only in
-        # the room under STORE_WEIGHT left after everything else wanted, so
-        # retrieval (in chest order, up to STOCK_RETRIEVAL_WEIGHT) never
-        # takes a spare in place of an upgrade or her bag.
+            # Gems put away when she was not short come back all the same.
+            sent = getattr(self._storage_deposit, "sent_tags", ())
+            for_sale += [dead_weight_consumables(client, here), sellable_valuables(
+                client, [item for item in contents if item.tag not in sent])]
         if not self._swap_build:
-            limit = float(state.stats.get("weight_limit", 0) or 0)
-            room = limit * self.STORE_WEIGHT - sum(
-                item.weight * item.quantity
-                for item in (*state.inventory,
-                             *(item for item in contents if item.tag in wants)))
+            for_sale.append(self._surplus_equipment(client, here, extra=contents))
+        room = float(state.stats.get("weight_limit", 0) or 0) * self.STORE_WEIGHT - sum(
+            item.weight * item.quantity
+            for item in (*state.inventory,
+                         *(item for item in contents if item.tag in wants)))
+        for items in for_sale:
             taken = 0
-            for item in self._surplus_equipment(
-                    client, [item for item in contents if item.tag in chest],
-                    extra=contents):
+            for item in items:
                 weight = item.weight * item.quantity
                 if taken >= self.STORE_BATCH:
                     break
@@ -21548,7 +21549,8 @@ class FarmCircuitTask(BotTask):
                 self.clock() >= self._cure_funding_retry_at)
 
     def _cure_funding_wants(self, client: AtrinikClient) -> Callable[[Item], bool]:
-        """What to take from the chest: identified sellable junk and
+        """What to take from the chest: identified sellable junk, gems and
+        nuggets (tasks.sellable_valuables),
         consumables she never uses (tasks.dead_weight_consumables), and the
         unidentified stock too once identify-all is affordable."""
         policy = InventoryPolicy(plus_n_effect=live_plus_n_effect(client))
@@ -21556,18 +21558,24 @@ class FarmCircuitTask(BotTask):
                     identify_smith(client)[3] + IDENTIFY_RESERVE)
         return lambda item: (
             policy.sellable_junk(item) or
+            bool(sellable_valuables(client, [item])) or
             bool(dead_weight_consumables(client, [item])) or
             (identify and policy.apartment_unidentified(item) and
              identifiable(client, item)))
 
     def _new_cure_funding(self, client: AtrinikClient) -> NavigateThenTask:
-        spot = self._spots(client)[0]
+        # Where most of her gems lie, else her first container.
+        spot = self._spot_holding(
+            client, lambda row: row.get("type") in storage.GEM_TYPES)
+        if spot not in {storage.row_spot(row) for row in storage.stored(client.state)
+                        if row.get("type") in storage.GEM_TYPES}:
+            spot = self._spots(client)[0]
         task = NavigateThenTask(
             self.graph, self._apartment(client),
             RetrieveItemsTask(
                 self._container_at(client, spot),
                 predicate=self._cure_funding_wants(client),
-                indexer=self._chest_indexer(),
+                indexer=self._chest_indexer(spot),
                 max_weight_ratio=self.STOCK_RETRIEVAL_WEIGHT),
             destination_xy=spot, combat_approach=True)
         task.apartment_path = self._apartment(client)
@@ -21768,18 +21776,18 @@ class FarmCircuitTask(BotTask):
         # gear, her set, a refused deposit) never sends her for each drop.
         return bool(junk) and (
             self._cure_shortfall(client) or len(junk) >= self.STORE_BATCH or
-            self._sale_sheds_load(client, junk))
+            self._sheds_load(client, junk))
 
-    # A weight-triggered sale sheds at least this share of her limit,
+    # A sale or storage trip for weight sheds at least this share of her limit,
     # unless it brings her back under STORE_WEIGHT.
     SALE_MIN_SHED = 0.05
 
-    def _sale_sheds_load(self, client: AtrinikClient, junk: list[Item]) -> bool:
+    def _sheds_load(self, client: AtrinikClient, items: list[Item]) -> bool:
         limit = float(client.state.stats.get("weight_limit", 0) or 0)
         ratio = InventoryPolicy().weight_ratio(client)
         if limit <= 0 or ratio < self.STORE_WEIGHT:
             return False
-        shed = sum(item.weight * item.quantity for item in junk) / limit
+        shed = sum(item.weight * item.quantity for item in items) / limit
         return shed >= self.SALE_MIN_SHED or ratio - shed < self.STORE_WEIGHT
 
     def _new_junk_sale(self, client: AtrinikClient) -> NavigateThenTask:

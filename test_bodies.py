@@ -1,8 +1,10 @@
 """Creatures that stand on several squares (model.body_squares)."""
 
 import asyncio
+import time
 import types
 import unittest
+from unittest.mock import AsyncMock, patch
 
 from . import constants as c
 from .model import GameState, MapObject, MapState, body_squares
@@ -86,6 +88,61 @@ class BodyTests(unittest.TestCase):
             self.assertEqual(len(sent), 1)
             # It stands on 9-10, 7-8, whichever square it is seen on: away is west.
             self.assertEqual(sent[0][0], -1)
+
+    def retreating(self, client, node, hp=90):
+        client.state.stats.update(hp=hp, maxhp=100, speed=1.0, sp=50, maxsp=50)
+        sent = []
+
+        async def move(direction, run=False):
+            sent.append(direction)
+
+        async def combat(on, force=False):
+            sent.append("fight" if on else "calm")
+
+        async def nothing(*_args, **_kwargs):
+            return True
+        client.move, client.set_combat, client.clear_actions = move, combat, nothing
+        client.target_at = client.target = nothing
+        client.record_action = lambda *_args, **_kwargs: None
+        task = FarmTask(zone="/m")
+        task.map_node = node
+        return task, sent
+
+    def test_one_big_attacker_is_still_one_attacker(self):
+        node = MapNode("/m", width=17, height=17)
+        node.terrain = {(x, y): 1 for x in range(17) for y in range(17)}
+        client = self.client((9, 8, dragon(0)))
+        task, sent = self.retreating(client, node)
+        task._engaged_target = (99, "/m", 9, 8, time.monotonic())
+        with patch("atrinik_bot.tasks.select_target", AsyncMock(return_value=True)):
+            self.assertTrue(asyncio.run(task.low_health_retreat(client)))
+        self.assertIn("fight", sent)
+
+    def test_cornered_by_the_near_side_of_a_big_one_she_fights(self):
+        # It stands on 9-10, 9-10 but is seen on its far corner; the square
+        # it covers is her only way out.
+        node = MapNode("/m", width=17, height=17)
+        node.terrain = {(8, 8): 1, (9, 9): 1}
+        node.blocked = {(x, y) for x in range(17) for y in range(17)} - set(node.terrain)
+        client = self.client((10, 10, dragon(3)))
+        task, sent = self.retreating(client, node)
+        with patch("atrinik_bot.tasks.select_target", AsyncMock(return_value=True)):
+            for _ in range(2):
+                self.assertTrue(asyncio.run(task.low_health_retreat(client)))
+        self.assertEqual(sent[-1], "fight")
+
+    def test_a_retreat_square_is_no_obstacle_while_she_cannot_move(self):
+        client = self.client()
+        client.state.stats["speed"] = 1.0
+        task = FarmTask(zone="/m")
+        task._retreat_attempt = ("/m", 8, 8, 9, 8, 100.0)
+        with patch("atrinik_bot.tasks.ailments.active", return_value=[object()]):
+            self.assertTrue(task.retreat_ack_pending(client, 110.0))
+        self.assertFalse(task.retreat_ack_pending(client, 120.0))
+        self.assertEqual(task._retreat_blocked, {("/m", 9, 8)})
+        # And a square that was one is tried again later.
+        task.retreat_ack_pending(client, 151.0)
+        self.assertEqual(task._retreat_blocked, set())
 
     def test_a_bullet_would_hit_any_square_of_a_bystander(self):
         node = MapNode("/m", width=17, height=17)
