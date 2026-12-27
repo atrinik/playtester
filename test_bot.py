@@ -58580,6 +58580,23 @@ class InventoryStorageTests(unittest.TestCase):
         self.assertEqual(circuit._storage_spot(client), second)
         self.assertAlmostEqual(circuit._storage_retry_at - circuit.clock(), 1800, delta=5)
         self.assertFalse(client.state.apartment_full)
+        # Nor does the last one when it refuses all she brings on from one
+        # that took small things: one heavy piece is no full apartment.
+        circuit = self._circuit()
+        circuit._storage = no_room(circuit._new_apartment_storage(client))
+        asyncio.run(circuit._tick_running_service(client))
+        circuit._storage = refused(circuit._new_apartment_storage(client))
+        asyncio.run(circuit._tick_running_service(client))
+        self.assertAlmostEqual(circuit._storage_retry_at - circuit.clock(), 1800, delta=5)
+        self.assertFalse(client.state.apartment_full)
+        self.assertEqual(circuit._storage_spot(client), first)
+        self.assertIsNone(circuit._upgrade_due(client))
+        # When neither takes anything, it is.
+        for _ in range(2):
+            circuit._storage = refused(circuit._new_apartment_storage(client))
+            asyncio.run(circuit._tick_running_service(client))
+        self.assertTrue(client.state.apartment_full)
+        client.state.apartment_full = False
         # A refusal that is not about room sends her nowhere.
         circuit = self._circuit()
         trip = no_room(circuit._new_apartment_storage(client))

@@ -16797,6 +16797,8 @@ class FarmCircuitTask(BotTask):
         # Apartment containers that said they are full (by square), until
         # when storage tries another one first (_storage_spot).
         self._full_spots: dict[tuple[int, int], float] = {}
+        # Those of them that still took small things (_tick_running_service).
+        self._small_room: set[tuple[int, int]] = set()
         # A failed apartment upgrade (_upgrade_due) waits until then.
         self._upgrade_retry_at = 0.0
         # A failed sack purchase or placement (_sack_due) waits until then.
@@ -19885,6 +19887,7 @@ class FarmCircuitTask(BotTask):
         old = self._apartment(client)
         move_into_apartment(client, target)
         self._full_spots.clear()
+        self._small_room.clear()
         self._storage_retry_at = self.clock()
         log.info("bought the %s apartment; putting her things away",
                  APARTMENT_LAYOUTS[target].tier)
@@ -23190,6 +23193,7 @@ class FarmCircuitTask(BotTask):
             log.info("storage trip planned for her old apartment; planning again")
             self._storage, self._storage_deposit = None, None
             self._full_spots.clear()
+            self._small_room.clear()
             self._storage_retry_at = self.clock()
             return True
         if self._bank_sync is not None:
@@ -23721,10 +23725,22 @@ class FarmCircuitTask(BotTask):
                     held = self._full_spots.get(spot, 0.0)
                     self._full_spots[spot] = self.clock() + self.STORAGE_FULL_RETRY_SECONDS
                     full = self._open_spot(client) is not None
-                    if not full:
+                    if full:
+                        self._small_room.add(spot)
+                    else:
                         self._full_spots[spot] = held
                 elif spot is not None and full:
                     self._full_spots[spot] = self._storage_retry_at
+                    self._small_room.discard(spot)
+                    if self._open_spot(client) is None and self._small_room:
+                        # She brought only what another one had no room for:
+                        # that one is open again after the usual wait, and
+                        # her apartment is not full.
+                        for other in (*self._small_room, spot):
+                            self._full_spots.pop(other, None)
+                        self._small_room.clear()
+                        self._storage_retry_at = self.clock() + 1800.0
+                        full = False
                 if spot is not None and full:
                     # A full chest: the next one, if any, right away.
                     nxt = self._open_spot(client)
