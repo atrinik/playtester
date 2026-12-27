@@ -41159,7 +41159,7 @@ class WebTests(RouteDeathReachIsolation, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status, 200)
         self.assertIn(b"Atrinik Observer", page)
         self.assertIn(b'data-tab="activity"', page)
-        self.assertIn(b"/app.js?v=76", page)
+        self.assertIn(b"/app.js?v=77", page)
         self.assertIn(b"/style.css?v=39", page)
         status, script = await self.request("GET", "/app.js")
         self.assertEqual(status, 200)
@@ -44580,7 +44580,7 @@ class MindViewTests(unittest.IsolatedAsyncioTestCase):
         # script has loaded (the Sera panel's state is defined after this).
         self.assertIn("if (init) return;", section)
         # The page asks for the new versions, which the home-lab role pins.
-        self.assertIn("/app.js?v=76", html)
+        self.assertIn("/app.js?v=77", html)
         self.assertIn("/style.css?v=39", html)
 
     def test_the_graph_is_drawn_whole_and_only_changed_where_her_knowledge_did(self):
@@ -69218,10 +69218,11 @@ from .test_reading import (BookcaseTests, LibraryIndexTests,  # noqa: E402,F401
                            TripReturnTests)
 
 # Looking around a map she explores (test_looking.py).
+from .test_hunts import DoorTests, HuntTests, RatingTests  # noqa: E402,F401
 from .test_looking import LookAroundTests, RealGraphTests, SceneryNameTests  # noqa: E402,F401
 
 # Autoplay's chooser and its trips (test_agenda.py).
-from .test_agenda import (ExploreChoiceTests, OutingTests,  # noqa: E402,F401
+from .test_agenda import (ExploreChoiceTests, HuntChoiceTests, OutingTests,  # noqa: E402,F401
                           QuestChoiceTests, QuestKeyTests, QuestStepTests,
                           TriesTests, WayHomeTests)
 

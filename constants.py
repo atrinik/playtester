@@ -226,6 +226,7 @@ MAP2_OCCLUDER_RESERVED = 0xC0F0
 MAP2_OCCLUDER_VERTICAL_RESERVED = 0xF0
 MAP_EXT_RGB16 = MAP_EXT_LIGHT_RGB
 ANIM_MOVING = 0x01
+ANIM_ATTACKING = 0x02
 # How many squares wide each multi-square shape is, by the shape number of
 # MAP2's quick_pos (shape << 4 | part; the parts run row by row), and how
 # many parts it has: 1x2, 2x1, 2x2, 2x3, 3x2, 3x3 (width x height).

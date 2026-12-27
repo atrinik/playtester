@@ -84,7 +84,7 @@ SYSTEM = {
 
 DOING = {"farm": "hunting at", "respawn-wait": "waiting for creatures to come back at",
          "rest": "resting", "waiting": "waiting about", "town": "on errands in town",
-         "quest": "on quests", "explore": "exploring", "reading": "reading",
+         "quest": "on quests", "hunt": "hunting dragons", "explore": "exploring", "reading": "reading",
          "errand": "on errands", "recovery": "getting back on your feet",
          "travel": "walking to and around", "stopped": "standing still, told to stop"}
 # These name the farm they are about; trips have lines of their own.

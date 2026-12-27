@@ -1690,7 +1690,7 @@ const mins = m => span((m || 0) * 60);
 const percent = x => `${Math.round(x * 100)}%`;
 const plural = (n, one, many = `${one}s`) => `${Number(n).toLocaleString()} ${n === 1 ? one : many}`;
 const STALL_WORDS = { held: "Held by something she can't see", pacing: "Pacing back and forth", circling: "Walking in circles", idle: "Standing idle" };
-const DOING_WORDS = { farm: "farming", "respawn-wait": "waiting for respawns", rest: "resting", waiting: "waiting", town: "town errands", quest: "quests", explore: "exploring", reading: "reading", errand: "other errands", recovery: "recovering", travel: "travelling", "go-here": "going where you sent her", stopped: "stopped", other: "other" };
+const DOING_WORDS = { farm: "farming", "respawn-wait": "waiting for respawns", rest: "resting", waiting: "waiting", town: "town errands", quest: "quests", hunt: "hunting", explore: "exploring", reading: "reading", errand: "other errands", recovery: "recovering", travel: "travelling", "go-here": "going where you sent her", stopped: "stopped", other: "other" };
 const TRIP_WORDS = { town: "town errands", quest: "quests", key: "key hunts", explore: "exploring" };
 const tripWords = k => TRIP_WORDS[k] || String(k || "").replace(/-/g, " ");
 // A finding as [title, what the figures say].

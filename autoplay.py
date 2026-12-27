@@ -10,7 +10,7 @@ import sqlite3
 import time
 import weakref
 
-from . import (agenda, ailments, curiosity, guidance, lock_trials, reading, route_events,
+from . import (agenda, ailments, curiosity, guidance, hunts, lock_trials, reading, route_events,
                self_improvement, unlocks)
 from .client import AtrinikClient
 from .catalog_quest_tasks import (POLICIES, QuestStepTask, allow_quest_transit,
@@ -150,7 +150,7 @@ class AutoplayTask(BotTask):
         "farm-home-first": "Going home first: her farm is nearer from there",
     }
     # Her own trips (agenda.py), as phases.
-    OUTINGS = (agenda.QUEST, agenda.KEY, agenda.EXPLORE)
+    OUTINGS = (agenda.QUEST, agenda.KEY, agenda.EXPLORE, agenda.HUNT)
     # One of them ends after this long.
     TRIP_SECONDS = 90 * 60.0
     # A walk after something she read, as an exploring trip's walk to a map
@@ -476,6 +476,10 @@ class AutoplayTask(BotTask):
             # its walk crosses hazard maps as a quest's does.
             task = self.child.key_trip(choice.carrier, choice.lock_id)
             allow_quest_transit(task.navigation, client)
+        elif choice.kind == agenda.HUNT:
+            task = hunts.HuntTask(self.graph, choice.carrier,
+                                  margins=FarmCircuitTask.AGGRESSIVE_SAFETY)
+            allow_quest_transit(task.walk.navigation, client)
         else:
             task = reading.ExploreTask(self.graph, choice.maps, label=choice.label,
                                        safety=self.safety)
@@ -515,6 +519,8 @@ class AutoplayTask(BotTask):
                 path for path in choice.maps[1:] if path not in child.reached))
         if choice.kind == agenda.KEY:
             note_key_hunt(client, child, "done" if ended == agenda.DONE else why or ended)
+        if choice.kind == agenda.HUNT and ended == agenda.DONE:
+            why = child.result
         if ended == agenda.FAILED:
             client.note_trip_failure(why, closing_friend(self.graph, why))
         waits = self.agenda.finish(client, choice, ended, why, since=self._outing_epoch)

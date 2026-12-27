@@ -65,7 +65,7 @@ REFUSAL_ACTIONS = frozenset({
     "farm-area-quarantine", "farm-route-death-hold", "recovery-home-unsafe-route",
 })
 COMBAT_ACTIONS = frozenset({
-    "farm-pack-cast", "lone-cast", "navigation-pressed",
+    "farm-pack-cast", "lone-cast", "lone-bolt", "navigation-pressed",
     "farm-pack-split", "navigation-pack-split",
     "navigation-cornered-cast", "navigation-cornered-fight",
     "navigation-unseen-attacker-cast",

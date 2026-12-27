@@ -62,6 +62,8 @@ class MapObject:
     animation_speed: int = 0
     # Which part of a multi-square object this is (constants.MULTIPART_SHAPES).
     quick_pos: int = 0
+    # What its animation shows it doing (constants.ANIM_MOVING, ANIM_ATTACKING).
+    anim_flags: int = 0
     # The object exactly as the server sent it, for the dashboard's drawn map
     # (scene_feed.py), which shows more of it than she needs.
     wire: bytes = field(default=b"", repr=False, compare=False)

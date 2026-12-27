@@ -21,7 +21,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 from typing import Any, Iterable
 
-from . import (constants as c, feedback_producers, navigation, planner, quest_keys, route_events,
+from . import (constants as c, feedback_producers, hunts, navigation, planner, quest_keys, route_events,
                unlocks)
 from .catalog_quest_tasks import (POLICIES, RECOMMENDED_QUEST_ORDER, active_part,
                                   quest_level, quest_transit_level, trip_danger)
@@ -30,6 +30,7 @@ from .route_blocks import active_subjects, map_subject
 QUEST = "quest"
 KEY = "key"
 EXPLORE = "explore"
+HUNT = "hunt"
 
 # How far above her combat level a quest step or an unseen map may be.
 NEAR_LEVELS = 5
@@ -78,7 +79,8 @@ class Choice:
     # The quest's part she set out for: a wait holds for that part only.
     part: str = ""
     maps: tuple[str, ...] = ()
-    # For a key: the monster that carries it, and the lock it opens.
+    # For a key: the monster that carries it, and the lock it opens. For a
+    # hunt: its door (hunts.Door).
     carrier: Any = None
     lock_id: str = ""
     # She cannot walk home from there: a quest is done in one go.
@@ -243,10 +245,15 @@ class Agenda:
         """Keep how ``choice``, started at ``since``, ended; how long it
         waits, as text."""
         now = time.time() if now is None else now
-        if choice.kind == EXPLORE:
+        if choice.kind in (EXPLORE, HUNT):
             self._keep(client, EXPLORE, {
-                "until": now + FARM_STRETCH_SECONDS, "level": None,
+                "until": now + FARM_STRETCH_SECONDS, "level": None, "last": choice.kind,
                 "why": "she farms for a while between trips"}, now)
+        if ended == DONE and choice.kind == HUNT:
+            self._keep(client, choice.key, {
+                "until": now + hunts.AGAIN_SECONDS, "level": None,
+                "why": why or "hunted lately"}, now)
+            return f"again after {clock_text(now + hunts.AGAIN_SECONDS)}"
         if ended == DONE:
             self._keep(client, choice.key, None, now)
             for path in choice.maps if choice.kind == EXPLORE else ():
@@ -371,7 +378,58 @@ class Agenda:
             decided, key = self._key(client, reach, one_way, home, access, now)
             if key is not None or not decided:
                 return key
-        return self._explore(client, reach, one_way, now)
+        # Hunts and exploring trips share her time off the farm, in turns.
+        turns = [self._explore]
+        if farming and not self.waits(client, EXPLORE, now):
+            last = self.tries(client).get(EXPLORE, {}).get("last")
+            turns.insert(1 if last == HUNT else 0, self._hunt)
+        for turn in turns:
+            choice = turn(client, reach, one_way, now)
+            if choice is not None or self.undecided:
+                return choice
+        return None
+
+    def _hunt(self, client: Any, reach: Iterable[str], one_way: Iterable[str],
+              now: float) -> Choice | None:
+        """A dragon she can shoot from a doorway (hunts.py): one she has not
+        hunted yet first, then the best rated, then the nearest."""
+        answered, found = self.answers.ask(hunts.doors)
+        if not answered:
+            self.undecided = True
+            self.why = "working out which dragons she can shoot from a doorway"
+            return None
+        level = quest_transit_level(client)
+        quarantine = getattr(client.state, "farm_zone_quarantine", {}) or {}
+        marked = navigation.out_of_league_marks(client)
+        ready, why = [], ""
+        for door in found or ():
+            waits = self.waits(client, door.key, now)
+            closed = next((path for path in (door.outside, door.inside)
+                           if float(quarantine.get(path, 0.0) or 0.0) > now), "")
+            refused = (
+                f"no way to {door.outside}" if door.outside not in reach else
+                "no ready rod of recall" if not ready_rod(client) else
+                f"stays off {closed} for now" if closed else
+                "out of her league" if navigation.FarmTask._kind_key(door.named) in marked else
+                next((f"{path} is blocked by the owner"
+                      for path in (door.outside, door.inside)
+                      if map_subject(path) in active_subjects(client)), "") or
+                waits or hunts.refusal(client, door, level))
+            if refused:
+                why = why or f"{door.named}: {refused}"
+            else:
+                ready.append(door)
+        if not ready:
+            if why:
+                self.why += f"; no dragon to hunt ({why})"
+            return None
+        hops = navigation.map_hops(self.graph, client.state.map.path)
+        door = min(ready, key=lambda door: (
+            door.key in self.tries(client), -round(hunts.safety(client, door), 2),
+            hops.get(door.outside, len(self.graph.nodes)), door.key))
+        return Choice(HUNT, door.key, f"Hunting a {door.named} (level {door.level})",
+                      f"she can shoot it from a doorway; rated {hunts.safety(client, door):.2f}",
+                      maps=(door.outside, door.inside), carrier=door)
 
     def _quest(self, client: Any, reach: Iterable[str], one_way: Iterable[str],
                now: float) -> Choice | None:

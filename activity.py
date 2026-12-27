@@ -40,7 +40,7 @@ from .terrain import DAMAGE_OVER_TIME
 
 log = logging.getLogger(__name__)
 
-ACTIVITIES = ("farm", "respawn-wait", "rest", "waiting", "town", "quest", "explore",
+ACTIVITIES = ("farm", "respawn-wait", "rest", "waiting", "town", "quest", "hunt", "explore",
               "reading", "errand", "recovery", "travel", "go-here", "stopped", "other")
 
 # Samples (seconds): one this often, one when her activity or map changes but
@@ -120,7 +120,7 @@ def _live(task: Any) -> bool:
 
 # What each autoplay phase is; "adaptive-farming" is told by its circuit.
 PHASES = {
-    "bootstrap": "waiting", "intro-quest": "quest", "quest": "quest", "key": "quest",
+    "bootstrap": "waiting", "intro-quest": "quest", "quest": "quest", "key": "quest", "hunt": "hunt",
     "explore": "explore", "curiosity": "explore", "temple-food": "errand",
     "owner-hint": "errand", "lead-errand": "errand", "recovery": "recovery",
     "errand-home": "travel", "farm-home-first": "travel",
@@ -196,7 +196,8 @@ def doing(engine: Any) -> Doing:
             return _circuit(child)
         outing = getattr(task, "_outing", None)
         return Doing(PHASES.get(task.phase, "other"),
-                     str(outing.label if outing is not None else child.name))
+                     str(outing.label if outing is not None else child.name),
+                     bool(getattr(child, "resting", False)))
     if isinstance(task, FarmCircuitTask):
         return _circuit(task)
     if isinstance(task, RecoveryTask):
