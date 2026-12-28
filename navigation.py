@@ -16806,6 +16806,7 @@ class FarmCircuitTask(BotTask):
         # arrows may follow in a later batch.
         self._kit_bow = 0
         self._arrow_retry_at = 0.0
+        self._kit_visit_retry_at = 0.0
         # Those of them that still took small things (_tick_running_service).
         self._small_room: set[tuple[int, int]] = set()
         # A failed apartment upgrade (_upgrade_due) waits until then.
@@ -17011,6 +17012,7 @@ class FarmCircuitTask(BotTask):
     # is hungry, rather than farming hungry while an old backoff runs out.
     BACKOFF_ATTRIBUTES = (
         "_storage_retry_at", "_upgrade_retry_at", "_sack_retry_at", "_arrow_retry_at",
+        "_kit_visit_retry_at",
         "_identification_retry_at", "_bed_retry_at", "_selling_retry_at",
         "_cure_funding_retry_at", "_banking_retry_at", "_bank_sync_retry_at",
         "_shopping_retry_at", "_recall_shopping_retry_at",
@@ -19847,6 +19849,33 @@ class FarmCircuitTask(BotTask):
                 return held
         return self._storage_spot(client)
 
+    def _bow_kit_spot(self, client: AtrinikClient) -> tuple[int, int] | None:
+        """The container holding what her bow training lacks, the bow first,
+        then arrows; None when she can shoot, none of it is stored, or a
+        visit went there within ARROW_RETRY_SECONDS."""
+        state = client.state
+        level = builds.training_level(state) if self._trains_bow() else 0
+        if (not level or self.clock() < self._kit_visit_retry_at or
+                builds.training_kit(state) is not None):
+            return None
+        bow = builds.training_bow(state.inventory, level) is None
+        rows = storage.stored(state)
+        items = [self._stand_in(index, row) for index, row in enumerate(rows)
+                 if row["identified"] and not row["cursed"]]
+        found = ([builds.training_bow(items, level)] if bow else
+                 builds.stored_arrows(items, level))
+        wanted = {id(rows[-item.tag - 1]) for item in found if item is not None}
+        return self._spot_holding(client, lambda row: id(row) in wanted) if wanted else None
+
+    @staticmethod
+    def _stand_in(index: int, row: dict) -> Item:
+        """A stored row as an item, with a negative tag (_stored_gear)."""
+        return Item(-(index + 1), item_type=row["type"], name=row["name"],
+                    quantity=int(row.get("quantity", 1) or 1), weight=row["weight"],
+                    quality=row.get("quality", 80), condition=row.get("condition", 80),
+                    required_level=row.get("required_level", 0),
+                    flags=c.ITEM_MAGICAL if row.get("magical") else 0)
+
     def _spot_holding(self, client: AtrinikClient,
                       match: Callable[[dict], bool]) -> tuple[int, int]:
         """The container whose stored rows match most, else _storage_spot."""
@@ -20025,28 +20054,32 @@ class FarmCircuitTask(BotTask):
         state = client.state
         level = builds.training_level(state) if self._trains_bow() else 0
         if (not level or self.clock() < self._arrow_retry_at or
+                getattr(state, "apartment_restow", False) or
                 self._training_bow(client) is None):
             return 0
-        home = [Item(-(index + 1), item_type=row["type"], name=row["name"],
-                     quantity=int(row.get("quantity", 1) or 1), weight=row["weight"],
-                     quality=row.get("quality", 80), condition=row.get("condition", 80),
-                     required_level=row.get("required_level", 0))
+        home = [self._stand_in(index, row)
                 for index, row in enumerate(storage.stored(state))
                 if row["type"] == c.TYPE_ARROW and row["identified"] and not row["cursed"]]
         carried = builds.training_arrows(state.inventory, level)
         missing = (builds.BOW_TRAINING_ARROWS - builds.arrow_count(carried) -
                    builds.arrow_count(builds.stored_arrows(home, level)))
         weight = max((item.weight for item in (*carried, *home)), default=0.1)
+        # This trip goes on to the chest: what it leaves there makes room.
+        load = missing * weight - sum(
+            item.weight * item.quantity
+            for item in self._storable_items(client, keep_unknown=self._keep_unknown(client)))
         if (missing < self.ARROWS_LEAST or
                 BuyShopUpgradeTask.wallet_value(client) <
                 self.ARROW_BUDGET + self._spending_reserve(client) or
-                InventoryPolicy().weight_ratio(client) + missing * weight / max(
+                InventoryPolicy().weight_ratio(client) + load / max(
                     1.0, float(state.stats.get("weight_limit", 0) or 0)) >=
                 self.STORE_WEIGHT):
             return 0
         return missing
 
     def _new_arrow_trip(self, client: AtrinikClient, number: int) -> NavigateThenTask:
+        # From its start: a circuit made meanwhile does not go again.
+        self._arrow_retry_at = self.clock() + self.ARROW_RETRY_SECONDS
         path, xy = self.ARROW_SHOP
         task = NavigateThenTask(
             self.graph, path, BuyGroundItemsTask(
@@ -20057,9 +20090,8 @@ class FarmCircuitTask(BotTask):
         return optional_trip(task)
 
     def _settle_arrow_trip(self, client: AtrinikClient, task: NavigateThenTask) -> None:
-        """Bought or not, no other purchase before ARROW_RETRY_SECONDS: she
-        is never sent back and forth for arrows."""
-        self._arrow_retry_at = self.clock() + self.ARROW_RETRY_SECONDS
+        """Record the purchase. Bought or not, no other before
+        ARROW_RETRY_SECONDS: she is never sent back and forth for arrows."""
         bought = task.status == TaskStatus.COMPLETE
         record = getattr(client, "record_action", None)
         if record is not None:
@@ -20223,7 +20255,13 @@ class FarmCircuitTask(BotTask):
         if self._restow_pickup_due(client):
             return self._new_restow_pickup(client)
         tags = {item.tag for item in self._storable_items(client, keep_unknown=keep_unknown)}
-        spot = self._visit_spot(client)
+        spot = self._bow_kit_spot(client)
+        if spot is None:
+            spot = self._visit_spot(client)
+        else:
+            self._kit_visit_retry_at = self.clock() + self.ARROW_RETRY_SECONDS
+            if self._full_spots.get(spot, 0.0) > self.clock():
+                tags = set()    # Full: she only takes out.
         indexer = self._chest_indexer(spot)
         name = self._container_at(client, spot)
         sack = self._sack_at(client, spot)

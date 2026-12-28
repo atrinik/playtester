@@ -4690,6 +4690,7 @@ class ArrowsOut:
     key: tuple[str, int, int] | None = None     # its square, then its corpse's
     died_at: float = 0.0
     done_at: float = 0.0    # when its corpse had nothing more for her
+    seen_at: float = 0.0    # when it was last in view
 
 
 class FarmTask(BotTask):
@@ -5789,8 +5790,8 @@ class FarmTask(BotTask):
         if kill_confirmed:
             self.note_kill_cost(client)
             out = self._arrows_out
-            if out is not None and out.target_id == target_id and not out.died_at:
-                out.key, out.died_at = (path, world_x, world_y), now
+            if out is not None and out.target_id == target_id:
+                out.key, out.died_at, out.done_at = (path, world_x, world_y), now, 0.0
             if self._bow_fight is not None and self._bow_fight.target_id == target_id:
                 self.end_bow_fight(client, "killed" if last_kill_by_arrow(client)
                                    else "finished without the bow")
@@ -10649,6 +10650,9 @@ class FarmTask(BotTask):
     ARROW_COLLECT_SECONDS = 60.0
     ARROW_SHOW_SECONDS = 3.0
     ARROW_TARGET_SECONDS = 120.0
+    # Out of view this long beside a corpse, it is dead: a map update can
+    # leave a living one out for a moment.
+    ARROW_GONE_SECONDS = 2.0
 
     def _track_arrows(self, client: AtrinikClient, now: float) -> None:
         """Follow the arrows she shot at one target until they are back, or
@@ -10659,12 +10663,14 @@ class FarmTask(BotTask):
             return
         m = client.state.map
         cx, cy = m.width // 2, m.height // 2
+        for x, y, obj in m.targets(friendly=False):
+            if obj.target_id == out.target_id:
+                # Alive, whatever a corpse on its square made of it.
+                out.key = (m.path, m.world_x + x - cx, m.world_y + y - cy)
+                out.seen_at, out.died_at, out.done_at = now, 0.0, 0.0
+                break
         if not out.died_at:
-            for x, y, obj in m.targets(friendly=False):
-                if obj.target_id == out.target_id:
-                    out.key = (m.path, m.world_x + x - cx, m.world_y + y - cy)
-                    break
-            else:
+            if now - out.seen_at >= self.ARROW_GONE_SECONDS:
                 # Killed while she fought another (a storm): its corpse lies
                 # where it was last seen.
                 if out.key is not None and out.key[0] == m.path:

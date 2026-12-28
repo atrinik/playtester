@@ -301,9 +301,11 @@ class BowFarmTests(Clocked):
         key = ("/farm", 25, 22)
         farm._ignored_corpse_tiles.add(key)
         self.ticks(client, farm, 6)
+        # Four of five tries spent on an older corpse there are no tries less.
+        farm._suspected_corpse_tiles[key] = (0.0, 4)
         self.kill(client, farm)
         farm.observe_engaged_target(client, [])
-        self.assertIn(key, farm._suspected_corpse_tiles)
+        self.assertEqual(farm._suspected_corpse_tiles[key][1], 0)
         self.assertNotIn(key, farm._ignored_corpse_tiles)
 
     def test_no_other_target_before_the_arrows_are_back(self):
@@ -350,15 +352,57 @@ class BowFarmTests(Clocked):
         farm._engaged_target = None
         farm._track_arrows(client, self.now)
         client.unsee(5, 2)
-        farm._track_arrows(client, self.now)
-        self.assertFalse(farm._arrows_out.died_at)
         self.corpse(client, 5, 2)
+        farm._track_arrows(client, self.now)
+        self.assertFalse(farm._arrows_out.died_at)      # out of view a moment
+        self.now += 2.0
         farm._track_arrows(client, self.now)
         self.assertIn(("/farm", 25, 22), farm._suspected_corpse_tiles)
         self.assertTrue(farm._arrows_out.died_at)
         # Farther than other corpses, for her arrows.
         self.assertEqual(farm._corpse_probe_range(("/farm", 25, 22)), 15)
         self.assertEqual(farm._corpse_probe_range(("/farm", 1, 1)), 7)
+
+    def test_a_target_seen_again_beside_an_old_corpse_is_alive(self):
+        client, farm = self.farm()
+        self.ticks(client, farm, 6)
+        farm._track_arrows(client, self.now)
+        client.unsee(5, 2)
+        self.corpse(client, 5, 2)
+        self.now += 2.0
+        farm._track_arrows(client, self.now)
+        self.assertTrue(farm._arrows_out.died_at)
+        client.see(4, 1)
+        farm._track_arrows(client, self.now)
+        self.assertEqual((farm._arrows_out.died_at, farm._arrows_out.key),
+                         (0.0, ("/farm", 24, 21)))
+        self.now += 10.0
+        farm._track_arrows(client, self.now)
+        self.assertEqual(client.said("bow-arrows"), [])
+        # Its real death counts, and where.
+        farm._arrows_out.died_at, farm._arrows_out.key = 1.0, ("/farm", 1, 1)
+        farm.remember_engagement(client, 12, 9, 100)
+        self.kill(client, farm, 4, 1)
+        farm.observe_engaged_target(client, [])
+        self.assertEqual((farm._arrows_out.died_at, farm._arrows_out.key),
+                         (self.now, ("/farm", 24, 21)))
+
+    def test_she_walks_farther_for_a_corpse_with_her_arrows(self):
+        for hers in (True, False):
+            client, farm = self.farm()
+            self.ticks(client, farm, 6)
+            self.kill(client, farm)
+            farm.observe_engaged_target(client, [])
+            key = ("/farm", 32, 20)
+            farm._suspected_corpse_tiles = {key: (self.now, 0)}
+            farm._arrows_out.key = key if hers else ("/farm", 1, 1)
+            client.sent.clear()
+            self.now += 1.0
+            self.assertEqual(farm.corpse_probe_pending(client), hers)
+            with mock.patch.object(farm, "under_hostile_contact", return_value=False), \
+                    mock.patch.object(farm, "patrol_step_direction", return_value=3):
+                self.assertEqual(self.run_(farm.loot_nearby(client)), hers)
+            self.assertEqual(client.sent, [("move", 3)] if hers else [])
 
     def test_a_target_that_gets_away_holds_nothing(self):
         client, farm = self.farm()
@@ -850,7 +894,7 @@ class BowStorageTests(Clocked):
             self.assertNotIn(BOW, {item.tag for item in circuit._identified_junk(client)})
             self.assertEqual({item.tag for item in circuit._find_storable(client, False)},
                              set())
-            # Another build's visit takes both home.
+            # Too few to shoot, another build's visit takes both home.
             circuit._build_name = "aoe"
             self.assertEqual({item.tag for item in circuit._find_storable(client, False)},
                              {BOW, ARROWS})
@@ -961,6 +1005,58 @@ class BowStorageTests(Clocked):
         self.assertEqual(due(short_bow(), level=40), 0)
         self.assertEqual(due(short_bow(), build="aoe"), 0)
         self.assertEqual(due(short_bow(), Item(60, name="rock", weight=60.0)), 0)
+        # What the visit after it puts away makes room.
+        plate = Item(60, item_type=c.TYPE_ARMOUR, name="Old plate mail", quality=90,
+                     condition=90, weight=60.0, required_level=99)
+        self.assertEqual(due(short_bow(), plate), 200)
+
+    def test_a_visit_goes_to_the_container_with_what_her_kit_lacks(self):
+        def row(name, kind, count, spot):
+            return {"name": name, "type": kind, "quantity": count, "quality": 90,
+                    "condition": 90, "weight": 0.05, "identified": True, "cursed": False,
+                    "magical": False, "required_level": 0, "sets": [], "spot": list(spot)}
+        for full in (False, True):
+            circuit = self.circuit()
+            circuit.clock = lambda: self.now
+            client = Server(skill(5), short_bow(), arrows(10))
+            with mock.patch.object(circuit, "_spots", return_value=((1, 3), (3, 3))), \
+                    mock.patch.object(circuit, "_container_at", return_value="chest"), \
+                    mock.patch.object(circuit, "_storable_items", return_value=[
+                        client.state.items[SKILL]]):
+                client.state.apartment_storage = [row("arrow", c.TYPE_ARROW, 255, (3, 3))]
+                if full:
+                    circuit._full_spots[(3, 3)] = self.now + 9999
+                task = circuit._new_apartment_storage(client)
+                self.assertEqual(task.storage_spot, (3, 3))
+                self.assertEqual(task.task.predicate(client.state.items[SKILL]), not full)
+                # Once, whatever came of it.
+                self.assertEqual(circuit._new_apartment_storage(client).storage_spot, (1, 3))
+        # The bow first, and nothing for a kit she can shoot with.
+        circuit, client = self.circuit(), Server(skill(5), arrows(100))
+        client.state.apartment_storage = [row("short bow", c.TYPE_BOW, 1, (3, 3)),
+                                          row("arrow", c.TYPE_ARROW, 255, (1, 3))]
+        with mock.patch.object(circuit, "_spots", return_value=((1, 3), (3, 3))):
+            self.assertEqual(circuit._bow_kit_spot(client), (3, 3))
+            client.state.place_item(short_bow(), ME)
+            self.assertIsNone(circuit._bow_kit_spot(client))
+
+    def test_no_arrows_are_bought_while_an_upgrade_is_put_away(self):
+        client, circuit = Server(skill(5), short_bow()), self.circuit()
+        with mock.patch("atrinik_bot.navigation.BuyShopUpgradeTask.wallet_value",
+                        return_value=10**9):
+            self.assertEqual(circuit._arrows_due(client), 200)
+            client.state.apartment_restow = True
+            self.assertEqual(circuit._arrows_due(client), 0)
+
+    def test_of_two_equal_bows_the_carried_one_stays(self):
+        client = Server(skill(5), short_bow(), arrows(10))
+        client.state.apartment_storage = [{
+            "name": "short bow +4", "type": c.TYPE_BOW, "quantity": 1, "quality": 90,
+            "condition": 90, "weight": 1.3, "identified": True, "cursed": False,
+            "magical": True, "required_level": 0, "sets": []}]
+        circuit = self.circuit()
+        self.assertEqual(circuit._bow_kit_tags(client), {BOW, ARROWS})
+        self.assertLessEqual({BOW, ARROWS}, circuit._sale_policy(client).keep_tags)
 
     def test_an_arrow_purchase_is_one_trip_and_then_waits(self):
         client, circuit = Server(skill(5), short_bow()), self.circuit()
@@ -974,9 +1070,14 @@ class BowStorageTests(Clocked):
             self.assertNotRegex("bow archery", task.task.pattern)
             task.status = TaskStatus.FAILED
             task.error = "shop purchase produced no item or payment feedback"
-            circuit._settle_arrow_trip(client, task)
+            # Through the circuit's own service tick, which ends the trip.
+            circuit._storage = task
+            task.tick = mock.AsyncMock()
+            self.run_(circuit._tick_running_service_now(client))
+            self.assertIsNone(circuit._storage)
             self.assertEqual(len(client.said("bow-arrows-not-bought")), 1)
             self.assertEqual(circuit._arrows_due(client), 0)
+            self.assertIn("_arrow_retry_at", circuit.BACKOFF_ATTRIBUTES)
             self.now += circuit.ARROW_RETRY_SECONDS + 1
             self.assertEqual(circuit._arrows_due(client), 200)
 

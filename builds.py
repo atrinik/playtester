@@ -165,7 +165,10 @@ def training_bow(items: Iterable[Any], level: int) -> Any | None:
     return max((item for item in items
                 if item.item_type == c.TYPE_BOW and _SHORT_BOW.search(item.name) and
                 _usable(item) and item.required_level <= level),
-               key=lambda item: (_plus(item), item.condition, -item.tag), default=None)
+               # Of equals the one she carries: a chest's stand-in has a
+               # negative tag (FarmCircuitTask._stored_gear).
+               key=lambda item: (_plus(item), item.condition, item.tag > 0, -item.tag),
+               default=None)
 
 
 def returning(item: Any) -> bool:
