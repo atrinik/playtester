@@ -24036,6 +24036,7 @@ class FarmCircuitTask(BotTask):
                     # God-given gear is refused for good; a full chest or
                     # any other refusal only backs off.
                     self._storage_refused.update(deposit.godgiven_tags)
+                waits = self._storage_retry_at, self._storage_backoff_until
                 self._storage_retry_at = self.clock() + self.failure_backoff(
                     self._storage.error, 1800.0)
                 spot = getattr(self._storage, "storage_spot", None)
@@ -24082,8 +24083,12 @@ class FarmCircuitTask(BotTask):
                 self._strict_trip_refused(
                     client, "apartment storage", self._storage.error,
                     "_storage_retry_at", "_storage_backoff_until")
-                if (self._storage_retry_at > self.clock() and self._storage.error.startswith(
-                        (DepositItemsTask.STORAGE_FULL, DepositItemsTask.STORAGE_REFUSED))):
+                if getattr(self._storage, "kit_step", False):
+                    # The wait of the visit before it stays.
+                    self._storage_retry_at, self._storage_backoff_until = waits
+                elif (self._storage.error.startswith(
+                        (DepositItemsTask.STORAGE_FULL, DepositItemsTask.STORAGE_REFUSED)) and
+                        not self._needs_apartment_storage(client)):
                     # Nothing more goes in now; her kit still comes out.
                     self._note_kit_visit(client)
                 self._end_swap(client)

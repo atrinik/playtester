@@ -219,7 +219,7 @@ ENCOUNTER_WARN_WORST_PACK = 6
 ENCOUNTER_DEADLY_SAFETY = 0.40
 # The analyzer's --min-xp-fraction: 0 scores every spot whatever its XP per
 # kill, so spots below her level are ranked too, not hidden. With its
-# default (0.35), on 2026-12-05 (level 41, slash 40) it ranked 15 spots,
+# default (0.35 then), on 2026-12-05 (level 41, slash 40) it ranked 15 spots,
 # every one a Burnt Forest, Hemlock Cave, Underground City or Dragons
 # Island map with an encounter warning or an unmodelled approach, so the
 # cure-funding farm found none and she waited 13 hours. A replay at 0

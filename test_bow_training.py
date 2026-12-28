@@ -1115,14 +1115,25 @@ class BowStorageTests(Clocked):
                 DepositItemsTask.STORAGE_FULL + ": 1 item(s) not stored")
             self.run_(circuit._tick_running_service_now(client))
             self.assertEqual(circuit._kit_visit_spot(client), third)
-            # While the next chest is open her load goes there first.
-            del circuit._full_spots[third], circuit._full_spots[first]
-            circuit._kit_visit_due = False
-            task = visit(first, True)
-            task.status, task.error = TaskStatus.FAILED, (
-                DepositItemsTask.STORAGE_FULL + ": 1 item(s) not stored")
+            # A step that fails leaves the visit's long wait as it is.
+            waits = (self.now + 9000.0, self.now + 9000.0)
+            circuit._storage_retry_at, circuit._storage_backoff_until = waits
+            task = visit(third, False)
+            task.status, task.error = TaskStatus.FAILED, "storage items did not move"
             self.run_(circuit._tick_running_service_now(client))
+            self.assertEqual((circuit._storage_retry_at, circuit._storage_backoff_until), waits)
             self.assertIsNone(circuit._kit_visit_spot(client))
+            # While the next chest is open her load goes there first, if it is
+            # worth a visit.
+            for batch, step in ((1, None), (8, third)):
+                circuit._full_spots = {second: self.now + 9999}
+                circuit._kit_visit_due = False
+                with mock.patch.object(circuit, "STORE_BATCH", batch):
+                    task = visit(first, True)
+                    task.status, task.error = TaskStatus.FAILED, (
+                        DepositItemsTask.STORAGE_FULL + ": 1 item(s) not stored")
+                    self.run_(circuit._tick_running_service_now(client))
+                    self.assertEqual(circuit._kit_visit_spot(client), step)
             circuit._full_spots.clear()
             # A build swap's trip is followed by it as well.
             circuit._kit_visits = 0

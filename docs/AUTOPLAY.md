@@ -253,13 +253,16 @@ no control of its own. A bow kill is slow: at archery 1 about three minutes.
   more lie in one stack, and then to the last.
 - **The kit.** An ordinary chest visit takes her best short bow and tops her
   arrows up to 200, only as a whole kit and under 65% of her weight limit; no
-  trip is made for it. When they lie in another container than the one a
-  visit opened, she steps over to it before she leaves the apartment, once for
-  the bow and once for the arrows, and only takes out there. Stacks of fewer than 10 stay there, unless they return. Of looted
+  trip is made for it. When they lie in another container than the one a visit
+  opened, she steps over to it before she leaves the apartment, once for the bow
+  and once for the arrows, and only takes out there. So she does after a visit
+  that ended at a full chest and after a build swap, but not while all her
+  arrows together are under 20. Stock taken out for sale leaves room for it.
+  Stacks of fewer than 10 stay in the chest, unless they return. Of looted
   arrows she keeps only what makes up the 200. While training goes on, the bow
-  and arrows stay with her, also when they are too few to shoot. At archery 40 the
-  next visit puts them away (a plain bow no build needs may be sold instead),
-  and so it does with too few arrows once another build takes over.
+  and arrows stay with her, also when they are too few to shoot. At archery 40
+  the next visit puts them away (a plain bow no build needs may be sold
+  instead), and so it does with too few arrows once another build takes over.
 - **Buying.** When her pack and chest together are 50 or more short of the
   200, she buys plain arrows in the Brynknot shop on her way to the chest
   (`_arrows_due`; owner request, 2026-12-27), above her spending reserve and
