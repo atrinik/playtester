@@ -31,14 +31,14 @@ class FarmLeftTests(unittest.TestCase):
     recalled there 49 s later."""
 
     def left(self, *, chosen=TEMPLE + "0_1_-1", way=(TEMPLE + "1_1", TEMPLE + "1_1_-1"),
-             first=0.0, legs=(SEWERS,), had=(TEMPLE + "0_0_-1",), **review):
+             first=(0.0, "/before"), legs=(SEWERS,), had=(TEMPLE + "0_0_-1",), **review):
         from .test_bot import built_graph
         at = {"cause": "route", "kind": "emergency-recall", "map": TEMPLE + "1_1_-1",
               "time": 149.0, **review}
         circuit = navigation.FarmCircuitTask(
             built_graph(), [(leg, "rat") for leg in legs])
         circuit._chosen_on = (100.0, chosen, had) if chosen else None
-        arrivals = [(first, "/before"), *((110.0 + step, path)
+        arrivals = [first, *((110.0 + step, path)
                                           for step, path in enumerate(way))]
         # Where the recall took her comes after it.
         arrivals.append((155.0, "/shattered_islands/world_7_64_1"))
@@ -57,7 +57,10 @@ class FarmLeftTests(unittest.TestCase):
                 "out and in again": {"way": ("/shattered_islands/world_7_67_-1",
                                              TEMPLE + "1_1_-1")},
                 "crossing it for another farm": {"had": ("/shattered_islands/world_14_79",)},
-                "arrivals forgotten": {"first": 101.0},
+                "over both places of her old circuit": {
+                    "had": (TEMPLE + "0_0_-1", "/shattered_islands/world_14_79"),
+                    "way": ("/shattered_islands/world_14_79", TEMPLE + "1_1_-1")},
+                "arrivals forgotten": {"first": (101.0, TEMPLE + "1_1")},
                 "deeper in the same place": {"legs": (TEMPLE + "0_0_-2",)},
                 "an unnamed place": {"map": "/gone", "chosen": "/gone", "way": ()},
         }.items():
