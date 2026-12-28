@@ -507,14 +507,12 @@ steps away and keeps her distance. A fielded cone caster casts at packs by
   idle. No map names are listed; maps qualify by their record. Live, the
   treant maps had eight such deaths in 90 minutes, `world_16_74` alone five;
   the underground city had two, so it qualifies on a third.
-  An emergency recall on the way counts for the farm she was going to only
-  where her way leads: in an area she can go around from her savebed, it
-  counts for that area's farms instead (`failure_elsewhere`), and the next
-  farm learns nothing from it. Live, on 2026-12-28, a recall while she left
-  one farm shut the next, her best, for a day. Deaths still count for the
-  farm she was going to. After a restart she also waits up to five minutes
-  for the first ranking's safety ratings before she picks a farm
-  (`awaiting-farm-ratings`).
+  An emergency recall while she is still leaving another farm, in the place
+  where she chose the next one, counts for the farm she is leaving
+  (`_farm_left`), and the next farm learns nothing from it. Live, on
+  2026-12-28, such a recall shut the next farm, her best, for a day. Every
+  other failure on the way, and every death, counts for the farm she was
+  going to.
   The hazard is judged per area, not per circuit: the analyzer ranks
   several overlapping circuits for one area (two for the underground city,
   three for the burnt forest), and live she moved to a sibling circuit after
@@ -3525,9 +3523,11 @@ limits are unchanged.
 
 Accepted limits: the thresholds are the warning's, calibrated on one
 character and one zone. Until the first encounter run since she started
-has rated a spot, unrated spots pass: for a minute or two after a
-restart's first ranking, until its encounter run is done, or while her
-memory holds no landed heal, she may start towards a spot the rating then
+has rated a spot, unrated spots pass. At her savebed she waits for that run,
+at most five minutes from the ranking (`first_ratings_pending`,
+`awaiting-farm-ratings`; a quest or a trip may start meanwhile). Anywhere
+else, after a failed run, or while her memory holds no landed heal, she may
+start towards a spot the rating then
 rules out (until her heals were kept, 2026-12-23, every restart lasted until
 she landed one; the first restart onto that version still does). The kept
 heals are of every heal spell she casts, so a much better one is underrated

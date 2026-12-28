@@ -1,5 +1,5 @@
 """Which farm an emergency recall on the way counts for
-(navigation.failure_elsewhere), and the wait for the first ranking's safety
+(FarmCircuitTask._farm_left), and the wait for the first ranking's safety
 ratings (FarmAnalyzer.first_ratings_pending)."""
 
 import asyncio
@@ -14,108 +14,108 @@ from .autoplay import AutoplayTask
 from .farm_analyzer import FarmAnalyzer
 from .tasks import TaskStatus
 
-HOME, ROAD, FARM, PASS, KEEP = "/home", "/road", "/farm", "/pass", "/keep"
 KIT = {"skill": "wizardry spells"}
+TEMPLE = "/shattered_islands/strakewood_island/zechna_temple/zechna_temple_"
+SEWERS = "/shattered_islands/world_1_67_-2"
+AREA = "zechna_temple_b|Temple of Zechna"
 
 
-def graph(*ways):
-    """A world of named maps joined by ``ways``, both directions."""
-    nodes = {path: types.SimpleNamespace(region="r", name=path[1:].title(), edges=[])
-             for path in (HOME, ROAD, FARM, PASS, KEEP)}
-    for a, b in ways:
-        nodes[a].edges.append(types.SimpleNamespace(destination=b))
-        nodes[b].edges.append(types.SimpleNamespace(destination=a))
-    return types.SimpleNamespace(nodes=nodes)
+def failure(**more):
+    return {"time": time.time(), "map": SEWERS, "cause": "out-damaged",
+            "kind": "emergency-recall", "trigger": "damage", "kit": KIT,
+            "areas": ["brynknot|Brynknot Sewers"], **more}
 
 
-# The keep hangs off the road; the farm lies behind the pass.
-WORLD = ((HOME, ROAD), (ROAD, KEEP), (ROAD, PASS), (PASS, FARM), (KEEP, FARM))
+class FarmLeftTests(unittest.TestCase):
+    """Live, 2026-12-28: she switched to the sewers inside the temple and
+    recalled there 49 s later."""
 
+    def left(self, *, chosen=TEMPLE + "0_1_-1", way=(TEMPLE + "1_1", TEMPLE + "1_1_-1"),
+             first=0.0, legs=(SEWERS,), **review):
+        from .test_bot import built_graph
+        at = {"cause": "route", "kind": "emergency-recall", "map": TEMPLE + "1_1_-1",
+              "time": 149.0, **review}
+        circuit = navigation.FarmCircuitTask(
+            built_graph(), [(leg, "rat") for leg in legs])
+        circuit._chosen_on = (100.0, chosen) if chosen else None
+        arrivals = [(first, "/before"), *((110.0 + step, path)
+                                          for step, path in enumerate(way))]
+        # Where the recall took her comes after it.
+        arrivals.append((155.0, "/shattered_islands/world_7_64_1"))
+        return circuit._farm_left(types.SimpleNamespace(map_arrivals=arrivals),
+                                  types.SimpleNamespace(**at))
 
-def client(home=HOME):
-    return types.SimpleNamespace(state=types.SimpleNamespace(
-        savebed_map=home, farm_adaptations={}))
+    def test_a_recall_while_leaving_counts_for_the_farm_she_leaves(self):
+        self.assertEqual(self.left(), {AREA})
 
-
-def failure(path, cause="route", kind="emergency-recall", **more):
-    return {"time": time.time(), "map": path, "cause": cause, "kind": kind,
-            "trigger": "damage", "kit": KIT, "areas": ["r|Farm"], **more}
-
-
-class FailureElsewhereTests(unittest.TestCase):
-    def setUp(self):
-        navigation._ways_round_cache.clear()
-        self.graph = graph(*WORLD)
-
-    def elsewhere(self, entry, home=HOME, world=None):
-        return navigation.failure_elsewhere(
-            client(home), world or self.graph, entry, [FARM])
-
-    def test_a_recall_in_an_area_off_her_way_counts_there(self):
-        self.assertEqual(self.elsewhere(failure(KEEP)), {"r|Keep"})
-
-    def test_what_still_counts_for_the_spot(self):
-        only = graph((HOME, ROAD), (ROAD, PASS), (PASS, FARM), (KEEP, ROAD))
-        for name, entry, home, world in (
-                ("a death", failure(KEEP, kind="death"), HOME, None),
-                ("a fight on the spot", failure(KEEP, cause="pack"), HOME, None),
-                ("the spot's own area", failure(FARM), HOME, None),
-                ("the only way there", failure(PASS), HOME, only),
-                ("no home bed", failure(KEEP), "", None),
-                ("home in that area", failure(KEEP), KEEP, None),
-                ("an unknown map", failure("/gone"), HOME, None)):
+    def test_every_other_failure_counts_for_the_farm_she_goes_to(self):
+        for name, changes in {
+                "a death": {"kind": "death"},
+                "a fight on the farm": {"cause": "pack"},
+                "never switched": {"chosen": ""},
+                "chosen at home": {"chosen": "/shattered_islands/world_7_64_1"},
+                "out and in again": {"way": ("/shattered_islands/world_7_67_-1",
+                                             TEMPLE + "1_1_-1")},
+                "arrivals forgotten": {"first": 101.0},
+                "deeper in the same place": {"legs": (TEMPLE + "0_0_-2",)},
+                "an unnamed place": {"map": "/gone", "chosen": "/gone", "way": ()},
+        }.items():
             with self.subTest(name):
-                self.assertEqual(self.elsewhere(entry, home, world), set())
-        self.assertEqual(navigation.failure_elsewhere(
-            client(), None, failure(KEEP), [FARM]), set())
+                self.assertEqual(self.left(**changes), set())
 
-    def hazardous(self, record, *maps):
-        her = client()
-        her.state.farm_adaptations = {"circuit[farm]": record}
-        kit = types.SimpleNamespace()
-        with patch.object(navigation, "current_combat_kit", return_value=kit), \
-                patch.object(si, "kit_hazard", wraps=si.kit_hazard) as judged:
-            kit.no_survivability_gain = lambda other: True
-            navigation.kit_hazardous_spot(
-                her, {"path": maps[0]}, tuple((path, "") for path in maps), self.graph)
-            args, kwargs = judged.call_args
-        return si.kit_hazard(args[0], args[1], args[2], lambda other: True,
-                             **{**kwargs, "now": time.time()})
+    def hazard(self, entries, maps, areas):
+        return si.kit_hazard(
+            {"circuit[sewers]": {"maps": [SEWERS], "areas": ["brynknot|Brynknot Sewers"],
+                                 "kit_failures": entries}},
+            "candidate", maps, lambda kit: True, areas=areas)
 
-    def test_the_next_farm_stays_open_and_the_left_one_does_not(self):
-        """Live, 2026-12-28: one recall at the farm and one while leaving
-        another for it shut the farm; both records are read as stored."""
-        record = {"maps": [FARM], "areas": ["r|Farm"], "kit_failures": [
-            failure(FARM, cause="out-damaged"), failure(KEEP)]}
-        self.assertFalse(self.hazardous(record, FARM))
-        # A second real recall at the farm itself still shuts it.
-        record["kit_failures"].append(failure(FARM, cause="out-damaged"))
-        self.assertTrue(self.hazardous(record, FARM))
-        # Two in the keep shut the keep, whichever farm was next.
-        record["kit_failures"] = [failure(KEEP), failure(KEEP)]
-        self.assertTrue(self.hazardous(record, KEEP))
-        self.assertFalse(self.hazardous(record, FARM))
-        # On the only way there, they still count for the farm.
-        self.graph = graph((HOME, ROAD), (ROAD, PASS), (PASS, FARM))
-        record["kit_failures"] = [failure(PASS), failure(PASS)]
-        self.assertTrue(self.hazardous(record, FARM))
+    def test_only_the_left_farm_s_area_is_charged(self):
+        sewers = ([SEWERS], ["brynknot|Brynknot Sewers"])
+        temple = ([TEMPLE + "0_0_-1"], [AREA])
+        leaving = failure(cause="route", map=TEMPLE + "1_1_-1", left=[AREA])
+        self.assertFalse(self.hazard([failure(), leaving], *sewers))
+        self.assertFalse(self.hazard([failure(), leaving], *temple))
+        # Without areas (the cure-funding cap) neither.
+        self.assertFalse(self.hazard([failure(), leaving], [SEWERS], []))
+        self.assertTrue(self.hazard([failure(), failure()], *sewers))
+        self.assertTrue(self.hazard([leaving, leaving], *temple))
+        self.assertFalse(self.hazard([leaving, leaving], *sewers))
 
-    def test_a_failure_elsewhere_keeps_the_level_and_never_pauses(self):
+    def test_the_next_farm_learns_nothing(self):
         review = types.SimpleNamespace(
-            time=1000.0, cause="route", kind="emergency-recall", map=KEEP,
+            time=1000.0, cause="route", kind="emergency-recall", map=TEMPLE + "1_1_-1",
             peak_individuals=1, summary=lambda: {})
+        top = {"level": si.MAX_LEVEL, "updated_at": 1000.0,
+               "failures": [1000.0] * si.PAUSE_FAILURES}
         with patch.object(si, "remedies", return_value=()):
-            record, pause = si.learn({}, review, now=1000.0, elsewhere=True)
-            self.assertEqual((record["level"], pause), (0, False))
-            self.assertEqual(len(record["kit_failures"]), 1)
+            record, _ = si.learn({}, review, now=1000.0, left={AREA})
+            self.assertEqual((record["level"], record["kit_failures"][0]["left"]),
+                             (0, [AREA]))
+            self.assertFalse(si.learn(top, review, now=1000.0, left={AREA})[1])
             record, _ = si.learn({}, review, now=1000.0)
             self.assertEqual(record["level"], 1)
-            top = {"level": si.MAX_LEVEL, "updated_at": 1000.0,
-                   "failures": [1000.0] * si.PAUSE_FAILURES}
-            _, pause = si.learn(top, review, now=1000.0, elsewhere=True)
-            self.assertFalse(pause)
-            _, pause = si.learn(top, review, now=1000.0)
-            self.assertTrue(pause)
+            self.assertNotIn("left", record["kit_failures"][0])
+            self.assertTrue(si.learn(top, review, now=1000.0)[1])
+
+    def test_the_review_stores_it(self):
+        from .test_bot import built_graph
+        from .client import AtrinikClient, ClientConfig
+
+        her = AtrinikClient(ClientConfig())
+        her.state.map.path = TEMPLE + "1_1_-1"
+        now = time.time()
+        her.map_arrivals = [(now - 200, TEMPLE + "0_1_-1"), (now - 20, TEMPLE + "1_1_-1")]
+        circuit = navigation.FarmCircuitTask(built_graph(), [(SEWERS, "rat")])
+        circuit._chosen_on = now - 50, TEMPLE + "0_1_-1"
+        circuit._learn_from_failure(
+            her, {"time": now, "action": "emergency-recall", "map": TEMPLE + "1_1_-1",
+                  "detail": "via rod trigger=damage"}, SEWERS, "emergency recall")
+        (record,) = her.state.farm_adaptations.values()
+        self.assertEqual(record["kit_failures"][0]["left"], [AREA])
+        self.assertEqual(record["level"], 0)
+        self.assertIn("Temple of Zechna, which she was leaving",
+                      [row["detail"] for row in her.decision_history
+                       if row["action"] == "farm-failure-review"][0])
 
 
 class FirstRatingsTests(unittest.TestCase):
@@ -166,15 +166,25 @@ class FirstRatingsTests(unittest.TestCase):
             "Trees", ["/shattered_islands/world_14_79"], ["evil treant L13"])]})
         waiting = deque([True, True, False])
         her.farm_analyzer.first_ratings_pending = waiting.popleft
-        with patch.object(autoplay, "_start_next", return_value=False):
+        her.state.map.path = her.state.savebed_map = "/shattered_islands/world_7_64_1"
+        with patch.object(autoplay, "_start_next", return_value=False) as trips:
             for _ in range(2):
                 asyncio.run(autoplay.tick(her))
                 self.assertIsNone(autoplay.child)
             self.assertEqual(len(holds), 2)
+            # A quest or a trip may start meanwhile.
+            self.assertEqual(trips.call_count, 2)
             self.assertEqual(sum(record["action"] == "awaiting-farm-ratings"
                                  for record in her.decision_history), 1)
             asyncio.run(autoplay.tick(her))
         self.assertEqual(autoplay.phase, "adaptive-farming")
+        # Away from her bed only a task can recall or fight: no wait.
+        autoplay.child, autoplay.phase = None, ""
+        her.state.map.path = "/shattered_islands/world_14_78"
+        her.farm_analyzer.first_ratings_pending = lambda: True
+        with patch.object(autoplay, "_start_next", return_value=False):
+            asyncio.run(autoplay.tick(her))
+        self.assertIsNotNone(autoplay.child)
 
 
 if __name__ == "__main__":

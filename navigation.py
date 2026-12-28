@@ -13641,66 +13641,6 @@ def map_areas(graph: "WorldGraph | None", paths: Iterable[str]) -> set[str]:
             if (area := _area_key(nodes.get(path))) in bounded}
 
 
-# (graph, map count, home, area) -> the maps her home reaches without
-# entering the area, and when that was searched (failure_elsewhere).
-_ways_round_cache: dict[tuple[int, int, str, frozenset[str]],
-                        tuple[float, frozenset[str]]] = {}
-WAYS_ROUND_SECONDS = 600.0
-
-
-def _reached_around(graph: "WorldGraph", home: str,
-                    avoided: frozenset[str]) -> frozenset[str]:
-    """The maps ``home`` reaches by the authored edges (as map_hops) without
-    entering ``avoided``."""
-    nodes = getattr(graph, "nodes", {}) or {}
-    key = (id(graph), len(nodes), home, avoided)
-    now = time.monotonic()
-    cached = _ways_round_cache.get(key)
-    if cached is not None and now - cached[0] <= WAYS_ROUND_SECONDS:
-        return cached[1]
-    if len(_ways_round_cache) > 64:
-        _ways_round_cache.clear()
-    reached = {home} if home in nodes and home not in avoided else set()
-    queue = deque(reached)
-    while queue:
-        for edge in getattr(nodes[queue.popleft()], "edges", ()):
-            path = edge.destination
-            if path in nodes and path not in reached and path not in avoided:
-                reached.add(path)
-                queue.append(path)
-    _ways_round_cache[key] = now, frozenset(reached)
-    return _ways_round_cache[key][1]
-
-
-def failure_elsewhere(client: AtrinikClient, graph: "WorldGraph | None",
-                      failure: dict, maps: Iterable[str]) -> set[str]:
-    """The bounded areas (area_maps) an emergency recall on the way to the
-    spot on ``maps`` counts for instead of that spot; empty when it counts
-    for the spot.
-
-    Only one in an area that is neither the spot's nor on her way to it from
-    her savebed (some leg is reached without entering the area): she was
-    leaving another farm, or was on an errand there. Live, on 2026-12-28 at
-    01:53, she left the Temple of Zechna for the Brynknot Sewers, which had
-    just become her next farm, and a demilich called the recall. It was the
-    sewers' second within a day: her best farm was shut for ten hours, and
-    she earned about 46,000 XP an hour instead of 3,000,000. A death still
-    counts for the spot she was travelling to.
-    """
-    path = str(failure.get("map") or "")
-    if (graph is None or failure.get("cause") != "route" or
-            failure.get("kind") != "emergency-recall" or not path):
-        return set()
-    maps = set(maps)
-    away = map_areas(graph, (path,))
-    home = getattr(client.state, "savebed_map", "") or ""
-    if not away or not home or away & map_areas(graph, maps):
-        return set()
-    bounded = area_maps(graph)
-    avoided = frozenset().union(*(bounded[area] for area in away))
-    return away if maps & _reached_around(graph, home, avoided) else set()
-
-
 def kit_hazardous_spot(client: AtrinikClient, spot: dict | None,
                        legs, graph: "WorldGraph | None" = None) -> bool:
     """Whether live failures rate this spot hazardous for her current kit.
@@ -13709,8 +13649,7 @@ def kit_hazardous_spot(client: AtrinikClient, spot: dict | None,
     or deaths on the way, at any spot sharing a map or (with ``graph``) a
     bounded area (map_areas) with this one, with a kit she has not
     improved on since (CombatProfile.no_survivability_gain: a weaker kit
-    still counts them). With ``graph``, a recall in an area off her way
-    counts for that area's spots instead (failure_elsewhere).
+    still counts them).
     """
     profile = current_combat_kit(client)
     if profile is None:
@@ -13724,9 +13663,7 @@ def kit_hazardous_spot(client: AtrinikClient, spot: dict | None,
     return self_improvement.kit_hazard(
         adaptations, self_improvement.spot_key(spot, legs),
         (path for path, _ in legs), same_kit,
-        areas=map_areas(graph, (path for path, _ in legs)),
-        elsewhere=None if graph is None else lambda entry, record: failure_elsewhere(
-            client, graph, entry, map(str, record.get("maps") or ())))
+        areas=map_areas(graph, (path for path, _ in legs)))
 
 
 # Map transitions from a map to every map it reaches, per graph and map
@@ -14058,7 +13995,8 @@ def recent_kit_failures(client: AtrinikClient) -> list[frozenset[str]]:
             old = farm_analyzer_plan.CombatProfile.from_description(
                 entry.get("kit") or {})
             if old is not None and profile.no_survivability_gain(old):
-                failures.append(maps | {str(entry.get("map") or "")})
+                own = frozenset() if entry.get("left") else maps
+                failures.append(own | {str(entry.get("map") or "")})
     return failures
 
 
@@ -17024,6 +16962,8 @@ class FarmCircuitTask(BotTask):
         # Failures recorded before this circuit existed were handled by
         # whichever circuit saw them; a persisted ledger replay is not new.
         self._failure_epoch = time.time()
+        # When and on which map she switched to this farm (_farm_left).
+        self._chosen_on: tuple[float, str] | None = None
         # The newest death after which combat mode was turned off, and
         # whether she is held for a route-death verdict.
         # A circuit built right after a death (autoplay replaces one that
@@ -17368,6 +17308,40 @@ class FarmCircuitTask(BotTask):
         recent = last_leg(self.FARM_AREA_FAILURE_SECONDS)
         return "" if recent and leg_switch(recent) else recent
 
+    def _farm_left(self, client: AtrinikClient, review) -> set[str]:
+        """The areas (map_areas) of the farm she was still leaving when an
+        emergency recall ended her way to this one, or none.
+
+        Only when she chose this farm while in a named place (_chosen_on, a
+        switch), every map since is of that place (map_arrivals), and this
+        farm is not in it: the recall then says nothing about the way from
+        her home. Any other failure on the way, and every death, counts for
+        the farm she was going to. Live, on 2026-12-28, she left the Temple
+        of Zechna for the Brynknot Sewers and recalled inside the temple 49 s
+        later: it was the sewers' second recall within a day and shut her
+        best farm.
+        """
+        if (review.cause != "route" or review.kind != "emergency-recall" or
+                self._chosen_on is None):
+            return set()
+        since, chosen_on = self._chosen_on
+        arrivals = list(getattr(client, "map_arrivals", ()))
+        if not arrivals or arrivals[0][0] > since:
+            return set()  # Too long ago to know every map since.
+        nodes = getattr(self.graph, "nodes", {}) or {}
+
+        def place(path: str) -> str:
+            return str(getattr(nodes.get(path), "name", "") or "")
+
+        away = map_areas(self.graph, (review.map,))
+        places = {place(path) for path in (
+            chosen_on, review.map,
+            *(path for stamp, path in arrivals if since < stamp <= review.time))}
+        if (not away or len(places) != 1 or
+                places & {place(path) for path, _ in self.legs}):
+            return set()
+        return away
+
     def _learn_from_failure(self, client: AtrinikClient, failure: dict,
                             path: str, what: str, *,
                             seam: bool = False) -> bool:
@@ -17428,15 +17402,14 @@ class FarmCircuitTask(BotTask):
         key = self._spot_key()
         adaptations = getattr(client.state, "farm_adaptations", {}) or {}
         kit = current_combat_kit(client)
-        elsewhere = failure_elsewhere(client, self.graph, review.summary(),
-                                      (leg for leg, _ in self.legs))
+        left_farm = self._farm_left(client, review)
         record, pause = self_improvement.learn(
             adaptations.get(key, {}), review,
             kit=kit.describe() if kit is not None else None,
             maps=[leg for leg, _ in self.legs], map_damage=on_map,
             # One area: the leg's the failure counts for. A circuit across
             # two areas does not hazard both for a failure in one.
-            areas=map_areas(self.graph, (path,)), elsewhere=bool(elsewhere),
+            areas=map_areas(self.graph, (path,)), left=left_farm,
             trigger=(match.group(1) if (match := re.search(
                 r"\btrigger=(\w+)", str(failure.get("detail", "")))) else ""))
         setter = getattr(client, "set_farm_adaptation", None)
@@ -17453,8 +17426,8 @@ class FarmCircuitTask(BotTask):
                      f"({review.detail}); adaptation level {record['level']}; "
                      f"improve: {remedies}" + (
                          "; counts for " + ", ".join(
-                             area.partition("|")[2] for area in sorted(elsewhere)) +
-                         ", not for this farm" if elsewhere else ""))
+                             area.partition("|")[2] for area in sorted(left_farm)) +
+                         ", which she was leaving" if left_farm else ""))
         log.warning("learning from %s at %s: %s (%s); adaptation level %s",
                     what, (self.spot or {}).get("name", key), review.cause,
                     review.detail, record["level"])
@@ -18381,6 +18354,7 @@ class FarmCircuitTask(BotTask):
         log.info("farming analyzer selected %s for %s: %s",
                  spot.get("name", "?"), objective,
                  ", ".join(path.rsplit("/", 1)[-1] for path, _ in self.legs))
+        self._chosen_on = time.time(), client.state.map.path
         recorder = getattr(client, "record_action", None)
         if recorder is not None:
             recorder("farm-spot-selected",
