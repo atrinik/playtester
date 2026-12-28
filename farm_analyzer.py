@@ -1719,6 +1719,25 @@ class FarmAnalyzer:
             profile.encounters_differ(self.encounter_profile, self.spell_model) or
             profile.materially_differs(self.encounter_profile, self.spell_model)))
 
+    # How long after her first ranking a farm waits for its ratings
+    # (first_ratings_pending). Live, that run took 145 s after a restart.
+    FIRST_RATINGS_SECONDS = 300.0
+
+    def first_ratings_pending(self) -> bool:
+        """Whether the first ranking since she started still waits for its
+        encounter ratings. Until then every spot passes the verdict
+        (farm_verdict_passes). Live, on 2026-12-28, she chose the Temple of
+        Zechna two seconds after the ranking, and left it for the Brynknot
+        Sewers 145 s later, once both were rated. Never after a failed run,
+        without a landed heal (encounter_due starts none), or for longer than
+        FIRST_RATINGS_SECONDS."""
+        profile = self.profile
+        return (self.report is not None and not self.ratings_known and
+                self.encounter_generation < 0 and not self.encounter_error and
+                profile is not None and bool(profile.combat_style) and
+                profile.healing_per_second > 0 and
+                self.clock() - self.reported_at < self.FIRST_RATINGS_SECONDS)
+
     def _cancel_encounters(self) -> None:
         """Kill a running encounter run's process and cancel its task. A
         process that has exited but is not reaped yet (returncode still

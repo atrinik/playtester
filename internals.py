@@ -56,7 +56,8 @@ PLAN_ACTIONS = frozenset({
     "autoplay-phase", route_variety.ROUTE_VARIETY, "route-declined",
     route_shadow.DIVERGE, route_shadow.DECLINE, "farm-spot-selected",
     "farm-underperforming", "farm-spots-exhausted", "farm-kit-hazard",
-    "awaiting-farm-ranking", "farm-home-first", "key-hunt-start",
+    "awaiting-farm-ranking", "awaiting-farm-ratings", "farm-home-first",
+    "key-hunt-start",
 })
 REFUSAL_ACTIONS = frozenset({
     "cure-route-refused", "hostile-route-abort", "planner-timeout",

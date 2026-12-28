@@ -30239,6 +30239,8 @@ class AnalyzerFarmSelectionTests(RouteDeathReachIsolation, unittest.TestCase):
             # The selection record is main's; the rating follows it.
             selected = [entry["detail"] for entry in client.decision_history
                         if entry["action"] == "farm-spot-selected"]
+            # _farm_left judges a recall soon after by where she switched.
+            self.assertEqual(circuit._chosen_on[1:], (client.state.map.path, (other,)))
             self.assertEqual(selected[-1], f"{spot['name']} (xp): {spot['map_paths'][0][4:]}")
             rated = [entry["detail"] for entry in client.decision_history
                      if entry["action"] == "farm-spot-encounter"]
@@ -69390,6 +69392,9 @@ from .test_shop_errands import (EmptyWandTests, QuestPurchaseTests,  # noqa: E40
 # Whole kills with a short bow, and the recall beside it (test_bow_training.py).
 from .test_bow_training import (BowBuildTests, BowFarmTests, BowQuestTests,  # noqa: E402,F401
                                 BowStorageTests, RecallWithABowTests)
+
+# Whose recall it was, and the wait for ratings (test_recall_blame.py).
+from .test_recall_blame import FarmLeftTests, FirstRatingsTests  # noqa: E402,F401
 
 # Her activity record: samples, events and stall scenes (test_activity.py).
 from .test_activity import (ActivityDoingTests, ActivityEventTests,  # noqa: E402,F401

@@ -411,7 +411,8 @@ def remedies(review: FailureReview) -> tuple[str, ...]:
 def learn(record: dict, review: FailureReview, *, now: float | None = None,
           kit: dict | None = None, maps: Iterable[str] = (),
           map_damage: int | None = None,
-          areas: Iterable[str] = (), trigger: str = "") -> tuple[dict, bool]:
+          areas: Iterable[str] = (), trigger: str = "",
+          left: Iterable[str] = ()) -> tuple[dict, bool]:
     """Fold a review into a spot's adaptation record; return (record, pause).
 
     ``kit`` describes the combat profile she failed with (the analyzer's),
@@ -422,9 +423,13 @@ def learn(record: dict, review: FailureReview, *, now: float | None = None,
     area, sharing a map or not.
     ``map_damage`` is the damage she took on the failure map itself, kept
     so that route_death_maps blames only a map that actually hurt her.
+    ``left`` names the areas of the farm she was still leaving: the failure
+    counts for them (kit_hazard) and teaches this spot nothing: its level
+    and the level's age stay.
     """
     now = time.time() if now is None else now
     record = dict(record or {})
+    left = sorted(set(left))
     # A lesson builds on the level that still applies (effective_level).
     level = effective_level(record, now)
     # Only failures that happen with every tactic already at its maximum count
@@ -458,6 +463,8 @@ def learn(record: dict, review: FailureReview, *, now: float | None = None,
         # Each failure counts for its own area (kit_hazard), not for every
         # area its record has collected.
         failure["areas"] = areas
+    if left:
+        failure["left"] = left
     kit_failures.append(failure)
     maps = sorted(set(maps))
     if maps:
@@ -466,6 +473,12 @@ def learn(record: dict, review: FailureReview, *, now: float | None = None,
     areas = sorted(set(areas) | record_areas(record))
     if areas:
         record["areas"] = areas
+    if left:
+        record.update(causes=causes, reviews=reviews,
+                      kit_failures=kit_failures[-KEEP_REVIEWS:])
+        record.setdefault("level", 0)
+        record.setdefault("updated_at", now)
+        return record, False
     record.update(level=min(MAX_LEVEL, level + 1), failures=failures[-PAUSE_FAILURES:],
                   causes=causes, reviews=reviews, updated_at=now,
                   kit_failures=kit_failures[-KEEP_REVIEWS:])
@@ -631,7 +644,9 @@ def kit_hazard(adaptations: dict | None, key: str, maps: Iterable[str],
     no map in common (live, on 2026-11-25, moving from the world_17_72
     circuits to world_16_74 restarted the count, and she died twice more
     in the Burnt Forest). A death on the way counts for the spot she was
-    travelling to, not for spots on the road map. A materially different
+    travelling to, not for spots on the road map; an emergency recall while
+    she was still leaving another farm (``left``, learn) counts for that
+    farm's area alone. A materially different
     kit (the analyzer's own test) clears it, and so does time.
     """
     now = time.time() if now is None else now
@@ -643,10 +658,16 @@ def kit_hazard(adaptations: dict | None, key: str, maps: Iterable[str],
         if not isinstance(record, dict) or not record.get("kit_failures", ()):
             continue
         spot = record_key == key or _shares_map(record_key, record, maps)
-        if not spot and not (areas and _shares_area(record, areas)):
+        if not spot and not areas:
             continue
+        shared = spot or _shares_area(record, areas)
 
         def counts(entry: dict) -> bool:
+            left = entry.get("left")
+            if left:
+                return bool(set(left) & areas)
+            if not shared:
+                return False
             # Same spot or a shared map: every failure. Area alone: only a
             # failure of that area; one stored before failures kept their
             # area takes its record's.
