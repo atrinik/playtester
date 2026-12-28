@@ -16805,6 +16805,7 @@ class FarmCircuitTask(BotTask):
         # The bow taken out for her training kit (_bow_kit_wants), whose
         # arrows may follow in a later batch.
         self._kit_bow = 0
+        self._arrow_retry_at = 0.0
         # Those of them that still took small things (_tick_running_service).
         self._small_room: set[tuple[int, int]] = set()
         # A failed apartment upgrade (_upgrade_due) waits until then.
@@ -17009,7 +17010,7 @@ class FarmCircuitTask(BotTask):
     # Food deadlines are left out: a fresh circuit feeds her as soon as she
     # is hungry, rather than farming hungry while an old backoff runs out.
     BACKOFF_ATTRIBUTES = (
-        "_storage_retry_at", "_upgrade_retry_at", "_sack_retry_at",
+        "_storage_retry_at", "_upgrade_retry_at", "_sack_retry_at", "_arrow_retry_at",
         "_identification_retry_at", "_bed_retry_at", "_selling_retry_at",
         "_cure_funding_retry_at", "_banking_retry_at", "_bank_sync_retry_at",
         "_shopping_retry_at", "_recall_shopping_retry_at",
@@ -19084,9 +19085,6 @@ class FarmCircuitTask(BotTask):
         rated, no."""
         rate = getattr(getattr(client, "farm_analyzer", None), "spot_ratings", None)
         rating = (rate(self.spot) if callable(rate) else {}).get("bow")
-        # Asked only with the whole kit in her pack (bow_training_shot). On
-        # the client: autoplay makes a new circuit after most trips.
-        _set_attr(client, "bow_trained", True)
         return bool(rating) and farm_analyzer_plan.encounter_cleared(rating)
 
     def _farm_trip(self, zone: str, target: str, *,
@@ -20010,6 +20008,66 @@ class FarmCircuitTask(BotTask):
         task.navigation.strict_safety = True
         return optional_trip(task)
 
+    # Plain arrows, sold 25 at a time in the Brynknot shop. Bought on the way
+    # home (_new_apartment_storage), never on a trip of their own, once this
+    # many are missing.
+    ARROW_SHOP = ("/shattered_islands/world_0_69", (16, 5))
+    ARROW_PATTERN = r"\barrows?$"
+    ARROWS_LEAST = 50
+    ARROW_BUDGET = 10_000
+    ARROW_RETRY_SECONDS = 1800.0
+
+    def _arrows_due(self, client: AtrinikClient) -> int:
+        """How many arrows to buy for bow training (owner request,
+        2026-12-27): what she carries and what her chest has for it leave
+        ARROWS_LEAST or more of builds.BOW_TRAINING_ARROWS missing. 0 with
+        no bow for them, no room, no money to spare or her retry pending."""
+        state = client.state
+        level = builds.training_level(state) if self._trains_bow() else 0
+        if (not level or self.clock() < self._arrow_retry_at or
+                self._training_bow(client) is None):
+            return 0
+        home = [Item(-(index + 1), item_type=row["type"], name=row["name"],
+                     quantity=int(row.get("quantity", 1) or 1), weight=row["weight"],
+                     quality=row.get("quality", 80), condition=row.get("condition", 80),
+                     required_level=row.get("required_level", 0))
+                for index, row in enumerate(storage.stored(state))
+                if row["type"] == c.TYPE_ARROW and row["identified"] and not row["cursed"]]
+        carried = builds.training_arrows(state.inventory, level)
+        missing = (builds.BOW_TRAINING_ARROWS - builds.arrow_count(carried) -
+                   builds.arrow_count(builds.stored_arrows(home, level)))
+        weight = max((item.weight for item in (*carried, *home)), default=0.1)
+        if (missing < self.ARROWS_LEAST or
+                BuyShopUpgradeTask.wallet_value(client) <
+                self.ARROW_BUDGET + self._spending_reserve(client) or
+                InventoryPolicy().weight_ratio(client) + missing * weight / max(
+                    1.0, float(state.stats.get("weight_limit", 0) or 0)) >=
+                self.STORE_WEIGHT):
+            return 0
+        return missing
+
+    def _new_arrow_trip(self, client: AtrinikClient, number: int) -> NavigateThenTask:
+        path, xy = self.ARROW_SHOP
+        task = NavigateThenTask(
+            self.graph, path, BuyGroundItemsTask(
+                self.ARROW_PATTERN, number, cash_reserve=self._spending_reserve(client)),
+            destination_xy=xy, combat_approach=True)
+        task.arrow_trip = number
+        task.navigation.strict_safety = True
+        return optional_trip(task)
+
+    def _settle_arrow_trip(self, client: AtrinikClient, task: NavigateThenTask) -> None:
+        """Bought or not, no other purchase before ARROW_RETRY_SECONDS: she
+        is never sent back and forth for arrows."""
+        self._arrow_retry_at = self.clock() + self.ARROW_RETRY_SECONDS
+        bought = task.status == TaskStatus.COMPLETE
+        record = getattr(client, "record_action", None)
+        if record is not None:
+            record("bow-arrows-bought" if bought else "bow-arrows-not-bought",
+                   str(task.arrow_trip) if bought else str(task.error)[:200])
+        if not bought:
+            self._strict_trip_refused(client, "arrows", task.error)
+
     def _settle_sack_trip(self, client: AtrinikClient, task: NavigateThenTask) -> None:
         """A placed sack joins her containers, and storage goes on to it at
         once; bought sacks are placed at once; a failure waits."""
@@ -20159,6 +20217,9 @@ class FarmCircuitTask(BotTask):
         sack = self._sack_due(client)
         if sack is not None:
             return self._new_sack_trip(client, sack)
+        arrows = self._arrows_due(client)
+        if arrows:
+            return self._new_arrow_trip(client, arrows)
         if self._restow_pickup_due(client):
             return self._new_restow_pickup(client)
         tags = {item.tag for item in self._storable_items(client, keep_unknown=keep_unknown)}
@@ -20556,8 +20617,8 @@ class FarmCircuitTask(BotTask):
         active = storage.set_tags(self._owned_sets(client, builds=(build,)))
         # Her melee and caster sets name a launcher they never fire: she
         # carries one only for bow training, with its arrows, while that
-        # goes on (builds.training_tags).
-        training = builds.training_tags(state)
+        # goes on (_bow_kit_tags).
+        training = self._bow_kit_tags(client)
         if build != "bow":
             active -= {item.tag for item in state.inventory
                        if item.item_type in (c.TYPE_BOW, c.TYPE_ARROW)}
@@ -20688,10 +20749,14 @@ class FarmCircuitTask(BotTask):
                          *(item for item in contents if item.tag in wants)))
         self._chest_most.clear()
         if not self._swap_build:
-            kit = self._bow_kit_wants(client, here, room)
+            # What this visit put in stays; the rest may be her kit's, also
+            # when another build's visit put it away earlier.
+            sent = getattr(self._storage_deposit, "sent_tags", ())
+            kit = self._bow_kit_wants(
+                client, [item for item in contents if item.tag not in sent], room)
             wants.update(kit)
             self._chest_most.update(kit)
-            room -= sum(item.weight * kit[item.tag] for item in here if item.tag in kit)
+            room -= sum(item.weight * kit[item.tag] for item in contents if item.tag in kit)
         for items in (*for_sale, junk):
             taken = 0
             for item in items:
@@ -20708,8 +20773,9 @@ class FarmCircuitTask(BotTask):
                        room: float) -> dict[int, int]:
         """What bow training takes out of the chest (tag -> number): her best
         short bow when she carries none she can use, and arrows up to
-        builds.BOW_TRAINING_ARROWS once MIN_AMMO are missing. Nothing unless
-        she then has the whole kit, within ``room`` (under STORE_WEIGHT)."""
+        builds.BOW_TRAINING_ARROWS once MIN_AMMO are missing, in stacks worth
+        readying (builds.stored_arrows). Nothing unless she then has the
+        whole kit, within ``room`` (under STORE_WEIGHT)."""
         state = client.state
         level = builds.training_level(state) if self._trains_bow() else 0
         if not level:
@@ -20724,8 +20790,6 @@ class FarmCircuitTask(BotTask):
         if carried_bow is None or not (builds.training_tags(state) or
                                        carried_bow.tag == self._kit_bow or
                                        kept == {carried_bow.tag}):
-            if getattr(client, "bow_trained", False):
-                return {}       # put away: no other bow takes its place
             bow = builds.training_bow(chest, level)
             if bow is None or bow.weight > room:
                 return {}
@@ -20736,7 +20800,7 @@ class FarmCircuitTask(BotTask):
                       for item in builds.training_arrows(state.inventory, level))
         missing = builds.BOW_TRAINING_ARROWS - carried
         if missing >= builds.MIN_AMMO:
-            for item in builds.training_arrows(chest, level):
+            for item in builds.stored_arrows(chest, level):
                 number = min(missing, max(1, item.quantity),
                              int(room / item.weight) if item.weight > 0 else missing)
                 if number > 0:
@@ -20797,7 +20861,7 @@ class FarmCircuitTask(BotTask):
         policy = InventoryPolicy(plus_n_effect=live_plus_n_effect(client))
         build = self._build(client)
         for_sale = self._valuable_sale_tags(client)
-        training = builds.training_tags(state)
+        training = self._bow_kit_tags(client)
         return next((item for item in state.inventory
                      if item.tag != bag.tag and item.tag not in self._bag_fill_tried and
                      item.tag not in training and
@@ -21752,7 +21816,7 @@ class FarmCircuitTask(BotTask):
         return self._junk_policy((item.tag for item in surplus),
                                  sell_tags=self._sell_tags(client) | valuable,
                                  keep_tags=(self._best_tags(client) |
-                                            builds.training_tags(client.state) |
+                                            self._bow_kit_tags(client) |
                                             ({bow.tag} if bow is not None else set())),
                                  plus_n_effect=policy.plus_n_effect)
 
@@ -21779,6 +21843,21 @@ class FarmCircuitTask(BotTask):
         return builds.training_bow(
             (*client.state.inventory, *(list(extra) or self._stored_gear(client))),
             level) if level else None
+
+    def _bow_kit_tags(self, client: AtrinikClient) -> set[int]:
+        """What of her pack stays for bow training: the kit
+        (builds.training_tags), and while training goes on and she has a bow
+        for it, here or at home, that bow and her arrows also when they are
+        too few to shoot: more come from the chest or the shop (_arrows_due).
+        Live on 2026-12-27 they went home instead, and training stopped."""
+        tags = builds.training_tags(client.state)
+        level = builds.training_level(client.state)
+        bow = self._training_bow(client) if level and self._trains_bow() else None
+        if tags or bow is None:
+            return tags
+        carried = {item.tag for item in client.state.inventory}
+        return ({bow.tag} & carried) | builds.carried_arrows(
+            builds.training_arrows(client.state.inventory, level))
 
     def _best_tags(self, client: AtrinikClient, extra: Iterable[Item] = ()) -> set[int]:
         """Each build's best set from what she carries and what her chest
@@ -23821,6 +23900,10 @@ class FarmCircuitTask(BotTask):
                 return True
             if done and getattr(self._storage, "sack_trip", None):
                 self._settle_sack_trip(client, self._storage)
+                self._storage = None
+                return True
+            if done and getattr(self._storage, "arrow_trip", None):
+                self._settle_arrow_trip(client, self._storage)
                 self._storage = None
                 return True
             if done and isinstance(self._storage.task, PickUpFloorTask):

@@ -237,18 +237,32 @@ no control of its own. A bow kill is slow: at archery 1 about three minutes.
   steps back, and she fights as usual.
 - **Giving up.** A kill has no time limit while the target's health keeps
   falling, and may use her last arrow: the 20 are needed only to start one.
-  At archery 1 a hundred arrows leave about a sixth to a quarter of a usual target's health
-  to her weapon. After 45 seconds without a new low she fights it with her weapon.
+  What two hundred arrows do not finish is left to her weapon. After 45 seconds without a new low she fights it with her weapon.
   An apply of the bow or arrows not answered within 3 seconds counts as
   refused, is not sent again, and she leaves the bow alone for 10 minutes.
+- **The next arrow** goes as soon as the server's timer allows: the engine
+  is woken for it instead of waiting for its next regular tick.
+- **Her arrows come back.** Arrows that hit lie in the corpse. Every confirmed
+  kill queues its corpse, also on a square she had given up before, and she
+  starts no kill on another target until the last one's arrows are back, its
+  corpse has nothing more for her, or 60 seconds have passed. For that corpse
+  she walks up to 15 squares instead of 7. A target killed while she fights
+  another (by a storm) counts too, once its corpse is in view.
+- **Arrows of returning** fly back to her pack, hit or miss, and break one
+  time in 50 (greater returning: 100). She shoots them first once three or
+  more lie in one stack, and then to the last.
 - **The kit.** An ordinary chest visit takes her best short bow and tops her
-  arrows up to 100, only as a whole kit and under 65% of her weight limit; no
+  arrows up to 200, only as a whole kit and under 65% of her weight limit; no
   trip is made for it, and the bow and arrows must lie in the container she
-  visits. Arrows that hit come back with the corpse's loot. Of looted
-  arrows she keeps only what makes up the 100. Below 20 arrows, or at archery
-  40, the next visit puts bow and arrows away (at 40 a plain bow no build
-  needs may be sold instead), and she does not fetch them or
-  another bow again until the bot restarts.
+  visits. Stacks of fewer than 10 stay there, unless they return. Of looted
+  arrows she keeps only what makes up the 200. While training goes on, the bow
+  and arrows stay with her, also when they are too few to shoot; at archery
+  40, or when another build takes over, the next visit puts them away (at 40 a
+  plain bow no build needs may be sold instead).
+- **Buying.** When her pack and chest together are 50 or more short of the
+  200, she buys plain arrows in the Brynknot shop on her way to the chest
+  (`_arrows_due`; owner request, 2026-12-27), above her spending reserve and
+  at most once in half an hour.
 - **Recall first.** Every recall by rod or wand is fired by the device's own
   tag, so a readied bow can never answer it with an arrow, and an apply of the
   device is never repeated while the first is unanswered (a second would put
@@ -259,11 +273,14 @@ routine only pulls with the bow. A kill her arrows began does not count towards
 the spot's measured XP, whatever ends it.
 
 Decisions: one `bow-training` record per kill or give-up, with the result
-(`killed` only by an arrow, else `finished without the bow`), her
+(`killed` only by an arrow, else `finished without the bow`), the target, her
 archery level, shots, seconds, health lost, distance and the target's lowest
-health. With a lone hostile in range and the kit in her pack, `bow-training-no`
-says why she does not shoot: its level or spells, no recall by rod, or a spot
-not rated safe with the bow; each reason at most every half hour.
+health. `bow-arrows` follows once the arrows are back or given up: how many
+were lost, the archery experience gained and, with a loss, her load.
+`bow-arrows-bought` and `bow-arrows-not-bought` record a purchase. With a lone
+hostile in range, `bow-training-no` says why she does not shoot: no bow or too
+few arrows with her, its level or spells, no recall by rod, or a spot not rated
+safe with the bow; each reason at most every half hour.
 
 ## Failures and deaths
 
