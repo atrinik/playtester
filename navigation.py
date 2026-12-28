@@ -19865,19 +19865,29 @@ class FarmCircuitTask(BotTask):
             return None
         return self._bow_kit_spot(client)
 
+    def _note_kit_visit(self, client: AtrinikClient) -> None:
+        """After a visit: whether another container has the kit she lacks."""
+        spot = getattr(self._storage, "storage_spot", None)
+        self._kit_visit_due = (spot is not None and not self._restowing_here(client) and
+                               self._bow_kit_spot(client) not in (None, spot))
+
     def _bow_kit_spot(self, client: AtrinikClient) -> tuple[int, int] | None:
         """The container holding what her bow training lacks, the bow first,
-        then arrows; None when she can shoot or none of it is stored."""
+        then arrows; None when she can shoot, none of it is stored, or all
+        her arrows together are too few to shoot."""
         state = client.state
         level = builds.training_level(state) if self._trains_bow() else 0
         if not level or builds.training_kit(state) is not None:
             return None
-        bow = builds.training_bow(state.inventory, level) is None
         rows = storage.stored(state)
         items = [self._stand_in(index, row) for index, row in enumerate(rows)
                  if row["identified"] and not row["cursed"]]
-        found = ([builds.training_bow(items, level)] if bow else
-                 builds.stored_arrows(items, level))
+        arrows = builds.stored_arrows(items, level)
+        if (builds.arrow_count(builds.training_arrows(state.inventory, level)) +
+                builds.arrow_count(arrows)) < builds.MIN_AMMO:
+            return None
+        found = (arrows if self._has_kit_bow(client, level) else
+                 [builds.training_bow(items, level)])
         wanted = {id(rows[-item.tag - 1]) for item in found if item is not None}
         return self._spot_holding(client, lambda row: id(row) in wanted) if wanted else None
 
@@ -20266,13 +20276,15 @@ class FarmCircuitTask(BotTask):
         sack = self._sack_due(client)
         if sack is not None:
             return self._new_sack_trip(client, sack)
-        arrows = self._arrows_due(client)
+        # The kit at home first: a step in the apartment, not a trip.
+        arrows = 0 if self._kit_visit_spot(client) is not None else self._arrows_due(client)
         if arrows:
             return self._new_arrow_trip(client, arrows)
         if self._restow_pickup_due(client):
             return self._new_restow_pickup(client)
         tags = {item.tag for item in self._storable_items(client, keep_unknown=keep_unknown)}
         spot = self._kit_visit_spot(client)
+        kit_step = spot is not None
         if spot is None:
             spot = self._visit_spot(client)
             self._kit_visits = self.KIT_VISITS
@@ -20304,6 +20316,7 @@ class FarmCircuitTask(BotTask):
             self.graph, self._apartment(client), deposit,
             destination_xy=spot, combat_approach=True)
         task.storage_spot = spot
+        task.kit_step = kit_step
         task.apartment_path = self._apartment(client)
         task.navigation.strict_safety = True
         return optional_trip(task)
@@ -20419,6 +20432,7 @@ class FarmCircuitTask(BotTask):
         """One chest visit: take out the new build's set and consumables
         (_chest_wants), wear it, then put away what is no longer her
         active set (_storable_items)."""
+        self._kit_visits = self.KIT_VISITS
         # The chest that holds most of her new build's set.
         style = self._build(client)
         spot = self._spot_holding(client, lambda row: any(
@@ -20813,6 +20827,7 @@ class FarmCircuitTask(BotTask):
             wants.update(kit)
             self._chest_most.update(kit)
             room -= sum(item.weight * kit[item.tag] for item in contents if item.tag in kit)
+            room -= self._kit_room_left(client, contents, kit)
         for items in (*for_sale, junk):
             taken = 0
             for item in items:
@@ -20824,6 +20839,44 @@ class FarmCircuitTask(BotTask):
                     taken += 1
                     room -= weight
         return wants
+
+    def _kit_room_left(self, client: AtrinikClient, contents: list[Item],
+                       kit: dict[int, int]) -> float:
+        """The weight to keep free for what her bow kit still lacks after
+        this chest gave ``kit``: the next container has it (_kit_visit_spot),
+        and stock for sale must not fill her up first."""
+        state = client.state
+        if self._bow_kit_spot(client) is None:
+            return 0.0
+        level = builds.training_level(state)
+        items = [self._stand_in(index, row)
+                 for index, row in enumerate(storage.stored(state))
+                 if row["identified"] and not row["cursed"]]
+        arrows = builds.stored_arrows(items, level)
+        got = (builds.arrow_count(builds.training_arrows(state.inventory, level)) +
+               sum(kit.get(item.tag, 0)
+                   for item in builds.stored_arrows(contents, level)))
+        weight = 0.0
+        if got < builds.MIN_AMMO:
+            weight += (min(builds.arrow_count(arrows), builds.BOW_TRAINING_ARROWS - got) *
+                       max((item.weight for item in arrows), default=0.0))
+        if self._kit_bow not in kit and not self._has_kit_bow(client, level):
+            bow = builds.training_bow(items, level)
+            weight += bow.weight if bow is not None else 0.0
+        return weight
+
+    def _has_kit_bow(self, client: AtrinikClient, level: int,
+                     chest: Iterable[Item] = ()) -> bool:
+        """Whether she carries the bow she trains with: her kit's (or one
+        just taken out for it), or one that none at home beats. Else it is a
+        looted spare for the next sale."""
+        carried = builds.training_bow(client.state.inventory, level)
+        if carried is None:
+            return False
+        others = (self._training_bow(client, chest), self._training_bow(client))
+        return bool(builds.training_tags(client.state) or carried.tag == self._kit_bow or
+                    all(builds.bow_rank(carried) >= builds.bow_rank(bow)
+                        for bow in others if bow is not None))
 
     def _bow_kit_wants(self, client: AtrinikClient, chest: list[Item],
                        room: float) -> dict[int, int]:
@@ -20837,16 +20890,7 @@ class FarmCircuitTask(BotTask):
         if not level:
             return {}
         wants: dict[int, int] = {}
-        # A carried bow is hers when it is her kit's (or was just taken out
-        # for it), or beats those at home;
-        # else a looted spare for the next sale.
-        better = [bow for bow in (self._training_bow(client, chest),
-                                  self._training_bow(client)) if bow is not None]
-        carried_bow = builds.training_bow(state.inventory, level)
-        if carried_bow is None or not (builds.training_tags(state) or
-                                       carried_bow.tag == self._kit_bow or
-                                       all(builds.bow_rank(carried_bow) >=
-                                           builds.bow_rank(bow) for bow in better)):
+        if not self._has_kit_bow(client, level, chest):
             bow = builds.training_bow(chest, level)
             if bow is None or bow.weight > room:
                 return {}
@@ -24038,6 +24082,10 @@ class FarmCircuitTask(BotTask):
                 self._strict_trip_refused(
                     client, "apartment storage", self._storage.error,
                     "_storage_retry_at", "_storage_backoff_until")
+                if (self._storage_retry_at > self.clock() and self._storage.error.startswith(
+                        (DepositItemsTask.STORAGE_FULL, DepositItemsTask.STORAGE_REFUSED))):
+                    # Nothing more goes in now; her kit still comes out.
+                    self._note_kit_visit(client)
                 self._end_swap(client)
                 self._storage = None
             elif self._storage.status == TaskStatus.COMPLETE:
@@ -24048,12 +24096,11 @@ class FarmCircuitTask(BotTask):
                 # One visit per STORAGE_VISIT_SECONDS at most: what it could
                 # not settle (a bag over the weight cap) waits; while an
                 # upgrade's pile is put away, the next load comes at once.
-                self._storage_retry_at = self.clock() + (
-                    0.0 if self._restowing_here(client) else self.STORAGE_VISIT_SECONDS)
-                spot = getattr(self._storage, "storage_spot", None)
-                self._kit_visit_due = (spot is not None and
-                                       not self._restowing_here(client) and
-                                       self._bow_kit_spot(client) not in (None, spot))
+                # A step for her kit leaves the wait of the visit before it.
+                if not getattr(self._storage, "kit_step", False):
+                    self._storage_retry_at = self.clock() + (
+                        0.0 if self._restowing_here(client) else self.STORAGE_VISIT_SECONDS)
+                self._note_kit_visit(client)
                 self._storage = None
             return True
         if self._bed_binding is not None:

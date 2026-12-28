@@ -86,7 +86,7 @@ from already downloaded files without network access:
 atrinik-playtester dependencies \
   --source-archive /media/atrinik-content-1.14.0.tar.gz \
   --runtime-archive /media/atrinik-content-1.14.0-classic-runtime.tar.gz \
-  --analyzer-archive /media/atrinik-tools-farming-analyzer-4.3.0.tar.gz \
+  --analyzer-archive /media/atrinik-tools-farming-analyzer-4.4.0.tar.gz \
   --server-archive /media/atrinik-classic-server-5.99.0.tar.gz \
   --offline
 ```
@@ -1384,7 +1384,7 @@ tiles), so the bot passes the spell (`--spell`, `--damage-per-hit`),
 (`--rest-health`, `FarmTask.PULL_REST_HEALTH`) and the heal flags only when
 the locked analyzer's parser takes them (logged once at start and shown on the
 Farming tab; a spell the analyzer refuses is dropped and the run retried with
-its mean hit). The locked v4.3.0 takes them; an analyzer up to v3.11.0 gets
+its mean hit). The locked analyzer (v4.4.0) takes them; an analyzer up to v3.11.0 gets
 the mean hit as `--damage-per-attack`, the bar beyond the reserve as `--max-mana` and the
 crystal as `--mana-crystal`. The Farming tab's profile shows these numbers,
 and the crystal's current charge.
