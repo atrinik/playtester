@@ -12,8 +12,8 @@ from unittest import mock
 from . import builds, constants as c, farm_analyzer
 from .model import GameState, Item, MapObject, MapState
 from .navigation import FarmCircuitTask, MapNode, NavigateThenTask, WorldGraph
-from .tasks import (FarmTask, RetrieveItemsTask, TaskStatus, caster_combat_hold,
-                    recall_open)
+from .tasks import (DepositItemsTask, FarmTask, RetrieveItemsTask, TaskStatus,
+                    caster_combat_hold, recall_open)
 
 ME = 7
 BOW, ARROWS, ROD, SKILL = 21, 22, 23, 24
@@ -284,8 +284,176 @@ class BowFarmTests(Clocked):
         self.ticks(client, farm, 1)
         self.assertEqual(client.ranged, 0)
         record, = client.said("bow-training")
-        self.assertRegex(record, r"^killed: archery=5 shots=\d+ seconds=\d+ "
+        self.assertRegex(record, r"^killed: target=old wolf archery=5 shots=\d+ seconds=\d+ "
                                  r"health-lost=20 distance=5 ")
+
+    def corpse(self, client, dx, dy):
+        client.state.map.tile(8 + dx, 8 + dy).objects[2] = MapObject(
+            2, 1, 0, 0, name="corpse of old wolf")
+
+    def kill(self, client, farm, dx=5, dy=2):
+        client.unsee(dx, dy)
+        client.state.add_message(0, "ffffff", "You killed old wolf with arrow.")
+
+    def test_a_kill_s_corpse_is_queued_again_on_a_square_given_up_before(self):
+        # Live on 2026-12-27 at 23:24:43: the corpse with 62 arrows was not.
+        client, farm = self.farm()
+        key = ("/farm", 25, 22)
+        farm._ignored_corpse_tiles.add(key)
+        self.ticks(client, farm, 6)
+        # Four of five tries spent on an older corpse there are no tries less.
+        farm._suspected_corpse_tiles[key] = (0.0, 4)
+        self.kill(client, farm)
+        farm.observe_engaged_target(client, [])
+        self.assertEqual(farm._suspected_corpse_tiles[key][1], 0)
+        self.assertNotIn(key, farm._ignored_corpse_tiles)
+
+    def test_no_other_target_before_the_arrows_are_back(self):
+        client, farm = self.farm()
+        client.use_up = True
+        self.ticks(client, farm, 8)
+        shot = len(self.shots(client))
+        self.assertGreaterEqual(shot, 3)
+        client.state.items[SKILL].extra["experience"] = 250
+        self.kill(client, farm)
+        farm.observe_engaged_target(client, [])
+        client.see(3, 0, target_id=101)
+        entry = lambda: farm.bow_training_shot(client, 1.0)
+        self.assertIsNone(entry())
+        farm._track_arrows(client, self.now)
+        self.assertEqual(client.said("bow-arrows"), [])
+        client.state.items[ARROWS].quantity += shot
+        farm._track_arrows(client, self.now)
+        self.assertEqual(client.said("bow-arrows"), [
+            "collected: target=old wolf lost=0 of 100 archery-xp=250"])
+        self.assertIsNotNone(entry())
+
+    def test_arrows_that_do_not_come_back_are_counted(self):
+        for emptied, wait, result in ((True, 4.0, "corpse done"),
+                                      (False, 61.0, "not collected in time")):
+            client, farm = self.farm()
+            client.use_up = True
+            self.ticks(client, farm, 8)
+            shot = len(self.shots(client))
+            self.kill(client, farm)
+            farm.observe_engaged_target(client, [])
+            if emptied:
+                farm._suspected_corpse_tiles.clear()
+            farm._track_arrows(client, self.now)
+            self.now += wait
+            farm._track_arrows(client, self.now)
+            self.assertRegex(client.said("bow-arrows")[-1],
+                             rf"^{result}: target=old wolf lost={shot} of 100 .* load=\d+%$")
+            self.assertIsNone(farm._arrows_out)
+
+    def test_a_target_killed_while_she_fights_another_is_looted_too(self):
+        client, farm = self.farm()
+        self.ticks(client, farm, 6)
+        farm._engaged_target = None
+        farm._track_arrows(client, self.now)
+        client.unsee(5, 2)
+        self.corpse(client, 5, 2)
+        farm._track_arrows(client, self.now)
+        self.assertFalse(farm._arrows_out.died_at)      # out of view a moment
+        self.now += 2.0
+        farm._track_arrows(client, self.now)
+        self.assertIn(("/farm", 25, 22), farm._suspected_corpse_tiles)
+        self.assertTrue(farm._arrows_out.died_at)
+        # Farther than other corpses, for her arrows.
+        self.assertEqual(farm._corpse_probe_range(("/farm", 25, 22)), 15)
+        self.assertEqual(farm._corpse_probe_range(("/farm", 1, 1)), 7)
+
+    def test_the_wait_for_arrows_ends_by_itself(self):
+        # Through the farm's own ticks: the next target is shot in the end.
+        client, farm = self.farm()
+        self.ticks(client, farm, 6)
+        client.state.items[ARROWS].quantity = 97
+        self.kill(client, farm)
+        farm.observe_engaged_target(client, [])
+        client.see(3, 0, target_id=101)
+        farm.remember_engagement(client, 11, 8, 101)
+        before, start = len(self.shots(client)), self.now
+        while len(self.shots(client)) == before and self.now - start < 90.0:
+            self.ticks(client, farm, 1)
+        self.assertGreater(self.now - start, 2.0)
+        self.assertLessEqual(self.now - start, 65.0)
+        self.assertGreater(len(self.shots(client)), before)
+        self.assertIn("lost=3 of 100", client.said("bow-arrows")[0])
+
+    def test_a_target_seen_again_beside_an_old_corpse_is_alive(self):
+        client, farm = self.farm()
+        self.ticks(client, farm, 6)
+        farm._track_arrows(client, self.now)
+        client.unsee(5, 2)
+        self.corpse(client, 5, 2)
+        self.now += 2.0
+        farm._track_arrows(client, self.now)
+        self.assertTrue(farm._arrows_out.died_at)
+        client.see(4, 1)
+        farm._track_arrows(client, self.now)
+        self.assertEqual((farm._arrows_out.died_at, farm._arrows_out.key),
+                         (0.0, ("/farm", 24, 21)))
+        self.now += 10.0
+        farm._track_arrows(client, self.now)
+        self.assertEqual(client.said("bow-arrows"), [])
+        # Its real death counts, and where.
+        farm._arrows_out.died_at, farm._arrows_out.key = 1.0, ("/farm", 1, 1)
+        farm.remember_engagement(client, 12, 9, 100)
+        self.kill(client, farm, 4, 1)
+        farm.observe_engaged_target(client, [])
+        self.assertEqual((farm._arrows_out.died_at, farm._arrows_out.key),
+                         (self.now, ("/farm", 24, 21)))
+
+    def test_she_walks_farther_for_a_corpse_with_her_arrows(self):
+        for hers in (True, False):
+            client, farm = self.farm()
+            self.ticks(client, farm, 6)
+            self.kill(client, farm)
+            farm.observe_engaged_target(client, [])
+            key = ("/farm", 32, 20)
+            farm._suspected_corpse_tiles = {key: (self.now, 0)}
+            farm._arrows_out.key = key if hers else ("/farm", 1, 1)
+            client.sent.clear()
+            self.now += 1.0
+            self.assertEqual(farm.corpse_probe_pending(client), hers)
+            with mock.patch.object(farm, "under_hostile_contact", return_value=False), \
+                    mock.patch.object(farm, "patrol_step_direction", return_value=3):
+                self.assertEqual(self.run_(farm.loot_nearby(client)), hers)
+            self.assertEqual(client.sent, [("move", 3)] if hers else [])
+
+    def test_a_target_that_gets_away_holds_nothing(self):
+        client, farm = self.farm()
+        self.ticks(client, farm, 6)
+        client.unsee(5, 2)
+        client.see(3, 0, target_id=101)
+        self.assertIsNotNone(farm.bow_training_shot(client, 1.0))
+        self.now += 121.0
+        farm._track_arrows(client, self.now)
+        self.assertRegex(client.said("bow-arrows")[0], "^target not killed: ")
+
+    def test_the_next_arrow_goes_when_the_timer_ends(self):
+        client, farm = self.farm()
+        self.ticks(client, farm, 6)
+        client.state.stats["action_time"] = 1.5
+        client.state.stat_observed_at["action_time"] = self.now
+        farm._bow_fight.shot_at = self.now
+        self.now += 0.1
+        self.run_(farm.tick(client))
+        self.assertAlmostEqual(client.engine_wake_at, self.now - 0.1 + 1.5 + 0.125)
+        before = len(self.shots(client))
+        self.now = client.engine_wake_at + 0.001
+        self.run_(farm.tick(client))
+        self.assertEqual(len(self.shots(client)), before + 1)
+
+    def test_she_says_what_is_missing_from_the_kit(self):
+        for items, why in (((arrows(),), "no short bow with her"),
+                           ((short_bow(), arrows(19)), "fewer than 20 arrows with her")):
+            client, farm = self.farm(*items, recall_rod(), skill(5))
+            self.refuses(client, farm)
+            self.assertEqual(client.said("bow-training-no"), [why])
+        client, farm = self.farm(arrows(), recall_rod(), skill(40))
+        self.refuses(client, farm)
+        self.assertEqual(client.said("bow-training-no"), [])
 
     def refuses(self, client, farm, count=6):
         """She fights without the bow."""
@@ -379,9 +547,6 @@ class BowFarmTests(Clocked):
                     self.now += wait
                     self.assertIsNone(farm.bow_training_shot(client, 1.0))
                 self.assertEqual(client.said("bow-training-no"), [reason] * 2)
-            client, farm = self.farm(arrows(), recall_rod(), skill(5), safe=False)
-            self.assertIsNone(farm.bow_training_shot(client, 1.0))
-            self.assertEqual(client.said("bow-training-no"), [])
         with self.subTest("a caster of the map"):
             client, farm = self.farm(level=90)
             graph = WorldGraph()
@@ -679,33 +844,40 @@ class BowStorageTests(Clocked):
         wants = circuit._chest_wants(client, list(chest))
         return {tag: circuit._chest_most.get(tag) for tag in wants}
 
-    def test_a_visit_takes_her_best_short_bow_and_a_hundred_arrows(self):
+    def test_a_visit_takes_her_best_short_bow_and_two_hundred_arrows(self):
         chest = (short_bow(50, "short bow +1"), short_bow(51), arrows(339, 52),
                  short_bow(53, "short bow +5", flags=c.ITEM_CURSED))
-        self.assertEqual(self.wants(Server(skill(1)), *chest), {51: 1, 52: 100})
+        self.assertEqual(self.wants(Server(skill(1)), *chest), {51: 1, 52: 200})
         # Topped up once twenty are missing, not for a few.
-        self.assertEqual(self.wants(Server(skill(1), short_bow(), arrows(70)), *chest),
+        self.assertEqual(self.wants(Server(skill(1), short_bow(), arrows(170)), *chest),
                          {52: 30})
-        self.assertEqual(self.wants(Server(skill(1), short_bow(), arrows(90)), *chest), {})
+        self.assertEqual(self.wants(Server(skill(1), short_bow(), arrows(190)), *chest), {})
+        # Small stacks stay, but for arrows that return: those come first.
+        self.assertEqual(self.wants(
+            Server(skill(1)), short_bow(50), arrows(9, 52), arrows(150, 53),
+            arrows(3, 54, "elm arrows +1 of returning"),
+            arrows(2, 55, "ash arrows of greater returning")), {50: 1, 53: 150, 54: 3})
 
-    def test_a_second_bow_does_not_take_the_place_of_the_one_put_away(self):
+    def test_she_fetches_the_kit_again_without_a_restart(self):
+        # Live on 2026-12-27: out of arrows, she put the bow away, and 255
+        # arrows at home stayed there.
         chest = (short_bow(50), arrows(254, 52))
-        # Nor on the new circuit autoplay makes after a trip.
         client = Server(skill(5))
         self.circuit()._bow_spot_safe(client)
-        self.assertEqual(self.wants(client, *chest), {})
-        # Arrows for the bow she still has, yes.
-        client = Server(skill(5), short_bow(), arrows(60))
-        self.circuit()._bow_spot_safe(client)
-        self.assertEqual(self.wants(client, *chest), {52: 40})
+        self.assertEqual(self.wants(client, *chest), {50: 1, 52: 200})
+        # Put away by an earlier visit, too; what this one put in stays.
+        client, circuit = Server(skill(5)), self.circuit()
+        circuit._deposited_tags = {50: (70, "short bow +4"), 52: (70, "arrow")}
+        self.assertEqual(self.wants(client, *chest, circuit=circuit), {50: 1, 52: 200})
+        client, circuit = Server(skill(5)), self.circuit()
+        circuit._storage_deposit = types.SimpleNamespace(sent_tags={50, 52})
+        self.assertEqual(self.wants(client, *chest, circuit=circuit), {})
 
     def test_a_looted_spare_bow_does_not_become_her_kit(self):
         chest = (short_bow(50), arrows(254, 52))
         spare = short_bow(name="spruce short bow", quality=80, condition=80)
-        for trained, taken in ((False, {50: 1, 52: 100}), (True, {})):
-            client = Server(skill(5), dataclasses.replace(spare))
-            client.bow_trained = trained
-            self.assertEqual(self.wants(client, *chest), taken)
+        client = Server(skill(5), dataclasses.replace(spare))
+        self.assertEqual(self.wants(client, *chest), {50: 1, 52: 200})
         # Nor when the better one lies in another container.
         stored = [{
             "name": "short bow +4", "type": c.TYPE_BOW, "quantity": 1, "quality": 90,
@@ -718,17 +890,16 @@ class BowStorageTests(Clocked):
         # come, in a later batch: another as good stays.
         client, circuit = Server(skill(5)), self.circuit()
         self.assertEqual(self.wants(client, *chest, short_bow(51), circuit=circuit),
-                         {50: 1, 52: 100})
+                         {50: 1, 52: 200})
         client.state.place_item(client.state.items[50], ME)
         client.state.apartment_storage = stored
         self.assertEqual(self.wants(client, short_bow(51), arrows(254, 52),
-                                    circuit=circuit), {52: 100})
+                                    circuit=circuit), {52: 200})
         # The kit she is using is topped up, whatever lies at home.
         client = Server(skill(5), dataclasses.replace(spare), arrows(60))
-        client.bow_trained = True
-        self.assertEqual(self.wants(client, *chest), {52: 40})
+        self.assertEqual(self.wants(client, *chest), {52: 140})
 
-    def test_a_plain_training_bow_goes_home_and_is_not_sold(self):
+    def test_a_plain_training_bow_is_kept_and_not_sold(self):
         for count in (19, 1):
             client = Server(skill(5), arrows(count, quality=80),
                             short_bow(name="spruce short bow", quality=80, condition=80))
@@ -739,13 +910,17 @@ class BowStorageTests(Clocked):
             circuit = self.circuit()
             self.assertNotIn(BOW, {item.tag for item in circuit._identified_junk(client)})
             self.assertEqual({item.tag for item in circuit._find_storable(client, False)},
+                             set())
+            # Too few to shoot, another build's visit takes both home.
+            circuit._build_name = "aoe"
+            self.assertEqual({item.tag for item in circuit._find_storable(client, False)},
                              {BOW, ARROWS})
             # With one as good at home, a looted one is a spare, and sold.
             client.state.apartment_storage[0]["name"] = "short bow +4"
             self.assertIn(BOW, {item.tag for item in self.circuit()._identified_junk(client)})
 
-    def test_looted_arrows_beyond_the_hundred_go_home(self):
-        client = Server(skill(5), short_bow(), arrows(100), arrows(200, 30), arrows(150, 31))
+    def test_looted_arrows_beyond_two_hundred_go_home(self):
+        client = Server(skill(5), short_bow(), arrows(200), arrows(300, 30), arrows(250, 31))
         self.assertEqual({item.tag for item in self.circuit()._find_storable(client, False)},
                          {ARROWS, 31})
         client.state.items[ARROWS].flags |= c.ITEM_APPLIED
@@ -807,7 +982,7 @@ class BowStorageTests(Clocked):
 
     def test_she_keeps_the_kit_until_it_is_no_use_and_then_stores_it(self):
         for level, count, stored in ((1, 100, set()), (39, 20, set()),
-                                     (1, 19, {BOW, ARROWS}), (40, 100, {BOW, ARROWS})):
+                                     (1, 19, set()), (40, 100, {BOW, ARROWS})):
             with self.subTest(level=level, arrows=count):
                 client = Server(skill(level), short_bow(), arrows(count))
                 circuit = self.circuit()
@@ -819,15 +994,271 @@ class BowStorageTests(Clocked):
         bag = Item(70, item_type=c.TYPE_CONTAINER, name="bag of holding", quality=80)
         with mock.patch("atrinik_bot.storage.bag_wanted", return_value=True), \
                 mock.patch("atrinik_bot.storage.holds", return_value=True):
-            for count, tag in ((100, None), (19, ARROWS)):
-                client = Server(skill(1), short_bow(), arrows(count, quality=80), bag)
+            for level, count, tag in ((1, 100, None), (1, 19, None), (40, 100, ARROWS)):
+                client = Server(skill(level), short_bow(), arrows(count, quality=80), bag)
                 found = self.circuit()._bag_fill_item(client, bag)
                 self.assertEqual(found and found.tag, tag)
-        # Put away this session, she does not fetch it again.
-        client, circuit = Server(skill(1)), self.circuit()
-        circuit._deposited_tags = {50: (70, "short bow +4")}
-        self.assertEqual(self.wants(client, short_bow(50), arrows(339, 52),
-                                    circuit=circuit), {})
+
+    def test_she_buys_arrows_on_the_way_home_when_she_and_her_chest_have_too_few(self):
+        def stored(name, kind, count):
+            return {"name": name, "type": kind, "quantity": count, "quality": 90,
+                    "condition": 90, "weight": 0.05, "identified": True, "cursed": False,
+                    "magical": False, "required_level": 0, "sets": []}
+        bow, home = stored("short bow", c.TYPE_BOW, 1), stored("pine arrow", c.TYPE_ARROW, 60)
+        small = stored("pine arrow of fire", c.TYPE_ARROW, 9)
+
+        def due(*items, chest=(), wallet=10**9, level=5, build="melee"):
+            client, circuit = Server(skill(level), *items), self.circuit()
+            circuit._build_name = build
+            client.state.apartment_storage = list(chest)
+            with mock.patch("atrinik_bot.navigation.BuyShopUpgradeTask.wallet_value",
+                            return_value=wallet):
+                return circuit._arrows_due(client)
+        self.assertEqual(due(short_bow(), arrows(38)), 162)
+        self.assertEqual(due(arrows(38), chest=(bow, home, small)), 102)
+        self.assertEqual(due(short_bow(), arrows(151)), 0)      # too few missing
+        self.assertEqual(due(arrows(38)), 0)                    # no bow for them
+        self.assertEqual(due(short_bow(), wallet=0), 0)
+        self.assertEqual(due(short_bow(), level=40), 0)
+        self.assertEqual(due(short_bow(), build="aoe"), 0)
+        self.assertEqual(due(short_bow(), Item(60, name="rock", weight=60.0)), 0)
+        # What the visit after it puts away makes room.
+        plate = Item(60, item_type=c.TYPE_ARMOUR, name="Old plate mail", quality=90,
+                     condition=90, weight=60.0, required_level=99)
+        self.assertEqual(due(short_bow(), plate), 200)
+        # But the arrows are carried there first.
+        plate.weight = 90.0
+        self.assertEqual(due(short_bow(), plate), 0)
+
+    def test_she_steps_to_the_container_with_what_her_kit_lacks(self):
+        def row(name, kind, count, spot):
+            return {"name": name, "type": kind, "quantity": count, "quality": 90,
+                    "condition": 90, "weight": 0.05, "identified": True, "cursed": False,
+                    "magical": False, "required_level": 0, "sets": [], "spot": list(spot)}
+        first, second, third = (1, 3), (3, 3), (5, 3)
+        circuit, client = self.circuit(), Server(skill(5), arrows(10))
+        circuit.clock = lambda: self.now
+        client.state.map.path = "/home"
+        client.state.apartment_storage = [row("short bow", c.TYPE_BOW, 1, second),
+                                          row("arrow", c.TYPE_ARROW, 255, third)]
+        circuit._full_spots[second] = self.now + 9999
+
+        def visit(expected, puts_away):
+            """One visit, as the circuit makes and ends it."""
+            self.assertTrue(expected is first or circuit._needs_apartment_storage(client))
+            task = circuit._new_apartment_storage(client)
+            self.assertEqual(task.storage_spot, expected)
+            self.assertEqual(task.task.predicate(client.state.items[SKILL]), puts_away)
+            circuit._storage, task.tick = task, mock.AsyncMock()
+            return task
+
+        def end(task):
+            task.status = TaskStatus.COMPLETE
+            self.run_(circuit._tick_running_service_now(client))
+            self.assertIsNone(circuit._storage)
+        with mock.patch.object(circuit, "_spots", return_value=(first, second, third)), \
+                mock.patch.object(circuit, "_container_at", return_value="chest"), \
+                mock.patch.object(circuit, "_apartment", return_value="/home"), \
+                mock.patch.object(circuit, "_sack_due", return_value=None), \
+                mock.patch.object(circuit, "_storable_items", return_value=[
+                    client.state.items[SKILL]]):
+            # Her load goes away first, whatever holds the kit.
+            end(visit(first, True))
+            # Then the bow, alone: its arrows are in the third.
+            task = visit(second, False)
+            self.assertEqual(self.wants(client, short_bow(50), circuit=circuit), {50: 1})
+            client.state.place_item(client.state.items[50], ME)
+            end(task)
+            task = visit(third, False)
+            self.assertEqual(self.wants(client, arrows(255, 52), circuit=circuit), {52: 190})
+            # Nothing came of it: no third step, and no trip for it.
+            end(task)
+            self.assertIsNone(circuit._kit_visit_spot(client))
+            self.assertFalse(circuit._needs_apartment_storage(client))
+            # Nor from elsewhere.
+            end(visit(first, True))
+            self.assertEqual(circuit._kit_visit_spot(client), third)
+            client.state.map.path = "/farm"
+            self.assertIsNone(circuit._kit_visit_spot(client))
+            # Home again, her load goes first again.
+            client.state.map.path = "/home"
+            self.assertIsNone(circuit._kit_visit_spot(client))
+            end(visit(first, True))
+            self.assertEqual(circuit._kit_visit_spot(client), third)
+            # Two steps at most, whatever the containers turn out to hold.
+            client.state.map.path = "/farm"
+            circuit._kit_visit_spot(client)
+            client.state.map.path = "/home"
+            with mock.patch.object(circuit, "_bow_kit_spot", side_effect=lambda client: (
+                    third if circuit._storage is None or
+                    circuit._storage.storage_spot != third else second)):
+                end(visit(first, True))
+                steps = 0
+                while circuit._needs_apartment_storage(client) and steps < 9:
+                    task = circuit._new_apartment_storage(client)
+                    self.assertTrue(task.kit_step)
+                    circuit._storage, task.tick = task, mock.AsyncMock()
+                    retry = circuit._storage_retry_at
+                    self.now += 5.0
+                    end(task)
+                    # The wait is the ordinary visit's.
+                    self.assertEqual(circuit._storage_retry_at, retry)
+                    steps += 1
+                self.assertEqual(steps, 2)
+            # A visit that ends at a full chest is followed by the step too.
+            client.state.map.path = "/farm"
+            circuit._kit_visit_spot(client)
+            client.state.map.path = "/home"
+            circuit._full_spots.update({second: self.now + 9999, third: self.now + 9999})
+            task = visit(first, True)
+            task.status, task.error = TaskStatus.FAILED, (
+                DepositItemsTask.STORAGE_FULL + ": 1 item(s) not stored")
+            self.run_(circuit._tick_running_service_now(client))
+            self.assertEqual(circuit._kit_visit_spot(client), third)
+            # A step that fails leaves the visit's long wait as it is.
+            waits = (self.now + 9000.0, self.now + 9000.0)
+            circuit._storage_retry_at, circuit._storage_backoff_until = waits
+            task = visit(third, False)
+            task.status, task.error = TaskStatus.FAILED, "storage items did not move"
+            self.run_(circuit._tick_running_service_now(client))
+            self.assertEqual((circuit._storage_retry_at, circuit._storage_backoff_until), waits)
+            self.assertIsNone(circuit._kit_visit_spot(client))
+            # While the next chest is open her load goes there first, if it is
+            # worth a visit.
+            for batch, step, swap in ((1, None, ""), (8, third, ""), (8, third, "melee")):
+                circuit._full_spots = {second: self.now + 9999}
+                circuit._kit_visit_due = False
+                with mock.patch.object(circuit, "STORE_BATCH", batch):
+                    task = visit(first, True)
+                    # A build swap's trip can end the same way.
+                    circuit._swap_build = circuit._storage_swap = swap
+                    task.status, task.error = TaskStatus.FAILED, (
+                        DepositItemsTask.STORAGE_FULL + ": 1 item(s) not stored")
+                    self.run_(circuit._tick_running_service_now(client))
+                    self.assertEqual(circuit._kit_visit_spot(client), step)
+            circuit._full_spots.clear()
+            # A build swap's trip is followed by it as well.
+            circuit._kit_visits = 0
+            circuit._new_swap_trip(client)
+            self.assertEqual(circuit._kit_visits, 2)
+            # With the kit in her pack, an ordinary visit is all.
+            client.state.place_item(arrows(100, 53), ME)
+            self.assertIsNone(circuit._kit_visit_spot(client))
+
+    def test_the_kit_step_goes_for_the_better_bow_and_only_for_a_whole_kit(self):
+        def row(name, kind, count, spot):
+            return {"name": name, "type": kind, "quantity": count, "quality": 90,
+                    "condition": 90, "weight": 0.05, "identified": True, "cursed": False,
+                    "magical": False, "required_level": 0, "sets": [], "spot": list(spot)}
+        bows, stack = (1, 3), (3, 3)
+        circuit = self.circuit()
+        # A looted spare is not her bow: the better one at home is.
+        client = Server(skill(5), short_bow(60, "spruce short bow"))
+        client.state.apartment_storage = [row("short bow +4", c.TYPE_BOW, 1, bows),
+                                          row("arrow", c.TYPE_ARROW, 255, stack)]
+        with mock.patch.object(circuit, "_spots", return_value=(bows, stack)):
+            self.assertEqual(circuit._bow_kit_spot(client), bows)
+            # With too few arrows for a kit, pack and chest together, none.
+            client.state.apartment_storage[1]["quantity"] = 19
+            self.assertIsNone(circuit._bow_kit_spot(client))
+            client.state.place_item(arrows(1), ME)
+            self.assertEqual(circuit._bow_kit_spot(client), bows)
+
+    def test_stock_for_sale_leaves_room_for_a_kit_in_another_container(self):
+        def row(name, kind, count, weight):
+            return {"name": name, "type": kind, "quantity": count, "quality": 90,
+                    "condition": 90, "weight": weight, "identified": True, "cursed": False,
+                    "magical": False, "required_level": 0, "sets": [], "spot": [3, 3]}
+        books = [Item(tag, item_type=c.TYPE_BOOK, name="old book", weight=4.0)
+                 for tag in range(70, 90)]
+        def taken(*rows, carried=()):
+            circuit = self.circuit()
+            client = Server(skill(5), *carried)
+            client.state.apartment_storage = list(rows)
+            circuit._storage = mock.Mock(storage_spot=(1, 3))
+            with mock.patch.object(circuit, "_spots", return_value=((1, 3), (3, 3))), \
+                    mock.patch("atrinik_bot.navigation.unused_stock",
+                               side_effect=lambda client, here: list(here)):
+                return len(self.wants(client, *books, circuit=circuit)), client
+        full, client = taken()
+        limit = client.state.stats["weight_limit"]
+        self.assertEqual(full, int(0.65 * limit // 4))
+        bow, stack = row("short bow", c.TYPE_BOW, 1, 2.0), row("arrow", c.TYPE_ARROW, 255, 0.05)
+        # The bow and 200 arrows weigh 12: three books fewer.
+        self.assertEqual(taken(bow, stack)[0], int((0.65 * limit - 12) // 4))
+        # Only what she lacks counts, and nothing for no whole kit.
+        self.assertEqual(taken(bow, stack, carried=(arrows(100),))[0],
+                         int((0.65 * limit - 2 - 100 * arrows(1).weight) // 4))
+        self.assertEqual(taken(bow)[0], full)
+
+    def test_a_kit_step_comes_before_a_purchase(self):
+        circuit, client = self.circuit(), Server(skill(5), short_bow())
+        circuit._kit_visits = 2
+        with mock.patch.object(circuit, "_arrows_due", return_value=100), \
+                mock.patch.object(circuit, "_sack_due", return_value=None), \
+                mock.patch.object(circuit, "_container_at", return_value="chest"), \
+                mock.patch.object(circuit, "_kit_visit_spot", return_value=(3, 3)):
+            self.assertEqual(circuit._new_apartment_storage(client).storage_spot, (3, 3))
+        self.assertEqual(circuit._kit_visits, 1)
+
+    def test_an_equal_bow_in_the_open_chest_is_left_there(self):
+        client = Server(skill(5), short_bow(60), arrows(10))
+        self.assertEqual(self.wants(client, short_bow(50), arrows(255, 52)), {52: 190})
+        client = Server(skill(5), short_bow(60), arrows(10))
+        self.assertEqual(self.wants(client, short_bow(50, "short bow +5"), arrows(255, 52)),
+                         {50: 1, 52: 190})
+
+    def test_no_arrows_are_bought_while_an_upgrade_is_put_away(self):
+        client, circuit = Server(skill(5), short_bow()), self.circuit()
+        with mock.patch("atrinik_bot.navigation.BuyShopUpgradeTask.wallet_value",
+                        return_value=10**9):
+            self.assertEqual(circuit._arrows_due(client), 200)
+            client.state.apartment_restow = True
+            self.assertEqual(circuit._arrows_due(client), 0)
+
+    def test_of_two_equal_bows_the_carried_one_stays(self):
+        client = Server(skill(5), short_bow(), arrows(10))
+        client.state.apartment_storage = [{
+            "name": "short bow +4", "type": c.TYPE_BOW, "quantity": 1, "quality": 90,
+            "condition": 90, "weight": 1.3, "identified": True, "cursed": False,
+            "magical": True, "required_level": 0, "sets": []}]
+        circuit = self.circuit()
+        self.assertEqual(circuit._bow_kit_tags(client), {BOW, ARROWS})
+        self.assertLessEqual({BOW, ARROWS}, circuit._sale_policy(client).keep_tags)
+
+    def test_an_arrow_purchase_is_one_trip_and_then_waits(self):
+        client, circuit = Server(skill(5), short_bow()), self.circuit()
+        circuit.clock = lambda: self.now
+        with mock.patch("atrinik_bot.navigation.BuyShopUpgradeTask.wallet_value",
+                        return_value=10**9):
+            task = circuit._new_apartment_storage(client)
+            self.assertEqual((task.arrow_trip, task.task.quantity), (200, 200))
+            self.assertRegex("pine arrows", task.task.pattern)
+            self.assertNotRegex("pine arrows +2", task.task.pattern)
+            self.assertNotRegex("bow archery", task.task.pattern)
+            task.status = TaskStatus.FAILED
+            task.error = "shop purchase produced no item or payment feedback"
+            # Through the circuit's own service tick, which ends the trip.
+            circuit._storage = task
+            task.tick = mock.AsyncMock()
+            self.run_(circuit._tick_running_service_now(client))
+            self.assertIsNone(circuit._storage)
+            self.assertEqual(len(client.said("bow-arrows-not-bought")), 1)
+            self.assertEqual(circuit._arrows_due(client), 0)
+            self.assertIn("_arrow_retry_at", circuit.BACKOFF_ATTRIBUTES)
+            self.now += circuit.ARROW_RETRY_SECONDS + 1
+            self.assertEqual(circuit._arrows_due(client), 200)
+
+    def test_arrows_that_return_are_shot_first_once_there_are_enough(self):
+        name = "elm arrows of returning"
+        for back, first in ((2, ARROWS), (3, 30)):
+            client = Server(skill(5), short_bow(), arrows(100, flags=c.ITEM_APPLIED),
+                            arrows(back, 30, name))
+            self.assertEqual(builds.training_kit(client.state)[1][0].tag, first)
+        # Readied, they are shot to the last one.
+        client = Server(skill(5), short_bow(), arrows(100),
+                        arrows(1, 30, name, flags=c.ITEM_APPLIED))
+        self.assertEqual(builds.training_kit(client.state)[1][0].tag, 30)
 
 
 if __name__ == "__main__":

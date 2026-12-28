@@ -180,7 +180,7 @@ nearly unchanged. Live, Wizardry XP did not move for hours.
   max mana and the three-heal reserve; her mana crystal's capacity;
   `regen_hp`; her heal spell; and `--meditation` when she has that skill.
   An analyzer with the server spell model (after v3.11.0; the
-  locked v4.3.0 has it) gets the spell itself and counts the hits a cast
+  locked analyzer has it) gets the spell itself and counts the hits a cast
   lands by ring; an older one gets the mean hit per cast and the bar beyond the reserve (README, "Farming
   analyzer"). Magic bullet deals weapon magic, which the locked
   analyzer cannot model, so it is passed as magic: understated only against
@@ -3471,7 +3471,7 @@ sell; the cure-funding farm started at 20:01 and she then waited 13 hours
   spot, the danger cap, no kit-hazard fallback, three deaths and the
   24-hour backoff) and applies the same verdict to the spots they leave.
 - **Lower-level spots are ranked** (`MIN_XP_FRACTION`). Both analyzer runs
-  pass `--min-xp-fraction 0`. With its default (0.35), the analyzer
+  pass `--min-xp-fraction 0`. With its default (0.35 then), the analyzer
   hid every spot whose XP per kill is under that share of her kill cap:
   for her slash 40 it ranked 15 spots (monster level 39 to 46), each a
   Burnt Forest map her kit had failed on or a spot behind an unmodelled

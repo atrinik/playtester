@@ -4675,6 +4675,22 @@ class BowFight:
     target_hp: int = 101    # its lowest health seen, in percent, and since when
     progress_at: float = 0.0
     step_at: float = 0.0    # its last step with the bow
+    name: str = "a creature"
+
+
+@dataclass
+class ArrowsOut:
+    """Arrows shot at one target, until they are back (_track_arrows)."""
+
+    target_id: int
+    name: str
+    carried: int            # her arrows and archery experience before them
+    experience: int
+    shot_at: float
+    key: tuple[str, int, int] | None = None     # its square, then its corpse's
+    died_at: float = 0.0
+    done_at: float = 0.0    # when its corpse had nothing more for her
+    seen_at: float = 0.0    # when it was last in view
 
 
 class FarmTask(BotTask):
@@ -5150,6 +5166,8 @@ class FarmTask(BotTask):
         # whatever ends it (bow_training_now), until when at least, and when
         # she last fought it.
         self._bow_worn: tuple[int, float, float] = (0, 0.0, 0.0)
+        # The arrows of her last bow target, until they are back.
+        self._arrows_out: ArrowsOut | None = None
         self._bow_step_at = float("-inf")
         self._bow_apply: tuple[int, float] = (0, 0.0)
         self._bow_put_away_at = float("-inf")
@@ -5380,9 +5398,15 @@ class FarmTask(BotTask):
         return any(
             path == m.path and attempts < self.CORPSE_PROBE_ATTEMPTS and
             max(abs(x - m.world_x), abs(y - m.world_y)) <=
-            self.CORPSE_PROBE_RANGE
+            self._corpse_probe_range((path, x, y))
             for (path, x, y), (_, attempts) in
             self._suspected_corpse_tiles.items())
+
+    def _corpse_probe_range(self, key: tuple[str, int, int]) -> int:
+        """How far she goes for a probable corpse: farther for her arrows."""
+        out = self._arrows_out
+        return (self.ARROW_CORPSE_RANGE if out is not None and out.died_at and
+                out.key == key else self.CORPSE_PROBE_RANGE)
 
     def on_corpse_square(self, client: AtrinikClient) -> None:
         """CorpseLooter hook: a corpse under her ends a hidden-corpse
@@ -5765,6 +5789,9 @@ class FarmTask(BotTask):
         self._engaged_target = None
         if kill_confirmed:
             self.note_kill_cost(client)
+            out = self._arrows_out
+            if out is not None and out.target_id == target_id:
+                out.key, out.died_at, out.done_at = (path, world_x, world_y), now, 0.0
             if self._bow_fight is not None and self._bow_fight.target_id == target_id:
                 self.end_bow_fight(client, "killed" if last_kill_by_arrow(client)
                                    else "finished without the bow")
@@ -5808,6 +5835,11 @@ class FarmTask(BotTask):
                     f"under hostile contact at {path} ({world_x}, {world_y})")
             return
         key = (path, world_x, world_y)
+        if kill_confirmed:
+            # A new corpse, whatever became of an older one on this square:
+            # live on 2026-12-27 one with 62 of her arrows was passed by.
+            self._ignored_corpse_tiles.discard(key)
+            self._suspected_corpse_tiles.pop(key, None)
         if not self.corpse_tile_standable(path, world_x, world_y):
             self._ignored_corpse_tiles.add(key)
             recorder = getattr(client, "record_action", None)
@@ -10214,7 +10246,7 @@ class FarmTask(BotTask):
             if key[0] != m.path or attempts >= self.CORPSE_PROBE_ATTEMPTS:
                 continue
             distance = max(abs(key[1] - m.world_x), abs(key[2] - m.world_y))
-            if distance <= self.CORPSE_PROBE_RANGE:
+            if distance <= self._corpse_probe_range(key):
                 candidates.append((distance, created, attempts, key))
         if candidates:
             distance, created, attempts, key = min(candidates)
@@ -10611,6 +10643,89 @@ class FarmTask(BotTask):
     # ticks for a short bow) may not have been reported yet.
     BOW_SHOT_GAP_SECONDS = 1.0
 
+    # Her arrows in a corpse: how far she goes for them, how long at most,
+    # how long an emptied corpse's last arrows may take to show, and when a
+    # target still alive has got away with them.
+    ARROW_CORPSE_RANGE = 15
+    ARROW_COLLECT_SECONDS = 60.0
+    ARROW_SHOW_SECONDS = 3.0
+    ARROW_TARGET_SECONDS = 120.0
+    # Out of view this long beside a corpse, it is dead: a map update can
+    # leave a living one out for a moment.
+    ARROW_GONE_SECONDS = 2.0
+
+    def _track_arrows(self, client: AtrinikClient, now: float) -> None:
+        """Follow the arrows she shot at one target until they are back, or
+        will not be, and record it (``bow-arrows``). Until then she starts no
+        other kill with the bow (bow_training_shot)."""
+        out = self._arrows_out
+        if out is None:
+            return
+        m = client.state.map
+        cx, cy = m.width // 2, m.height // 2
+        for x, y, obj in m.targets(friendly=False):
+            if obj.target_id == out.target_id:
+                # Alive, whatever a corpse on its square made of it.
+                out.key = (m.path, m.world_x + x - cx, m.world_y + y - cy)
+                out.seen_at, out.died_at, out.done_at = now, 0.0, 0.0
+                break
+        if not out.died_at:
+            if now - out.seen_at >= self.ARROW_GONE_SECONDS:
+                # Killed while she fought another (a storm): its corpse lies
+                # where it was last seen.
+                if out.key is not None and out.key[0] == m.path:
+                    tile = m.tiles.get((cx + out.key[1] - m.world_x,
+                                        cy + out.key[2] - m.world_y))
+                    if tile is not None and any(
+                            "corpse" in map_object_semantic(client, obj).casefold()
+                            for obj in tile.objects.values()):
+                        out.died_at = now
+                        self._ignored_corpse_tiles.discard(out.key)
+                        if self.corpse_tile_standable(*out.key):
+                            self._suspected_corpse_tiles.setdefault(out.key, (now, 0))
+            if not out.died_at and now - out.shot_at > self.ARROW_TARGET_SECONDS:
+                self._settle_arrows(client, "target not killed")
+            return
+        if self._arrows_missing(client, out) <= 0:
+            self._settle_arrows(client, "collected")
+        elif now - out.died_at > self.ARROW_COLLECT_SECONDS:
+            self._settle_arrows(client, "not collected in time")
+        elif out.key in self._suspected_corpse_tiles or corpse_looter(client).busy(client):
+            out.done_at = 0.0
+        elif not out.done_at:
+            out.done_at = now
+        elif now - out.done_at > self.ARROW_SHOW_SECONDS:
+            self._settle_arrows(client, "corpse done")
+
+    @staticmethod
+    def _arrows_missing(client: AtrinikClient, out: ArrowsOut) -> int:
+        from . import builds
+        return out.carried - builds.arrow_count(builds.training_arrows(
+            client.state.inventory, builds.training_level(client.state)))
+
+    def _settle_arrows(self, client: AtrinikClient, result: str) -> None:
+        from . import builds
+        out, self._arrows_out = self._arrows_out, None
+        recorder = getattr(client, "record_action", None)
+        if out is None or recorder is None:
+            return
+        lost = max(0, self._arrows_missing(client, out))
+        gained = max(0, builds.skill_experience(client.state) - out.experience)
+        load = f" load={InventoryPolicy().weight_ratio(client):.0%}" if lost else ""
+        recorder("bow-arrows", f"{result}: target={out.name} lost={lost} of {out.carried} "
+                               f"archery-xp={gained}{load}")
+
+    def _bow_wake_at(self, client: AtrinikClient) -> float:
+        """When the server takes her next arrow, for the engine to tick just
+        then (TaskEngine.sleep_seconds); 0 with no kill under way."""
+        fight = self._bow_fight
+        if fight is None:
+            return 0.0
+        observed = float(getattr(client.state, "stat_observed_at", {}).get(
+            "action_time", 0.0) or 0.0)
+        return max(fight.shot_at + self.BOW_SHOT_GAP_SECONDS, observed + float(
+            client.state.stats.get("action_time", 0) or 0) + HEAL_TIMER_MARGIN)
+
     def bow_in_hand(self) -> bool:
         """Whether bow training readied, used or put away the bow just now
         (BOW_IDLE_SECONDS): the loadout upkeep leaves it alone."""
@@ -10695,8 +10810,19 @@ class FarmTask(BotTask):
         kit = (builds.training_kit(client.state, least=1)
                if fight is not None and fight.target_id == obj.target_id
                else builds.training_kit(client.state))
-        if kit is None or ratio < self.heal_first(client, [entry], lesson=False):
+        if kit is None:
+            from . import builds
+            level = builds.training_level(client.state)
+            if level:
+                self._no_bow(client, "no short bow with her" if builds.training_bow(
+                    client.state.inventory, level) is None else
+                    f"fewer than {builds.MIN_AMMO} arrows with her")
             return None
+        if ratio < self.heal_first(client, [entry], lesson=False):
+            return None
+        out = self._arrows_out
+        if out is not None and out.died_at and out.target_id != obj.target_id:
+            return None     # The last kill's arrows first (_track_arrows).
         if self.outclassed_ids is None or obj.target_id not in self.outclassed_ids(
                 client, [entry], packs=False, gap=-1):
             name = obj.name or map_object_visual_name(client, obj) or "a creature"
@@ -10725,6 +10851,7 @@ class FarmTask(BotTask):
         """Every tick: count her health lost in a training kill, and put the
         bow away once its rule no longer holds (or it goes unused), whatever
         she does next: with it in hand her shield protects nothing."""
+        self._track_arrows(client, now)
         fight = self._bow_fight
         if fight is not None:
             hp = int(client.state.stats.get("hp", 0) or 0)
@@ -10762,7 +10889,9 @@ class FarmTask(BotTask):
             from . import builds
             fight = self._bow_fight = BowFight(
                 target_id, builds.training_level(client.state), shot.distance, now,
-                int(client.state.stats.get("hp", 0) or 0), progress_at=now)
+                int(client.state.stats.get("hp", 0) or 0), progress_at=now,
+                name=(shot.obj.name or map_object_visual_name(client, shot.obj) or
+                      "a creature"))
             await client.clear_actions()
         self._bow_step_at = fight.step_at = now
         self.remember_engagement(client, shot.x, shot.y, target_id)
@@ -10809,6 +10938,14 @@ class FarmTask(BotTask):
                 effective_action_time(client, now - HEAL_TIMER_MARGIN) or
                 heal_waiting(client)):
             return True
+        if self._arrows_out is None or self._arrows_out.target_id != target_id:
+            from . import builds
+            self._settle_arrows(client, "target let go")
+            self._arrows_out = ArrowsOut(
+                target_id, fight.name, builds.arrow_count(builds.training_arrows(
+                    client.state.inventory, builds.training_level(client.state))),
+                builds.skill_experience(client.state), now)
+        self._arrows_out.shot_at = now
         # By its tag: the server fires it only while it is the readied one.
         await client.fire(shot.direction, shot.bow.tag)
         fight.shots += 1
@@ -10825,7 +10962,7 @@ class FarmTask(BotTask):
                 fight.shots or result.startswith("refused")):
             return
         recorder("bow-training",
-                 f"{result}: archery={fight.archery} shots={fight.shots} "
+                 f"{result}: target={fight.name} archery={fight.archery} shots={fight.shots} "
                  f"seconds={time.monotonic() - fight.started_at:.0f} "
                  f"health-lost={fight.lost} distance={fight.distance} "
                  f"target-health={min(100, fight.target_hp)}%")
@@ -13690,8 +13827,10 @@ class FarmTask(BotTask):
             # next cast goes as soon as the server takes it too.
             mode = self._pack_mode
             if now - self._bow_step_at <= self.BOW_IDLE_SECONDS:
-                # She shoots (bow_training_step): no swing between shots.
+                # She shoots (bow_training_step): no swing between shots,
+                # and the next arrow as soon as the server takes it.
                 await self.hold_caster_combat_off(client, now)
+                _set_client(client, "engine_wake_at", self._bow_wake_at(client))
             elif (mode and mode[1] == "hold" and
                     time.time() - mode[0] < self.CASTER_HOLD_SECONDS):
                 cone_cast_due = self.cone_cast_due(client, now)

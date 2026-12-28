@@ -135,8 +135,16 @@ def launcher(state: Any) -> tuple[Any, str, int] | None:
 # for the experience, until this bow archery level.
 BOW_TRAINING_SKILL = "bow archery"
 BOW_TRAINING_UNTIL = 40
-# The arrows she carries for it from her chest.
-BOW_TRAINING_ARROWS = 100
+# The arrows she carries for it, from her chest and the shop. At archery 2 a
+# kill takes about a hundred.
+BOW_TRAINING_ARROWS = 200
+# Smaller stacks stay in the chest: each one readied costs time in a fight.
+BOW_TRAINING_STACK = 10
+# Arrows of (greater) returning fly back to her, hit or miss, and break one
+# time in 50 (100). From this many in one stack she shoots them first: with
+# one in the air the stack must not run out, or it would need readying again.
+RETURNING_LEAST = 3
+_RETURNING = re.compile(r"\bof (?:greater )?returning\b", re.I)
 _SHORT_BOW = re.compile(r"\bshort bow\b", re.I)
 
 
@@ -150,6 +158,10 @@ def _usable(item: Any) -> bool:
     return not item.flags & _BAD and item.quality != 255
 
 
+def bow_rank(item: Any) -> tuple[int, int]:
+    return _plus(item), item.condition
+
+
 def training_bow(items: Iterable[Any], level: int) -> Any | None:
     """The best short bow of ``items`` to train with at this bow archery
     ``level``: identified, paid for, neither cursed nor damned, and one the
@@ -157,19 +169,39 @@ def training_bow(items: Iterable[Any], level: int) -> Any | None:
     return max((item for item in items
                 if item.item_type == c.TYPE_BOW and _SHORT_BOW.search(item.name) and
                 _usable(item) and item.required_level <= level),
-               key=lambda item: (_plus(item), item.condition, -item.tag), default=None)
+               # Of equals the one she carries: a chest's stand-in has a
+               # negative tag (FarmCircuitTask._stored_gear).
+               key=lambda item: (*bow_rank(item), item.tag > 0, -item.tag),
+               default=None)
+
+
+def returning(item: Any) -> bool:
+    """Whether she shoots these first: arrows of returning, enough of them
+    in the stack (RETURNING_LEAST), or readied already."""
+    return bool(_RETURNING.search(item.name)) and (
+        item.quantity >= RETURNING_LEAST or bool(item.flags & c.ITEM_APPLIED))
 
 
 def training_arrows(items: Iterable[Any], level: int) -> list[Any]:
     """The stacks of ``items`` a short bow fires, usable as the bow must
-    be: the readied one first, then the largest."""
+    be: those that return first, then the readied one, then the largest."""
     return sorted((item for item in items
                    if item.item_type == c.TYPE_ARROW and _usable(item) and
                    item.required_level <= level and
                    any(word in item.name.casefold()
                        for word in AMMO_WORDS[BOW_TRAINING_SKILL])),
-                  key=lambda item: (not item.flags & c.ITEM_APPLIED,
+                  key=lambda item: (not returning(item), not item.flags & c.ITEM_APPLIED,
                                     -max(1, item.quantity), item.tag))
+
+
+def arrow_count(items: Iterable[Any]) -> int:
+    return sum(max(1, item.quantity) for item in items)
+
+
+def stored_arrows(items: Iterable[Any], level: int) -> list[Any]:
+    """The stacks of a chest's ``items`` worth carrying to train with."""
+    return [item for item in training_arrows(items, level)
+            if item.quantity >= BOW_TRAINING_STACK or returning(item)]
 
 
 def training_level(state: Any) -> int:
@@ -177,6 +209,12 @@ def training_level(state: Any) -> int:
     skill, or BOW_TRAINING_UNTIL reached)."""
     level = skill_level(state, BOW_TRAINING_SKILL)
     return level if level < BOW_TRAINING_UNTIL else 0
+
+
+def skill_experience(state: Any, name: str = BOW_TRAINING_SKILL) -> int:
+    return max((int(item.extra.get("experience", 0) or 0) for item in state.inventory
+                if item.item_type == c.TYPE_SKILL and item.name.casefold() == name),
+               default=0)
 
 
 def training_kit(state: Any, least: int = MIN_AMMO) -> tuple[Any, list[Any]] | None:
@@ -188,7 +226,7 @@ def training_kit(state: Any, least: int = MIN_AMMO) -> tuple[Any, list[Any]] | N
         return None
     bow = training_bow(state.inventory, level)
     arrows = training_arrows(state.inventory, level)
-    if bow is None or sum(max(1, item.quantity) for item in arrows) < least:
+    if bow is None or arrow_count(arrows) < least:
         return None
     return bow, arrows
 
@@ -198,10 +236,14 @@ def training_tags(state: Any) -> set[int]:
     and stacks up to BOW_TRAINING_ARROWS arrows. Looted ones beyond them go
     home as before."""
     kit = training_kit(state)
-    if kit is None:
-        return set()
-    tags, arrows = {kit[0].tag}, 0
-    for item in kit[1]:
+    return set() if kit is None else {kit[0].tag, *carried_arrows(kit[1])}
+
+
+def carried_arrows(stacks: Iterable[Any]) -> set[int]:
+    """The tags of the first of these stacks, up to BOW_TRAINING_ARROWS."""
+    tags: set[int] = set()
+    arrows = 0
+    for item in stacks:
         if arrows >= BOW_TRAINING_ARROWS:
             break
         tags.add(item.tag)
