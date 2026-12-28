@@ -424,8 +424,8 @@ def learn(record: dict, review: FailureReview, *, now: float | None = None,
     ``map_damage`` is the damage she took on the failure map itself, kept
     so that route_death_maps blames only a map that actually hurt her.
     ``left`` names the areas of the farm she was still leaving: the failure
-    counts for them (kit_hazard) and teaches this spot nothing, so its level
-    stays.
+    counts for them (kit_hazard) and teaches this spot nothing: its level
+    and the level's age stay.
     """
     now = time.time() if now is None else now
     record = dict(record or {})
@@ -436,7 +436,7 @@ def learn(record: dict, review: FailureReview, *, now: float | None = None,
     # toward the last-resort pause; failures on the way up do not.
     failures = [stamp for stamp in record.get("failures", ())
                 if now - float(stamp) <= PAUSE_WINDOW_SECONDS]
-    if level >= MAX_LEVEL and not left:
+    if level >= MAX_LEVEL:
         failures.append(review.time)
     causes = dict(record.get("causes", {}))
     causes[review.cause] = int(causes.get(review.cause, 0)) + 1
@@ -444,7 +444,7 @@ def learn(record: dict, review: FailureReview, *, now: float | None = None,
     entry = review.summary()
     entry["remedies"] = list(remedies(review))
     reviews.append(entry)
-    pause = level >= MAX_LEVEL and len(failures) >= PAUSE_FAILURES and not left
+    pause = level >= MAX_LEVEL and len(failures) >= PAUSE_FAILURES
     kit_failures = [entry for entry in record.get("kit_failures", ())
                     if isinstance(entry, dict) and
                     now - float(entry.get("time", 0.0) or 0.0) <=
@@ -473,7 +473,13 @@ def learn(record: dict, review: FailureReview, *, now: float | None = None,
     areas = sorted(set(areas) | record_areas(record))
     if areas:
         record["areas"] = areas
-    record.update(level=level if left else min(MAX_LEVEL, level + 1), failures=failures[-PAUSE_FAILURES:],
+    if left:
+        record.update(causes=causes, reviews=reviews,
+                      kit_failures=kit_failures[-KEEP_REVIEWS:])
+        record.setdefault("level", 0)
+        record.setdefault("updated_at", now)
+        return record, False
+    record.update(level=min(MAX_LEVEL, level + 1), failures=failures[-PAUSE_FAILURES:],
                   causes=causes, reviews=reviews, updated_at=now,
                   kit_failures=kit_failures[-KEEP_REVIEWS:])
     return record, pause

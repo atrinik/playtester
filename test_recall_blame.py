@@ -31,13 +31,13 @@ class FarmLeftTests(unittest.TestCase):
     recalled there 49 s later."""
 
     def left(self, *, chosen=TEMPLE + "0_1_-1", way=(TEMPLE + "1_1", TEMPLE + "1_1_-1"),
-             first=0.0, legs=(SEWERS,), **review):
+             first=0.0, legs=(SEWERS,), had=(TEMPLE + "0_0_-1",), **review):
         from .test_bot import built_graph
         at = {"cause": "route", "kind": "emergency-recall", "map": TEMPLE + "1_1_-1",
               "time": 149.0, **review}
         circuit = navigation.FarmCircuitTask(
             built_graph(), [(leg, "rat") for leg in legs])
-        circuit._chosen_on = (100.0, chosen) if chosen else None
+        circuit._chosen_on = (100.0, chosen, had) if chosen else None
         arrivals = [(first, "/before"), *((110.0 + step, path)
                                           for step, path in enumerate(way))]
         # Where the recall took her comes after it.
@@ -56,6 +56,7 @@ class FarmLeftTests(unittest.TestCase):
                 "chosen at home": {"chosen": "/shattered_islands/world_7_64_1"},
                 "out and in again": {"way": ("/shattered_islands/world_7_67_-1",
                                              TEMPLE + "1_1_-1")},
+                "crossing it for another farm": {"had": ("/shattered_islands/world_14_79",)},
                 "arrivals forgotten": {"first": 101.0},
                 "deeper in the same place": {"legs": (TEMPLE + "0_0_-2",)},
                 "an unnamed place": {"map": "/gone", "chosen": "/gone", "way": ()},
@@ -91,7 +92,10 @@ class FarmLeftTests(unittest.TestCase):
             record, _ = si.learn({}, review, now=1000.0, left={AREA})
             self.assertEqual((record["level"], record["kit_failures"][0]["left"]),
                              (0, [AREA]))
-            self.assertFalse(si.learn(top, review, now=1000.0, left={AREA})[1])
+            kept, pause = si.learn(top, review, now=1500.0, left={AREA})
+            self.assertFalse(pause)
+            # Its level goes on ageing from its own last lesson.
+            self.assertEqual({key: kept[key] for key in top}, top)
             record, _ = si.learn({}, review, now=1000.0)
             self.assertEqual(record["level"], 1)
             self.assertNotIn("left", record["kit_failures"][0])
@@ -106,7 +110,7 @@ class FarmLeftTests(unittest.TestCase):
         now = time.time()
         her.map_arrivals = [(now - 200, TEMPLE + "0_1_-1"), (now - 20, TEMPLE + "1_1_-1")]
         circuit = navigation.FarmCircuitTask(built_graph(), [(SEWERS, "rat")])
-        circuit._chosen_on = now - 50, TEMPLE + "0_1_-1"
+        circuit._chosen_on = now - 50, TEMPLE + "0_1_-1", (TEMPLE + "0_0_-1",)
         circuit._learn_from_failure(
             her, {"time": now, "action": "emergency-recall", "map": TEMPLE + "1_1_-1",
                   "detail": "via rod trigger=damage"}, SEWERS, "emergency recall")
@@ -167,13 +171,17 @@ class FirstRatingsTests(unittest.TestCase):
         waiting = deque([True, True, False])
         her.farm_analyzer.first_ratings_pending = waiting.popleft
         her.state.map.path = her.state.savebed_map = "/shattered_islands/world_7_64_1"
-        with patch.object(autoplay, "_start_next", return_value=False) as trips:
+        with patch.object(autoplay, "_start_next", return_value=False) as trips, \
+                patch("atrinik_bot.autoplay.analyzer_farm_selection",
+                      wraps=navigation.analyzer_farm_selection) as chosen:
             for _ in range(2):
                 asyncio.run(autoplay.tick(her))
                 self.assertIsNone(autoplay.child)
             self.assertEqual(len(holds), 2)
             # A quest or a trip may start meanwhile.
             self.assertEqual(trips.call_count, 2)
+            # Nor is a farm chosen: that would use up a one-shot farm order.
+            chosen.assert_not_called()
             self.assertEqual(sum(record["action"] == "awaiting-farm-ratings"
                                  for record in her.decision_history), 1)
             asyncio.run(autoplay.tick(her))

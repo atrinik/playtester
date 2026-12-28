@@ -30240,7 +30240,7 @@ class AnalyzerFarmSelectionTests(RouteDeathReachIsolation, unittest.TestCase):
             selected = [entry["detail"] for entry in client.decision_history
                         if entry["action"] == "farm-spot-selected"]
             # _farm_left judges a recall soon after by where she switched.
-            self.assertEqual(circuit._chosen_on[1], client.state.map.path)
+            self.assertEqual(circuit._chosen_on[1:], (client.state.map.path, (other,)))
             self.assertEqual(selected[-1], f"{spot['name']} (xp): {spot['map_paths'][0][4:]}")
             rated = [entry["detail"] for entry in client.decision_history
                      if entry["action"] == "farm-spot-encounter"]

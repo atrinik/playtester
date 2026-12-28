@@ -1344,16 +1344,17 @@ class AutoplayTask(BotTask):
         # The farming analyzer is the only source of farm spots. Until its
         # first ranking (or a usable, unquarantined spot) exists, stay safe
         # where the character is instead of guessing a spot.
-        selection = analyzer_farm_selection(client, self.graph)
         # At home a first farm waits for its safety ratings: until then
         # every ranked spot passes the verdict. Anywhere else she goes on,
         # as only a task can recall or fight.
         analyzer = getattr(client, "farm_analyzer", None)
         pending = getattr(analyzer, "first_ratings_pending", None)
-        unrated = (selection is not None and pending is not None and
+        unrated = (pending is not None and
                    client.state.map.path == getattr(client.state, "savebed_map", "")
                    and pending())
-        if selection is None or unrated:
+        # Not chosen while she waits: a choice uses up a one-shot farm order.
+        selection = None if unrated else analyzer_farm_selection(client, self.graph)
+        if selection is None:
             # Nowhere to farm: her next trip starts from here.
             if await self._start_next(client):
                 return

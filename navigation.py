@@ -16962,8 +16962,9 @@ class FarmCircuitTask(BotTask):
         # Failures recorded before this circuit existed were handled by
         # whichever circuit saw them; a persisted ledger replay is not new.
         self._failure_epoch = time.time()
-        # When and on which map she switched to this farm (_farm_left).
-        self._chosen_on: tuple[float, str] | None = None
+        # When and on which map she switched to this farm, and the maps of
+        # the farm she had (_farm_left).
+        self._chosen_on: tuple[float, str, tuple[str, ...]] | None = None
         # The newest death after which combat mode was turned off, and
         # whether she is held for a route-death verdict.
         # A circuit built right after a death (autoplay replaces one that
@@ -17312,11 +17313,11 @@ class FarmCircuitTask(BotTask):
         """The areas (map_areas) of the farm she was still leaving when an
         emergency recall ended her way to this one, or none.
 
-        Only when she chose this farm while in a named place (_chosen_on, a
-        switch), every map since is of that place (map_arrivals), and this
-        farm is not in it: the recall then says nothing about the way from
-        her home. Any other failure on the way, and every death, counts for
-        the farm she was going to. Live, on 2026-12-28, she left the Temple
+        Only when she switched to this farm (_chosen_on) in the named place
+        of the farm she had, every map since is of that place
+        (map_arrivals), and this farm is not in it: the recall then says
+        nothing about the way from her home. Any other failure on the way,
+        and every death, counts for the farm she was going to. Live, on 2026-12-28, she left the Temple
         of Zechna for the Brynknot Sewers and recalled inside the temple 49 s
         later: it was the sewers' second recall within a day and shut her
         best farm.
@@ -17324,7 +17325,7 @@ class FarmCircuitTask(BotTask):
         if (review.cause != "route" or review.kind != "emergency-recall" or
                 self._chosen_on is None):
             return set()
-        since, chosen_on = self._chosen_on
+        since, chosen_on, had = self._chosen_on
         arrivals = list(getattr(client, "map_arrivals", ()))
         if not arrivals or arrivals[0][0] > since:
             return set()  # Too long ago to know every map since.
@@ -17338,6 +17339,7 @@ class FarmCircuitTask(BotTask):
             chosen_on, review.map,
             *(path for stamp, path in arrivals if since < stamp <= review.time))}
         if (not away or len(places) != 1 or
+                not places <= {place(path) for path in had} or
                 places & {place(path) for path, _ in self.legs}):
             return set()
         return away
@@ -18339,6 +18341,8 @@ class FarmCircuitTask(BotTask):
         if busy and not (farm.patrol_given_up(client) and
                          self._only_the_unseen_fights(client, farm)):
             return False
+        self._chosen_on = (time.time(), client.state.map.path,
+                           tuple(path for path, _ in self.legs))
         self.legs = desired
         self.spot = spot
         self.leg_index = self._next_ready_leg(0, level)
@@ -18354,7 +18358,6 @@ class FarmCircuitTask(BotTask):
         log.info("farming analyzer selected %s for %s: %s",
                  spot.get("name", "?"), objective,
                  ", ".join(path.rsplit("/", 1)[-1] for path, _ in self.legs))
-        self._chosen_on = time.time(), client.state.map.path
         recorder = getattr(client, "record_action", None)
         if recorder is not None:
             recorder("farm-spot-selected",
