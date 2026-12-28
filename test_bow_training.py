@@ -1125,11 +1125,13 @@ class BowStorageTests(Clocked):
             self.assertIsNone(circuit._kit_visit_spot(client))
             # While the next chest is open her load goes there first, if it is
             # worth a visit.
-            for batch, step in ((1, None), (8, third)):
+            for batch, step, swap in ((1, None, ""), (8, third, ""), (8, third, "melee")):
                 circuit._full_spots = {second: self.now + 9999}
                 circuit._kit_visit_due = False
                 with mock.patch.object(circuit, "STORE_BATCH", batch):
                     task = visit(first, True)
+                    # A build swap's trip can end the same way.
+                    circuit._swap_build = circuit._storage_swap = swap
                     task.status, task.error = TaskStatus.FAILED, (
                         DepositItemsTask.STORAGE_FULL + ": 1 item(s) not stored")
                     self.run_(circuit._tick_running_service_now(client))

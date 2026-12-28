@@ -24083,6 +24083,7 @@ class FarmCircuitTask(BotTask):
                 self._strict_trip_refused(
                     client, "apartment storage", self._storage.error,
                     "_storage_retry_at", "_storage_backoff_until")
+                self._end_swap(client)
                 if getattr(self._storage, "kit_step", False):
                     # The wait of the visit before it stays.
                     self._storage_retry_at, self._storage_backoff_until = waits
@@ -24091,7 +24092,6 @@ class FarmCircuitTask(BotTask):
                         not self._needs_apartment_storage(client)):
                     # Nothing more goes in now; her kit still comes out.
                     self._note_kit_visit(client)
-                self._end_swap(client)
                 self._storage = None
             elif self._storage.status == TaskStatus.COMPLETE:
                 log.info("apartment loot storage complete; returning to farm")
