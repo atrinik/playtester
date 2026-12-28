@@ -158,6 +158,10 @@ def _usable(item: Any) -> bool:
     return not item.flags & _BAD and item.quality != 255
 
 
+def bow_rank(item: Any) -> tuple[int, int]:
+    return _plus(item), item.condition
+
+
 def training_bow(items: Iterable[Any], level: int) -> Any | None:
     """The best short bow of ``items`` to train with at this bow archery
     ``level``: identified, paid for, neither cursed nor damned, and one the
@@ -167,7 +171,7 @@ def training_bow(items: Iterable[Any], level: int) -> Any | None:
                 _usable(item) and item.required_level <= level),
                # Of equals the one she carries: a chest's stand-in has a
                # negative tag (FarmCircuitTask._stored_gear).
-               key=lambda item: (_plus(item), item.condition, item.tag > 0, -item.tag),
+               key=lambda item: (*bow_rank(item), item.tag > 0, -item.tag),
                default=None)
 
 

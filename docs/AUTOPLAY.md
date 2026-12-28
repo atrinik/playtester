@@ -253,8 +253,9 @@ no control of its own. A bow kill is slow: at archery 1 about three minutes.
   more lie in one stack, and then to the last.
 - **The kit.** An ordinary chest visit takes her best short bow and tops her
   arrows up to 200, only as a whole kit and under 65% of her weight limit; no
-  trip is made for it. A visit due anyway goes to the container that holds the
-  bow or arrows she lacks, at most once in half an hour. Stacks of fewer than 10 stay there, unless they return. Of looted
+  trip is made for it. When they lie in another container than the one a
+  visit opened, she steps over to it before she leaves the apartment, once for
+  the bow and once for the arrows, and only takes out there. Stacks of fewer than 10 stay there, unless they return. Of looted
   arrows she keeps only what makes up the 200. While training goes on, the bow
   and arrows stay with her, also when they are too few to shoot. At archery 40 the
   next visit puts them away (a plain bow no build needs may be sold instead),
