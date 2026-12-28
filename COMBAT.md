@@ -507,6 +507,14 @@ steps away and keeps her distance. A fielded cone caster casts at packs by
   idle. No map names are listed; maps qualify by their record. Live, the
   treant maps had eight such deaths in 90 minutes, `world_16_74` alone five;
   the underground city had two, so it qualifies on a third.
+  An emergency recall on the way counts for the farm she was going to only
+  where her way leads: in an area she can go around from her savebed, it
+  counts for that area's farms instead (`failure_elsewhere`), and the next
+  farm learns nothing from it. Live, on 2026-12-28, a recall while she left
+  one farm shut the next, her best, for a day. Deaths still count for the
+  farm she was going to. After a restart she also waits up to five minutes
+  for the first ranking's safety ratings before she picks a farm
+  (`awaiting-farm-ratings`).
   The hazard is judged per area, not per circuit: the analyzer ranks
   several overlapping circuits for one area (two for the underground city,
   three for the burnt forest), and live she moved to a sibling circuit after

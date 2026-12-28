@@ -69391,6 +69391,10 @@ from .test_shop_errands import (EmptyWandTests, QuestPurchaseTests,  # noqa: E40
 from .test_bow_training import (BowBuildTests, BowFarmTests, BowQuestTests,  # noqa: E402,F401
                                 BowStorageTests, RecallWithABowTests)
 
+# Whose recall it was, and the wait for ratings (test_recall_blame.py).
+from .test_recall_blame import (FailureElsewhereTests,  # noqa: E402,F401
+                                FirstRatingsTests)
+
 # Her activity record: samples, events and stall scenes (test_activity.py).
 from .test_activity import (ActivityDoingTests, ActivityEventTests,  # noqa: E402,F401
                             ActivityPlayTests, ActivitySampleTests,

@@ -411,7 +411,8 @@ def remedies(review: FailureReview) -> tuple[str, ...]:
 def learn(record: dict, review: FailureReview, *, now: float | None = None,
           kit: dict | None = None, maps: Iterable[str] = (),
           map_damage: int | None = None,
-          areas: Iterable[str] = (), trigger: str = "") -> tuple[dict, bool]:
+          areas: Iterable[str] = (), trigger: str = "",
+          elsewhere: bool = False) -> tuple[dict, bool]:
     """Fold a review into a spot's adaptation record; return (record, pause).
 
     ``kit`` describes the combat profile she failed with (the analyzer's),
@@ -422,6 +423,8 @@ def learn(record: dict, review: FailureReview, *, now: float | None = None,
     area, sharing a map or not.
     ``map_damage`` is the damage she took on the failure map itself, kept
     so that route_death_maps blames only a map that actually hurt her.
+    A failure ``elsewhere`` (kit_hazard) says nothing about this spot: it is
+    kept, and the level stays.
     """
     now = time.time() if now is None else now
     record = dict(record or {})
@@ -431,7 +434,7 @@ def learn(record: dict, review: FailureReview, *, now: float | None = None,
     # toward the last-resort pause; failures on the way up do not.
     failures = [stamp for stamp in record.get("failures", ())
                 if now - float(stamp) <= PAUSE_WINDOW_SECONDS]
-    if level >= MAX_LEVEL:
+    if level >= MAX_LEVEL and not elsewhere:
         failures.append(review.time)
     causes = dict(record.get("causes", {}))
     causes[review.cause] = int(causes.get(review.cause, 0)) + 1
@@ -439,7 +442,8 @@ def learn(record: dict, review: FailureReview, *, now: float | None = None,
     entry = review.summary()
     entry["remedies"] = list(remedies(review))
     reviews.append(entry)
-    pause = level >= MAX_LEVEL and len(failures) >= PAUSE_FAILURES
+    pause = (level >= MAX_LEVEL and len(failures) >= PAUSE_FAILURES and
+             not elsewhere)
     kit_failures = [entry for entry in record.get("kit_failures", ())
                     if isinstance(entry, dict) and
                     now - float(entry.get("time", 0.0) or 0.0) <=
@@ -466,7 +470,7 @@ def learn(record: dict, review: FailureReview, *, now: float | None = None,
     areas = sorted(set(areas) | record_areas(record))
     if areas:
         record["areas"] = areas
-    record.update(level=min(MAX_LEVEL, level + 1), failures=failures[-PAUSE_FAILURES:],
+    record.update(level=level if elsewhere else min(MAX_LEVEL, level + 1), failures=failures[-PAUSE_FAILURES:],
                   causes=causes, reviews=reviews, updated_at=now,
                   kit_failures=kit_failures[-KEEP_REVIEWS:])
     return record, pause
@@ -617,7 +621,9 @@ def record_areas(record: dict) -> set[str]:
 
 def kit_hazard(adaptations: dict | None, key: str, maps: Iterable[str],
                same_kit: Callable[[dict], bool], *,
-               now: float | None = None, areas: Iterable[str] = ()) -> bool:
+               now: float | None = None, areas: Iterable[str] = (),
+               elsewhere: Callable[[dict, dict], Iterable[str]] | None = None
+               ) -> bool:
     """Whether the area of spot ``key`` on ``maps`` is hazardous for a kit.
 
     True after KIT_HAZARD_FAILURES qualifying failures (hazard_failure:
@@ -631,7 +637,10 @@ def kit_hazard(adaptations: dict | None, key: str, maps: Iterable[str],
     no map in common (live, on 2026-11-25, moving from the world_17_72
     circuits to world_16_74 restarted the count, and she died twice more
     in the Burnt Forest). A death on the way counts for the spot she was
-    travelling to, not for spots on the road map. A materially different
+    travelling to, not for spots on the road map; an emergency recall in an
+    area that is not on her way there counts for the spots of that area
+    alone (``elsewhere``: those areas for a failure and its record, or
+    none), as when she leaves one farm for the next. A materially different
     kit (the analyzer's own test) clears it, and so does time.
     """
     now = time.time() if now is None else now
@@ -643,10 +652,16 @@ def kit_hazard(adaptations: dict | None, key: str, maps: Iterable[str],
         if not isinstance(record, dict) or not record.get("kit_failures", ()):
             continue
         spot = record_key == key or _shares_map(record_key, record, maps)
-        if not spot and not (areas and _shares_area(record, areas)):
+        if not spot and not areas:
             continue
+        shared = spot or _shares_area(record, areas)
 
         def counts(entry: dict) -> bool:
+            moved = set(elsewhere(entry, record)) if elsewhere is not None else None
+            if moved:
+                return bool(moved & areas)
+            if not shared:
+                return False
             # Same spot or a shared map: every failure. Area alone: only a
             # failure of that area; one stored before failures kept their
             # area takes its record's.

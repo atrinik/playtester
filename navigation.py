@@ -13641,6 +13641,66 @@ def map_areas(graph: "WorldGraph | None", paths: Iterable[str]) -> set[str]:
             if (area := _area_key(nodes.get(path))) in bounded}
 
 
+# (graph, map count, home, area) -> the maps her home reaches without
+# entering the area, and when that was searched (failure_elsewhere).
+_ways_round_cache: dict[tuple[int, int, str, frozenset[str]],
+                        tuple[float, frozenset[str]]] = {}
+WAYS_ROUND_SECONDS = 600.0
+
+
+def _reached_around(graph: "WorldGraph", home: str,
+                    avoided: frozenset[str]) -> frozenset[str]:
+    """The maps ``home`` reaches by the authored edges (as map_hops) without
+    entering ``avoided``."""
+    nodes = getattr(graph, "nodes", {}) or {}
+    key = (id(graph), len(nodes), home, avoided)
+    now = time.monotonic()
+    cached = _ways_round_cache.get(key)
+    if cached is not None and now - cached[0] <= WAYS_ROUND_SECONDS:
+        return cached[1]
+    if len(_ways_round_cache) > 64:
+        _ways_round_cache.clear()
+    reached = {home} if home in nodes and home not in avoided else set()
+    queue = deque(reached)
+    while queue:
+        for edge in getattr(nodes[queue.popleft()], "edges", ()):
+            path = edge.destination
+            if path in nodes and path not in reached and path not in avoided:
+                reached.add(path)
+                queue.append(path)
+    _ways_round_cache[key] = now, frozenset(reached)
+    return _ways_round_cache[key][1]
+
+
+def failure_elsewhere(client: AtrinikClient, graph: "WorldGraph | None",
+                      failure: dict, maps: Iterable[str]) -> set[str]:
+    """The bounded areas (area_maps) an emergency recall on the way to the
+    spot on ``maps`` counts for instead of that spot; empty when it counts
+    for the spot.
+
+    Only one in an area that is neither the spot's nor on her way to it from
+    her savebed (some leg is reached without entering the area): she was
+    leaving another farm, or was on an errand there. Live, on 2026-12-28 at
+    01:53, she left the Temple of Zechna for the Brynknot Sewers, which had
+    just become her next farm, and a demilich called the recall. It was the
+    sewers' second within a day: her best farm was shut for ten hours, and
+    she earned about 46,000 XP an hour instead of 3,000,000. A death still
+    counts for the spot she was travelling to.
+    """
+    path = str(failure.get("map") or "")
+    if (graph is None or failure.get("cause") != "route" or
+            failure.get("kind") != "emergency-recall" or not path):
+        return set()
+    maps = set(maps)
+    away = map_areas(graph, (path,))
+    home = getattr(client.state, "savebed_map", "") or ""
+    if not away or not home or away & map_areas(graph, maps):
+        return set()
+    bounded = area_maps(graph)
+    avoided = frozenset().union(*(bounded[area] for area in away))
+    return away if maps & _reached_around(graph, home, avoided) else set()
+
+
 def kit_hazardous_spot(client: AtrinikClient, spot: dict | None,
                        legs, graph: "WorldGraph | None" = None) -> bool:
     """Whether live failures rate this spot hazardous for her current kit.
@@ -13649,7 +13709,8 @@ def kit_hazardous_spot(client: AtrinikClient, spot: dict | None,
     or deaths on the way, at any spot sharing a map or (with ``graph``) a
     bounded area (map_areas) with this one, with a kit she has not
     improved on since (CombatProfile.no_survivability_gain: a weaker kit
-    still counts them).
+    still counts them). With ``graph``, a recall in an area off her way
+    counts for that area's spots instead (failure_elsewhere).
     """
     profile = current_combat_kit(client)
     if profile is None:
@@ -13663,7 +13724,9 @@ def kit_hazardous_spot(client: AtrinikClient, spot: dict | None,
     return self_improvement.kit_hazard(
         adaptations, self_improvement.spot_key(spot, legs),
         (path for path, _ in legs), same_kit,
-        areas=map_areas(graph, (path for path, _ in legs)))
+        areas=map_areas(graph, (path for path, _ in legs)),
+        elsewhere=None if graph is None else lambda entry, record: failure_elsewhere(
+            client, graph, entry, map(str, record.get("maps") or ())))
 
 
 # Map transitions from a map to every map it reaches, per graph and map
@@ -17365,13 +17428,15 @@ class FarmCircuitTask(BotTask):
         key = self._spot_key()
         adaptations = getattr(client.state, "farm_adaptations", {}) or {}
         kit = current_combat_kit(client)
+        elsewhere = failure_elsewhere(client, self.graph, review.summary(),
+                                      (leg for leg, _ in self.legs))
         record, pause = self_improvement.learn(
             adaptations.get(key, {}), review,
             kit=kit.describe() if kit is not None else None,
             maps=[leg for leg, _ in self.legs], map_damage=on_map,
             # One area: the leg's the failure counts for. A circuit across
             # two areas does not hazard both for a failure in one.
-            areas=map_areas(self.graph, (path,)),
+            areas=map_areas(self.graph, (path,)), elsewhere=bool(elsewhere),
             trigger=(match.group(1) if (match := re.search(
                 r"\btrigger=(\w+)", str(failure.get("detail", "")))) else ""))
         setter = getattr(client, "set_farm_adaptation", None)
@@ -17386,7 +17451,10 @@ class FarmCircuitTask(BotTask):
             recorder("farm-failure-review",
                      f"{what} at {(self.spot or {}).get('name', key)}: {review.cause} "
                      f"({review.detail}); adaptation level {record['level']}; "
-                     f"improve: {remedies}")
+                     f"improve: {remedies}" + (
+                         "; counts for " + ", ".join(
+                             area.partition("|")[2] for area in sorted(elsewhere)) +
+                         ", not for this farm" if elsewhere else ""))
         log.warning("learning from %s at %s: %s (%s); adaptation level %s",
                     what, (self.spot or {}).get("name", key), review.cause,
                     review.detail, record["level"])
